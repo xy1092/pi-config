@@ -1,0 +1,7 @@
+{
+  "preset": "editorial",
+  "nerdFont": false,
+  "showSidebarOnStartup": true,
+  "showSidebarToolNames": false,
+  "completionNotifications": true
+}

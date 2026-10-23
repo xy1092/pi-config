@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "mode": "auto",
+  "allowProjectWrites": true,
+  "alwaysAskNetwork": false
+}

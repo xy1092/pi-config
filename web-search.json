@@ -1,0 +1,27 @@
+{
+  "workflow": "none",
+  "searchRouting": {
+    "providers": [
+      "anysearch",
+      "exa",
+      "duckduckgo"
+    ],
+    "fallbackOn": [
+      "unsupported",
+      "transient",
+      "quota",
+      "network",
+      "invalid-response"
+    ]
+  },
+  "fetchRouting": {
+    "providers": [
+      "http",
+      "jina"
+    ],
+    "allowRemoteHostedProviders": true
+  },
+  "maxInlineContentChars": 16000,
+  "ssrf": { "allowRanges": ["198.18.0.0/16"] }
+}
+

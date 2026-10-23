@@ -1,0 +1,25 @@
+# 敏感文件
+auth.json
+models-store.json
+
+# 会话和状态
+sessions/
+magic-context-storage/
+extensions/pi-approval/audit/
+extensions/pi-safety/shots/
+
+# 临时和缓存
+tmp/
+*.bak
+*.backup
+*.tmp
+
+# 备份归档（可选择性提交）
+archive/
+
+# Node modules（vendor 已在仓库中）
+node_modules/
+
+# 日志
+*.log
+audit/*.jsonl
