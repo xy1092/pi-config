@@ -93,11 +93,17 @@ function classify(toolName: string, input: Record<string, unknown>, cwd: string)
   return { action: "ask", reason: "未知或具有外部副作用的工具" };
 }
 
+let auditCallCount = 0;
+
 function audit(toolName: string, input: Record<string, unknown>, decision: Decision, reason: string) {
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
   const serialized = JSON.stringify(redact(input));
   const auditInput = serialized.length <= 4_000 ? JSON.parse(serialized) : "[PAYLOAD OMITTED: TOO LARGE]";
   appendFileSync(auditPath, `${JSON.stringify({ timestamp: new Date().toISOString(), toolName, input: auditInput, decision, reason })}\n`, { mode: 0o600 });
+  if (++auditCallCount >= 100) {
+    auditCallCount = 0;
+    rotateAuditLog();
+  }
 }
 
 async function askUser(toolName: string, input: Record<string, unknown>, reason: string, ctx: any) {
@@ -203,16 +209,5 @@ function rotateAuditLog() {
     }
   } catch (err: any) {
     if (err.code !== "ENOENT") throw err;
-  }
-}
-
-// 每 100 次审计调用轮转一次
-let auditCallCount = 0;
-const originalAudit = audit;
-function audit(...args: Parameters<typeof originalAudit>) {
-  originalAudit(...args);
-  if (++auditCallCount >= 100) {
-    auditCallCount = 0;
-    rotateAuditLog();
   }
 }

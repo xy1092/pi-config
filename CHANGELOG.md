@@ -1,5 +1,42 @@
 # Pi Agent Configuration Changelog
 
+## 2026-10-23 - thinkingLevelMap 语义修复 + pi-approval 语法错误
+
+### P0 修复
+
+1. **pi-approval 扩展无法加载**
+   - 现象：所有新会话启动报 `ParseError: Identifier 'audit' has already been declared`（index.ts:212），扩展整体失效
+   - 原因：审计轮转被追加为第二个顶层 `function audit(...)` 包装器，与原 `audit()` 撞名
+   - 修复：删除重复包装器，把 100 次调用轮转计数并入原 `audit()`；`rotateAuditLog()` 保留
+
+2. **thinkingLevelMap 用 null 表示"不支持"→ pi 就近向上钳，而非跳过**
+   - `medium: null` → 实际发 `high`：`/use-balanced` 长期跑 high（更贵更慢）
+   - `off: null` → 实际发 `low`：关不掉思考；`xhigh: null` → 发 `max`
+   - 修复：`magpie/auto/deepseek-v4.1-flash` 补全七档（off→none）；`magpie/zhipu/glm-5.3-flash`、`magpie/deepseek/deepseek-flash`、`magpie/deepseek/deepseek-v4-pro` 的 medium 改为 `medium`；`apibasis/gpt-5.6-sol`、`apibasis/gpt-5.6-terra` 补全 thinkingLevelMap（含 xhigh），使 planner 的 `:xhigh` 真正生效
+
+### 验证（实测）
+
+- 网关：magpie `reasoning_effort` 的 none/low/medium/high/xhigh/max 全部 200，`reasoning_tokens` 随档位变化（none=0, low=41, medium=40, high=46, max=48）；apibasis `/v1/responses` 七个 effort 全部 200
+- pi 侧回显：本地 HTTP 回显服务器 + `PI_CODING_AGENT_DIR` 隔离配置，抓 `pi -p --thinking <level>` 真实请求体，`gpt-5.6-sol` 与 `auto/deepseek-v4.1-flash` 七档逐一对应，无钳位
+- 端到端：`pi -p --thinking medium`（magpie）与 `--thinking xhigh`（apibasis sol）均正常返回
+
+### 第三批（配置路径 + 模型清理）
+
+3. **Magic Context 配置长期未被读取（P0）**
+   - 现象：`ctx_memory` / `ctx_note` 在 `~` 下持续报 `Could not resolve project identity`，`memories` 表 0 行，`historian_runs` 0 行
+   - 根因：上一轮把 `XDG_CONFIG_HOME` 劫持回退后，Magic Context 的 `configHome()` 回到 `~/.config`，而配置文件一直留在 `~/.pi/agent/magic-context-config/cortexkit/`。日志 `config loaded from` 显示前 19 次走旧路径（劫持期）、之后全部回退默认值——即**整份配置（historian 模型、compaction、memory、dreamer 等）长期未生效**
+   - 修复：真实配置迁到 `~/.config/cortexkit/magic-context.jsonc`（`configHome()` 认的位置），旧路径改为指向它的 symlink，两边兼容
+   - 同时启用 `allow_home_project: true`（user 级顶层键，注意不是 `project.allow_home_project`；project 级会被忽略）+ `~` 建为 git 仓库（`*` 全忽略、只跟踪 `.gitignore`），home 得到稳定的 `git:<sha>` 项目身份
+   - 验证：`ctx_memory write` → `Saved memory [ID: 1]`，`ctx_note write` → `Saved session note #1`，archive/dismiss 均正常；`memories.project_path = git:511ad148…`；测试记录已清理
+
+4. **移除不可用模型**
+   - `apibasis/gpt-5.5`（实测 404）与 `apibasis/gpt-5.6-luna`（实测 503 无可用渠道）已从 `models.json` 删除，apibasis 保留 `gpt-5.6-sol` / `gpt-5.6-terra`；模型总数 43 → 41
+
+### 已知未解决
+
+- Magic Context 的 `ctx_memory` 仍要求：cwd 是 git 仓库（或在 `allow_home_project` 下是 home），且仓库至少有一个 commit；非 git 子目录（如 `~/tmp/xxx`）下仍不可写
+- `~/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc` 现为 symlink，若某天删除 `~/.config/cortexkit/` 会导致配置失效
+
 ## 2026-10-23 - Major Cleanup and Fixes
 
 ### P1 修复（功能失败）
@@ -101,7 +138,7 @@
 
 2. **/use-balanced 指向单点故障节点**
    - 从 `magpie/huanling-deepseek/deepseek-v4.1-flash`（余额不足）改为 `magpie/auto/deepseek-v4.1-flash`（分组容错）
-   - 校准 auto/deepseek-v4.1-flash 元数据：contextWindow=65536, maxTokens=8192（避免预算失真）
+   - 校准 auto/deepseek-v4.1-flash 元数据：contextWindow=1048576, maxTokens=393216（与网关 `/v1/models` 自报一致；早期误写 65536/8192 会让 native 压缩阈值降到约 32k，已于同日修正）
 
 ### P1 修复（策略与文档矛盾）
 
