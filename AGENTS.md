@@ -31,17 +31,17 @@ sweep 专门用于大型本地代码库的多角度探索，普通搜索直接�
 
 ## 记忆
 
-用户长期偏好在 memory/RESIDENT.md；项目结论使用当前项目的 .pi/MEMORY.md。
+用户长期偏好在 AGENTS.md；项目结论使用当前项目的 .pi/MEMORY.md。
 /remember 写入项目笔记，/memory 查看，/forget 清空。只保存有复用价值的已确认结论。
 临时任务进度保留在会话里。Magic Context 默认启用；单次运行可用 PI_MAGIC_CONTEXT_OFF=1 关闭。
 
 ## 权限
 
-默认 `/permission auto`：项目内读写、普通 Shell、网页读取和已配置的子 Agent 按策略放行；项目外写入、敏感路径、提权/高影响删除、网络发布以及未知工具需确认。`/permission manual` 会询问每次写入和 Shell；`locked` 拒绝需要询问的操作；`full` 本会话不拦截。该扩展是工具调用前的策略确认，不是操作系统沙箱。
+默认 `/permission auto`：项目内读写、普通 Shell、网页读取和已配置的子 Agent 按策略放行；项目外写入、敏感路径、提权/高影响删除、网络发布（git push、npm publish 等）需确认。`/permission manual` 会询问每次写入和 Shell；`locked` 拒绝需要询问的操作；`full` 本会话不拦截。该扩展是工具调用前的策略确认，不是操作系统沙箱。
 高影响或需求不明确的方案选择使用 `ask_user`；不要为普通、已明确的操作重复确认。
 
 ## 快捷命令
 
-/use-fast：DeepSeek Flash / low；/use-balanced：DeepSeek V4.1 Flash / medium。
+/use-fast：DeepSeek Flash / low；/use-balanced：auto/deepseek-v4.1-flash (分组容错) / medium。
 /use-deep：DeepSeek Pro / high；/use-gpt：GPT Sol / high。
 /agent-status 查看实际模型和工具；/undo list 与 /undo last 查看或恢复 edit/write 前快照。

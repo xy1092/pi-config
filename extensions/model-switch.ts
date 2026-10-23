@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const presets = {
   fast: ["deepseek", "deepseek-v4-flash", "low"],
-  balanced: ["magpie", "huanling-deepseek/deepseek-v4.1-flash", "medium"],
+  balanced: ["magpie", "auto/deepseek-v4.1-flash", "medium"],
   deep: ["deepseek", "deepseek-v4-pro", "high"],
   gpt: ["apibasis", "gpt-5.6-sol", "high"],
 } as const;

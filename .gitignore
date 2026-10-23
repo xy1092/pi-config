@@ -23,3 +23,5 @@ node_modules/
 # 日志
 *.log
 audit/*.jsonl
+models.json.bak-*
+auth.json.bak-*
