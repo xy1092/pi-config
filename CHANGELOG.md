@@ -137,3 +137,52 @@
 2. 验证子代理可用性（explorer-fast、analyst-deep、implementer 等）
 3. 确认 git push 触发权限确认
 4. 检查 auto/deepseek-v4.1-flash 的输出不会被截断
+
+## 2026-10-23 (Late Evening) - Critical Context Window Fix
+
+### P0 修复（压缩抖动）
+
+1. **auto/deepseek-v4.1-flash contextWindow 错误**
+   - 修正：65,536 → 1,048,576（与 magpie 网关和其他变体一致）
+   - 修正 maxTokens：8,192 → 393,216（官方实际输出上限）
+   - 影响：压缩阈值从 32,768 提升至 1,015,808
+   - **摘要预算：2.7K → 985K**（避免频繁压缩抖动）
+
+### P1 修复（元数据与架构）
+
+2. **magpie 模型 cost 缺失**
+   - 补全 6 个模型的 cost 字段（auto/deepseek、auto/gpt-6、huanling 变体）
+   - 影响：费用显示完整
+
+3. **记忆系统三套并存**
+   - 禁用 pi-memory 扩展，移至归档
+   - 保留 Magic Context 作为唯一记忆层（ctx_memory/ctx_note）
+   - 更新 AGENTS.md 引用
+
+4. **apibasis 模型缺少图像输入**
+   - 为 gpt-5.5/5.6-* 添加 `input: ["text", "image"]`
+   - 影响：/use-gpt 和 implementer/planner/reviewer 可处理截图
+
+### P2 修复（清理与维护）
+
+5. **archive 冗余**
+   - 删除 unused-dependencies/（687MB ONNX）
+   - archive 从 687MB 缩减至 9MB
+
+6. **审计日志无轮转**
+   - 在 pi-approval/index.ts 实现内存轮转
+   - 每 100 次调用保留最近 1000 行
+
+### 累计效果
+
+- **空间节省：1.6GB**
+  - 687MB ONNX（本轮）
+  - 678MB ONNX vendor（第一轮）
+  - 252MB npm（第二轮）
+- **架构简化：** 单一记忆系统
+- **稳定性：** 避免压缩抖动（985K vs 2.7K 预算）
+- **功能完整：** 图像输入 + 费用显示
+
+### Git 历史
+
+6 commits，从零到完整可用配置。
