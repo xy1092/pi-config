@@ -32,7 +32,7 @@ sweep 专门用于大型本地代码库的多角度探索，普通搜索直接�
 ## 记忆
 
 用户长期偏好在 AGENTS.md；项目结论使用当前项目的 .pi/MEMORY.md。
-/remember 写入项目笔记，/memory 查看，/forget 清空。只保存有复用价值的已确认结论。
+使用 Magic Context 的 ctx_memory 和 ctx_note 管理项目记忆。只保存有复用价值的已确认结论。
 临时任务进度保留在会话里。Magic Context 默认启用；单次运行可用 PI_MAGIC_CONTEXT_OFF=1 关闭。
 
 ## 权限

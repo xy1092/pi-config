@@ -192,3 +192,27 @@ export default function (pi: ExtensionAPI) {
     handler: setPermissionMode,
   });
 }
+
+// 审计日志轮转（保留最近 1000 行）
+function rotateAuditLog() {
+  const logPath = join(__dirname, "audit", "decisions.jsonl");
+  try {
+    const lines = readFileSync(logPath, "utf8").split("\n").filter(Boolean);
+    if (lines.length > 1000) {
+      writeFileSync(logPath, lines.slice(-1000).join("\n") + "\n");
+    }
+  } catch (err: any) {
+    if (err.code !== "ENOENT") throw err;
+  }
+}
+
+// 每 100 次审计调用轮转一次
+let auditCallCount = 0;
+const originalAudit = audit;
+function audit(...args: Parameters<typeof originalAudit>) {
+  originalAudit(...args);
+  if (++auditCallCount >= 100) {
+    auditCallCount = 0;
+    rotateAuditLog();
+  }
+}
