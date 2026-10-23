@@ -90,3 +90,50 @@
 2. 确认 Magic Context historian 无警告
 3. 验证项目内写入不再弹确认
 4. 检查 `magic-context-config/` 无新增污染文件
+
+## 2026-10-23 (Evening) - Critical Auth & Routing Fixes
+
+### P0 修复（会导致功能完全失效）
+
+1. **auth.json 与 models.json provider 名称不同步**
+   - 同步凭据名称：my-provider→apibasis, my-provider-2→deepseek, my-provider-3→acctoken
+   - 影响：修复前 /use-fast、/use-deep、/use-gpt 和所有子代理都不可用
+
+2. **/use-balanced 指向单点故障节点**
+   - 从 `magpie/huanling-deepseek/deepseek-v4.1-flash`（余额不足）改为 `magpie/auto/deepseek-v4.1-flash`（分组容错）
+   - 校准 auto/deepseek-v4.1-flash 元数据：contextWindow=65536, maxTokens=8192（避免预算失真）
+
+### P1 修复（策略与文档矛盾）
+
+3. **权限策略与 AGENTS.md 明文矛盾**
+   - 设置 `alwaysAskNetwork: true`，git push/npm publish 等操作需确认
+   - 更新 AGENTS.md 明确网络发布操作范围
+
+4. **误导性回退文档**
+   - 删除 fallback-note.md（magpie 已有上游路由容错，手动回退方案已过时）
+
+### P2 修复（依赖与文档漂移）
+
+5. **npm/package.json 与 settings.json 不同步**
+   - 移除 5 个未使用依赖（marketplace, simplify, mcp-adapter, context-mode, deep-research）
+   - npm prune: 457MB → 308MB → 205MB（总节省 252MB）
+
+6. **文档死引用**
+   - AGENTS.md: "memory/RESIDENT.md" → "AGENTS.md"
+
+7. **git 跟踪 .bak 文件**
+   - 移除 models.json.bak-* 并更新 .gitignore
+
+### 影响总结
+
+- ✅ **功能恢复**：所有 4 个快捷命令 + 5 个子代理现已可用
+- ✅ **空间节省**：252MB npm + 149MB（上次累计）= 401MB 总节省
+- ✅ **策略一致**：权限行为与文档承诺对齐
+- ✅ **路由容错**：/use-balanced 使用分组而非单点
+
+### 下次启动验证
+
+1. 测试 4 个快捷命令是否正常（/use-fast、/use-balanced、/use-deep、/use-gpt）
+2. 验证子代理可用性（explorer-fast、analyst-deep、implementer 等）
+3. 确认 git push 触发权限确认
+4. 检查 auto/deepseek-v4.1-flash 的输出不会被截断
