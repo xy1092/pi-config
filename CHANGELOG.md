@@ -36,6 +36,13 @@
 - 验证（headless `pi -p`，无 UI 时 `ask` 即阻断）：写 `~/.pi/agent/tmp/approval-ok.txt` 成功；写 `~/approval-blocked.txt` 被阻；写 `.../pi-approval/probe.ts` 被阻
 - AGENTS.md「权限」节同步说明
 
+### 5. 开启 dreamer（后台记忆整理）
+
+- `dreamer.disable: true → false`，`dreamer.pi.model = magpie/auto/deepseek-v4.1-flash`
+- 调度保留库内置默认（map-memories 02:00、verify 03:00、promote/refresh-primers 03:00、compress-cues 04:00、retrospective 05:00、classify-memories 06:00），只把 `curate` 改成每周一 04:00（内置是每天）
+- 验证：冷启动日志 `registered dreamer (map-memories 0 2 * * *, verify 0 3 * * *, curate 0 4 * * 1, …, review-user-memories 0 4 * * *)`，无模型未找到警告、无 config note
+- 已知限制（不是缺陷）：dreamer 的调度器是 pi 进程内 15 分钟轮询（`DREAM_TIMER_INTERVAL_MS`，timer 已 unref），**只有 pi 在跑时才会触发**，没有系统级 daemon；且内置窗口在凌晨 2–6 点，实际只在那些时段有 pi 会话时执行
+
 ### 已知未解决
 
 - magic-context 存储（`~/.pi/agent/magic-context-storage`）在 Engram 备份目录之外，日志每次启动给一条 WARN；有意为之（不污染 XDG），如需备份另做

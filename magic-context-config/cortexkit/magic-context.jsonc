@@ -3,7 +3,15 @@
   "allow_home_project": true,
   "compaction": { "enabled": true },
   "historian": { "disable": false, "pi": { "model": "magpie/auto/deepseek-v4.1-flash" } },
-  "dreamer": { "disable": true, "inject_docs": false },
+  "dreamer": {
+    "disable": false,
+    "inject_docs": false,
+    "pi": { "model": "magpie/auto/deepseek-v4.1-flash" },
+    "tasks": {
+      "review-user-memories": { "schedule": "0 4 * * *" },
+      "curate": { "schedule": "0 4 * * 1" }
+    }
+  },
   "embedding": { "provider": "off" },
   "memory": {
     "enabled": true,
