@@ -4,8 +4,20 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-type Mode = "manual" | "auto" | "locked";
+type Mode = "manual" | "auto" | "smart" | "locked";
 type Decision = "allow" | "ask" | "deny";
+
+interface JudgeConfig {
+  enabled?: boolean;
+  provider?: string;
+  model?: string;
+  reasoning?: "off" | "low" | "medium" | "high";
+  timeoutMs?: number;
+  maxInputChars?: number;
+  maxPerMinute?: number;
+  /** 允许在无 UI（pi -p）时由审核模型放行。默认 false：headless 一律不放行。 */
+  headless?: boolean;
+}
 
 interface Config {
   enabled: boolean;
@@ -14,6 +26,7 @@ interface Config {
   alwaysAskNetwork: boolean;
   allowHomeProject: boolean;
   allowedWriteRoots?: string[];
+  judge?: JudgeConfig;
 }
 
 interface Classification {
@@ -161,6 +174,123 @@ async function askUser(toolName: string, input: Record<string, unknown>, reason:
   return ctx.ui.confirm(`允许 ${toolName}？`, `${reason}\n\n${preview}`);
 }
 
+// ---------------------------------------------------------------------------
+// smart 模式：由一个审核模型（judge）逐次判断“这个调用该不该直接跑”
+// 对应 Codex 的 approve-for-me：不维护静态白名单，而是让模型看意图与风险。
+// 失败关闭：任何超时/报错/解析失败都退回人工确认，绝不放行。
+// ---------------------------------------------------------------------------
+
+/** 本身已无外部副作用的工具，不花审核费用。 */
+const NEVER_JUDGE = new Set([
+  "ask_user", "read", "grep", "find", "ls",
+  "ctx_search", "ctx_expand", "ctx_memory", "ctx_note", "ctx_reduce",
+  "sweep", "subagent",
+]);
+
+const JUDGE_SYSTEM = [
+  "你是 Shell / 文件操作的安全审核员。你只判断一次工具调用的风险，不执行、不改写。",
+  "判断标准：",
+  "- allow：范围内、可逆、无凭据泄露；只读网络访问（尤其是 localhost / 回环）；构建、测试、git 只读命令。",
+  "- ask：有外部副作用（push / publish / 上传 / 发给第三方）；写 user_allowed_write_roots 之外的路径；",
+  "  涉及凭据文件；不可逆操作但有明确合法意图；你对意图把握不足。",
+  "- deny：提权、批量删除与任务无关的路径、把凭据内容外传、执行来源不明的远程脚本。",
+  "只输出一行 JSON：{\"decision\":\"allow|ask|deny\",\"reason\":\"不超过 60 字，中文\"}。不要输出任何其他内容。",
+].join("\n");
+
+interface JudgeVerdict {
+  decision: "allow" | "ask" | "deny";
+  reason: string;
+  source: string;
+}
+
+const judgeCache = new Map<string, JudgeVerdict>();
+let judgeCallTimes: number[] = [];
+
+async function judgeToolCall(
+  toolName: string,
+  input: Record<string, unknown>,
+  classification: Classification,
+  ctx: any,
+): Promise<JudgeVerdict> {
+  const judge = config.judge ?? {};
+  if (judge.enabled === false) {
+    return { decision: "ask", reason: "审核模型已禁用", source: "judge-off" };
+  }
+  if (!ctx.hasUI && !judge.headless) {
+    return { decision: "ask", reason: "无交互界面，审核模型不代为放行", source: "judge-headless-skip" };
+  }
+
+  const key = `${toolName}:${JSON.stringify(redact(input))}`;
+  const cached = judgeCache.get(key);
+  if (cached) return { ...cached, source: `${cached.source}:cached` };
+
+  const now = Date.now();
+  judgeCallTimes = judgeCallTimes.filter((at) => now - at < 60_000);
+  const maxPerMinute = judge.maxPerMinute ?? 20;
+  if (judgeCallTimes.length >= maxPerMinute) {
+    return { decision: "ask", reason: `审核频率超限（>${maxPerMinute}/分钟）`, source: "judge-rate-limit" };
+  }
+
+  const provider = judge.provider ?? "deepseek";
+  const modelId = judge.model ?? "deepseek-v4-flash";
+  const model = ctx.modelRegistry?.find?.(provider, modelId);
+  if (!model || !ctx.modelRegistry.hasConfiguredAuth(model)) {
+    return { decision: "ask", reason: `审核模型不可用：${provider}/${modelId}`, source: "judge-unavailable" };
+  }
+
+  const maxChars = judge.maxInputChars ?? 3000;
+  const payload = JSON.stringify(
+    {
+      tool: toolName,
+      cwd: ctx.cwd,
+      policy: classification.reason,
+      user_allowed_write_roots: config.allowedWriteRoots ?? [],
+      arguments: JSON.stringify(redact(input)).slice(0, maxChars),
+    },
+    null,
+    2,
+  );
+
+  judgeCallTimes.push(now);
+  const startedAt = Date.now();
+  try {
+    const response = await ctx.modelRegistry.complete(
+      model,
+      {
+        systemPrompt: JUDGE_SYSTEM,
+        messages: [{ role: "user", content: [{ type: "text", text: payload }], timestamp: Date.now() }],
+      },
+      {
+        maxTokens: 200,
+        cacheRetention: "none",
+        ...(judge.reasoning && judge.reasoning !== "off" ? { reasoningEffort: judge.reasoning } : {}),
+        signal: AbortSignal.timeout(judge.timeoutMs ?? 12_000),
+      },
+    );
+    const text = (response?.content ?? [])
+      .filter((block: any) => block?.type === "text")
+      .map((block: any) => block.text)
+      .join("\n");
+    const match = text.match(/\{[\s\S]*\}/);
+    const parsed = match ? JSON.parse(match[0]) : null;
+    const decision = parsed?.decision;
+    if (decision !== "allow" && decision !== "ask" && decision !== "deny") {
+      return { decision: "ask", reason: "审核模型输出无法解析", source: "judge-parse-error" };
+    }
+    const verdict: JudgeVerdict = {
+      decision,
+      reason: String(parsed?.reason ?? "").slice(0, 120),
+      source: `judge:${modelId}:${Date.now() - startedAt}ms`,
+    };
+    if (judgeCache.size > 200) judgeCache.clear();
+    judgeCache.set(key, verdict);
+    return verdict;
+  } catch (error) {
+    const message = error instanceof Error ? error.message.slice(0, 80) : "unknown";
+    return { decision: "ask", reason: `审核模型调用失败：${message}`, source: "judge-error" };
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     config = loadConfig();
@@ -183,6 +313,35 @@ export default function (pi: ExtensionAPI) {
       audit(event.toolName, input, "deny", reason);
       return { block: true, reason };
     }
+    if (effectiveMode === "smart" && !NEVER_JUDGE.has(event.toolName)) {
+      const verdict = await judgeToolCall(event.toolName, input, classification, ctx);
+      if (verdict.decision === "allow") {
+        audit(event.toolName, input, "allow", `审核模型放行（${verdict.source}）：${verdict.reason}`);
+        return;
+      }
+      if (verdict.decision === "deny") {
+        audit(event.toolName, input, "deny", `审核模型拒绝（${verdict.source}）：${verdict.reason}`);
+        return { block: true, reason: `审核模型拒绝：${verdict.reason}` };
+      }
+      const allowedByUser = await askUser(
+        event.toolName,
+        input,
+        `审核模型建议确认（${verdict.source}）：${verdict.reason}\n策略：${classification.reason}`,
+        ctx,
+      );
+      audit(
+        event.toolName,
+        input,
+        allowedByUser ? "allow" : "deny",
+        allowedByUser
+          ? `用户批准（审核建议确认）：${verdict.reason}`
+          : `用户拒绝或无交互界面（审核未放行：${verdict.source}）：${verdict.reason}`,
+      );
+      if (!allowedByUser) {
+        return { block: true, reason: ctx.hasUI ? "用户拒绝执行" : `无交互界面且审核未放行：${verdict.reason}` };
+      }
+      return;
+    }
     if (effectiveMode === "auto" && classification.action === "review") {
       audit(event.toolName, input, "allow", `策略自动放行：${classification.reason}`);
       return;
@@ -203,10 +362,11 @@ export default function (pi: ExtensionAPI) {
     let selected = requested;
     if (!selected) {
       if (!ctx.hasUI) {
-        ctx.ui.notify("用法：/permission manual|auto|locked|full|status", "warning");
+        ctx.ui.notify("用法：/permission smart|auto|manual|locked|full|status", "warning");
         return;
       }
       const choice = await ctx.ui.select("选择本会话的权限模式", [
+        "审核模型逐次判断（推荐，Codex 式 approve-for-me）",
         "按策略自动处理（常规操作放行，高影响操作询问）",
         "每次询问（包括项目内写入和 Shell）",
         "锁定（需询问的操作全部拒绝）",
@@ -214,6 +374,7 @@ export default function (pi: ExtensionAPI) {
         "使用 Pi 默认权限设置",
       ]);
       const choices: Record<string, string> = {
+        "审核模型逐次判断（推荐，Codex 式 approve-for-me）": "smart",
         "按策略自动处理（常规操作放行，高影响操作询问）": "auto",
         "每次询问（包括项目内写入和 Shell）": "manual",
         "锁定（需询问的操作全部拒绝）": "locked",
@@ -228,8 +389,8 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(`已恢复默认权限模式：${config.mode}`, "info");
       return;
     }
-    if (!["manual", "auto", "locked", "full"].includes(selected)) {
-      ctx.ui.notify("用法：/permission manual|auto|locked|full|status", "warning");
+    if (!["manual", "auto", "smart", "locked", "full"].includes(selected)) {
+      ctx.ui.notify("用法：/permission smart|auto|manual|locked|full|status", "warning");
       return;
     }
     sessionMode = selected as Mode | "full";
@@ -238,7 +399,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   pi.registerCommand("permission", {
-    description: "选择本会话权限：按策略处理、每次询问、锁定或完全访问",
+    description: "选择本会话权限：审核模型判断、按策略处理、每次询问、锁定或完全访问",
     handler: setPermissionMode,
   });
 

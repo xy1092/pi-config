@@ -10,6 +10,7 @@ extensions/pi-safety/shots/
 
 # 临时和缓存
 tmp/
+web-search-cache/
 *.bak
 *.backup
 *.tmp

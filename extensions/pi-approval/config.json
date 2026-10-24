@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "mode": "auto",
+  "mode": "smart",
   "allowProjectWrites": true,
   "allowHomeProject": false,
   "allowedWriteRoots": [
@@ -10,5 +10,15 @@
     "~/ppt-master",
     "~/tmp"
   ],
-  "alwaysAskNetwork": true
+  "alwaysAskNetwork": true,
+  "judge": {
+    "enabled": true,
+    "provider": "deepseek",
+    "model": "deepseek-v4-flash",
+    "reasoning": "off",
+    "timeoutMs": 12000,
+    "maxInputChars": 3000,
+    "maxPerMinute": 20,
+    "headless": false
+  }
 }

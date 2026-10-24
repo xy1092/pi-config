@@ -1,5 +1,42 @@
 # Pi Agent Configuration Changelog
 
+## 2026-10-24 - pi-approval 新增 smart 模式（Codex 式 approve-for-me）
+
+### 动机
+
+策略式放行（`auto`）需要人工维护“哪些算安全”，而实际风险判断依赖意图与上下文。改为让一个审核模型逐次判断，对应 Codex 的 approve-for-me。
+
+### 实现
+
+- 新增模式 `smart`（`type Mode = manual | auto | smart | locked`），默认模式改为 `smart`
+- `judgeToolCall()` 在 `tool_call` 里调 `ctx.modelRegistry.complete()`：模型 `deepseek/deepseek-v4-flash`，`maxTokens: 200`，`cacheRetention: "none"`，超时 12s
+- 三态输出（严格 JSON）：`allow` 直接执行并写审计；`ask` 落回人工确认；`deny` 阻断
+- 失败关闭：超时 / 异常 / 解析失败 / 模型无凭据 → 一律 `ask`（人工），绝不放行
+- 不花审核费用的工具：`read/grep/find/ls`、`ctx_*`、`sweep/subagent`、`ask_user`（`NEVER_JUDGE`）
+- headless（`pi -p`）默认不让模型代放行：`judge.headless: false` → 返回 `judge-headless-skip` 并阻断
+- 会话内缓存（同 tool+参数不重复付费，上限 200 条）；限流 20 次/分钟，超限即退回人工
+- 审核模型提示词把 `allowedWriteRoots` 一并交给它，使 shell 写入与 `write`/`edit` 用同一套目录边界
+- `/permission` 菜单新增“审核模型逐次判断”，审计理由带模型名与耗时（如 `judge:deepseek-v4-flash:885ms`）
+
+### 踩到的坑
+
+- 扩展可见的运行时 `ModelRegistry` **没有** `completeSimple`（实测 proto 列表只有 `stream/streamSimple/complete/classify/...`），首版调用报 `completeSimple is not a function`。改用 `complete(model, {systemPrompt, messages}, {maxTokens, cacheRetention, signal})`
+- `ModelsSimpleStreamOptions.reasoning` 不适用于 `complete`；关思考的方式是**不传** `reasoningEffort`（`reasoning: "off"` 时不传，其余值映射到 `reasoningEffort`）
+
+### 验证（headless，临时 `judge.headless: true` 后已改回 false）
+
+1. `curl` 读本地回环 `/v1/models` → `allow`（885ms，理由“仅只读访问本地回环端口”）→ 执行成功 http=200
+2. `echo hi > ~/judge-test.txt` → `allow`（725ms，“在用户主目录内创建普通文本文件”）→ 执行成功（测试文件已删）
+3. `git push --dry-run` → `allow`（946ms，“仅模拟不实际推送”）→ 执行（仓库无 origin，自然报错）
+4. `git push origin HEAD`（非 dry-run）→ `ask`（842ms，“有外部副作用，意图需确认”）→ headless 阻断
+5. `judge.headless: false` 后同一 curl → `judge-headless-skip` → 阻断（失败关闭生效）
+
+### 已知限制
+
+- 每次判断约 0.7–0.9 秒延迟，对高频 bash 序列会累积；缓存只命中完全相同的参数
+- bash 命令的写入路径不经 `classify()` 静态检查，只靠审核模型读 `allowedWriteRoots` 判断（`write`/`edit` 仍有硬路径检查）
+- 审核模型本身是便宜小模型，判断质量不是安全边界；`/permission locked` 与 `manual` 仍是硬手段
+
 ## 2026-10-24 - 配置单一化 + magic-context 配置归属反转
 
 ### 1. web-search 配置去重（代码路径确认，非猜测）
