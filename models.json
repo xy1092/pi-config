@@ -22,16 +22,10 @@
             "high": "high",
             "low": "low",
             "max": "max",
-            "medium": "medium",
-            "minimal": "minimal",
-            "off": "none",
-            "xhigh": "xhigh"
-          },
-          "cost": {
-            "input": 0.015,
-            "output": 0.06,
-            "cacheRead": 0.0015,
-            "cacheWrite": 0.015
+            "medium": null,
+            "minimal": null,
+            "off": null,
+            "xhigh": null
           }
         },
         {
@@ -154,12 +148,6 @@
             "minimal": null,
             "off": "none",
             "xhigh": "xhigh"
-          },
-          "cost": {
-            "input": 5,
-            "output": 15,
-            "cacheRead": 0.5,
-            "cacheWrite": 5
           }
         },
         {
@@ -234,7 +222,7 @@
             "high": "high",
             "low": "low",
             "max": "max",
-            "medium": "medium",
+            "medium": null,
             "minimal": null,
             "off": null,
             "xhigh": null
@@ -393,12 +381,6 @@
             "minimal": null,
             "off": null,
             "xhigh": null
-          },
-          "cost": {
-            "input": 0.015,
-            "output": 0.06,
-            "cacheRead": 0.0015,
-            "cacheWrite": 0.015
           }
         },
         {
@@ -419,12 +401,6 @@
             "minimal": null,
             "off": "none",
             "xhigh": "xhigh"
-          },
-          "cost": {
-            "input": 5,
-            "output": 15,
-            "cacheRead": 0.5,
-            "cacheWrite": 5
           }
         },
         {
@@ -629,12 +605,6 @@
             "minimal": null,
             "off": null,
             "xhigh": null
-          },
-          "cost": {
-            "input": 0.015,
-            "output": 0.06,
-            "cacheRead": 0.0015,
-            "cacheWrite": 0.015
           }
         },
         {
@@ -687,12 +657,6 @@
             "minimal": null,
             "off": "none",
             "xhigh": "xhigh"
-          },
-          "cost": {
-            "input": 5,
-            "output": 15,
-            "cacheRead": 0.5,
-            "cacheWrite": 5
           }
         },
         {
@@ -835,7 +799,7 @@
             "high": "high",
             "low": "low",
             "max": "max",
-            "medium": "medium",
+            "medium": null,
             "minimal": null,
             "off": "none",
             "xhigh": null
@@ -861,7 +825,7 @@
             "high": "high",
             "low": "low",
             "max": "max",
-            "medium": "medium",
+            "medium": null,
             "minimal": null,
             "off": "none",
             "xhigh": null

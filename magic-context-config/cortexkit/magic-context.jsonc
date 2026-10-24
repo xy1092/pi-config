@@ -1,1 +1,17 @@
-/home/xy/.config/cortexkit/magic-context.jsonc
+{
+  "enabled": true,
+  "allow_home_project": true,
+  "compaction": { "enabled": true },
+  "historian": { "disable": false, "pi": { "model": "magpie/auto/deepseek-v4.1-flash" } },
+  "dreamer": { "disable": true, "inject_docs": false },
+  "embedding": { "provider": "off" },
+  "memory": {
+    "enabled": true,
+    "injection_budget_tokens": 1000,
+    "auto_promote": false,
+    "auto_search": { "enabled": false },
+    "git_commit_indexing": { "enabled": false }
+  },
+  "pi": { "subagent_extensions": [] },
+  "historian_timeout_ms": 180000
+}

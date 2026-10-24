@@ -1,5 +1,6 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -11,6 +12,8 @@ interface Config {
   mode: Mode;
   allowProjectWrites: boolean;
   alwaysAskNetwork: boolean;
+  allowHomeProject: boolean;
+  allowedWriteRoots?: string[];
 }
 
 interface Classification {
@@ -56,6 +59,29 @@ function targetPath(input: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function gitRoot(cwd: string): string | undefined {
+  try {
+    return execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// home 目录本身是 git 仓库（只为了 magic-context 的项目身份），所以从 ~ 里写入不能
+// 靠 "在仓库内" 自动放行。这里显式列出真正要放行的目录：写这些目录不询问，其余 home
+// 路径仍然询问。支持 "~/" 前缀。
+function insideAllowedWriteRoot(absolute: string): string | undefined {
+  const home = resolve(process.env.HOME ?? "");
+  for (const raw of config.allowedWriteRoots ?? []) {
+    const root = resolve(raw.startsWith("~/") ? join(home, raw.slice(2)) : raw);
+    if (absolute === root || absolute.startsWith(`${root}/`)) return root;
+  }
+  return undefined;
+}
+
 function classify(toolName: string, input: Record<string, unknown>, cwd: string): Classification {
   if (toolName === "ask_user") return { action: "allow", reason: "用户交互工具" };
   const path = targetPath(input);
@@ -66,12 +92,32 @@ function classify(toolName: string, input: Record<string, unknown>, cwd: string)
   if (["write", "edit"].includes(toolName)) {
     if (!path) return { action: "ask", reason: "写入目标路径不可用" };
     const absolute = resolve(cwd, path);
-    const projectRoot = resolve(cwd);
-    const insideProject = absolute === projectRoot || absolute.startsWith(`${projectRoot}/`);
-    if (!insideProject || !config.allowProjectWrites) {
-      return { action: "ask", reason: insideProject ? "项目写入自动放行已关闭" : "目标位于当前项目之外" };
+    if ((absolute === extensionDir || absolute.startsWith(`${extensionDir}/`)) && /\.(?:ts|js|mjs|cjs|json5)$|package\.json$/.test(absolute)) {
+      return { action: "ask", reason: "目标是审批扩展代码，不被放行目录绕过" };
     }
-    return { action: "review", reason: "当前项目内的文件修改" };
+    const allowedRoot = insideAllowedWriteRoot(absolute);
+    if (allowedRoot && config.allowProjectWrites) {
+      return { action: "review", reason: `写入已放行目录 ${allowedRoot}` };
+    }
+    const repositoryRoot = gitRoot(cwd);
+    const home = resolve(process.env.HOME ?? "");
+    const isHomeRepository = repositoryRoot === home;
+    const insideProject = Boolean(
+      repositoryRoot &&
+      absolute !== home &&
+      absolute.startsWith(`${repositoryRoot}/`),
+    );
+    if (!insideProject || !config.allowProjectWrites || (isHomeRepository && !config.allowHomeProject)) {
+      const reason = !repositoryRoot
+        ? "当前目录不在 Git 项目内"
+        : isHomeRepository && !config.allowHomeProject
+          ? "当前 Git 根目录是 home 目录"
+          : !insideProject
+            ? "目标位于当前 Git 项目之外"
+            : "项目写入自动放行已关闭";
+      return { action: "ask", reason };
+    }
+    return { action: "review", reason: "当前 Git 项目内的文件修改" };
   }
 
   if (toolName === "bash") {
@@ -85,7 +131,10 @@ function classify(toolName: string, input: Record<string, unknown>, cwd: string)
   }
 
   if (["web_search", "fetch_content", "get_search_content", "source_check"].includes(toolName)) {
-    return { action: "review", reason: "用户可见的网页读取工具" };
+    return {
+      action: config.alwaysAskNetwork ? "ask" : "review",
+      reason: config.alwaysAskNetwork ? "网络读取操作" : "用户可见的网页读取工具",
+    };
   }
   if (["subagent", "sweep", "ctx_search", "ctx_memory", "ctx_note", "ctx_expand", "ctx_reduce"].includes(toolName)) {
     return { action: "review", reason: "已配置的本地 Agent 或记忆工具" };

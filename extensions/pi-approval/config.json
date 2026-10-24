@@ -2,5 +2,13 @@
   "enabled": true,
   "mode": "auto",
   "allowProjectWrites": true,
+  "allowHomeProject": false,
+  "allowedWriteRoots": [
+    "~/.pi/agent",
+    "~/.agents",
+    "~/projects",
+    "~/ppt-master",
+    "~/tmp"
+  ],
   "alwaysAskNetwork": true
 }

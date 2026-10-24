@@ -38,6 +38,8 @@ sweep 专门用于大型本地代码库的多角度探索，普通搜索直接�
 ## 权限
 
 默认 `/permission auto`：项目内读写、普通 Shell、网页读取和已配置的子 Agent 按策略放行；项目外写入、敏感路径、提权/高影响删除、网络发布（git push、npm publish 等）需确认。`/permission manual` 会询问每次写入和 Shell；`locked` 拒绝需要询问的操作；`full` 本会话不拦截。该扩展是工具调用前的策略确认，不是操作系统沙箱。
+
+home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项目身份），因此不能靠「在仓库内」放行 home 下的写入。真正自动放行的目录写在 `extensions/pi-approval/config.json` 的 `allowedWriteRoots`：`~/.pi/agent`、`~/.agents`、`~/projects`、`~/ppt-master`、`~/tmp`。home 下其余路径仍然询问；审批扩展自身的 `.ts/.js/package.json` 即使位于 `~/.pi/agent` 也必须确认，防止改白名单绕过。无 UI（`pi -p`）时询问类操作直接阻止。
 高影响或需求不明确的方案选择使用 `ask_user`；不要为普通、已明确的操作重复确认。
 
 ## 快捷命令

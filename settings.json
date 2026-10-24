@@ -1,7 +1,14 @@
 {
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
   "defaultProvider": "magpie",
   "defaultModel": "auto/deepseek-v4.1-flash",
   "defaultThinkingLevel": "medium",
+  "enabledModels": [
+    "magpie/auto/*",
+    "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-v4-pro",
+    "apibasis/gpt-5.6-sol"
+  ],
   "defaultTools": [
     "read",
     "bash",

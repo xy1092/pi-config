@@ -1,5 +1,46 @@
 # Pi Agent Configuration Changelog
 
+## 2026-10-24 - 配置单一化 + magic-context 配置归属反转
+
+### 1. web-search 配置去重（代码路径确认，非猜测）
+
+- `pi-web-access` 的 `getWebSearchConfigDir()` 顺序为：`PI_CODING_AGENT_DIR` → `$XDG_CONFIG_HOME/pi` → `~/.pi/agent`（存在 `web-search.json` 即用）→ `~/.pi`
+- 本机 `PI_CODING_AGENT_DIR` / `XDG_CONFIG_HOME` 均未设置，故**实际生效的一直是 `~/.pi/agent/web-search.json`**；`~/.pi/web-search.json` 与 `~/.pi/web-search-cache` 是从未被读取的死配置
+- 已归档到 `archive/legacy-home-files-20261024/`
+- 同时归档 `~/.pi/context-mode/`（8 月遗留 sqlite，仓库内无任何引用）
+
+### 2. magic-context 配置归属反转（原风险：删 `~/.config/cortexkit/` 即静默失效）
+
+- 真文件移到仓库内 `magic-context-config/cortexkit/magic-context.jsonc`（git 跟踪）
+- `~/.config/cortexkit` 改为**目录级 symlink** 指向该目录（原来是反方向的单文件 symlink）
+- 库的 canonical 路径 `$XDG_CONFIG_HOME/cortexkit/magic-context.jsonc` 依旧命中，不会触发 "reading legacy config ... until migration completes" 警告，也不会被自动迁移走
+- 选目录级 symlink 而非文件级：库的配置迁移用 temp+rename 原子写，rename 经目录 symlink 仍落在仓库内，不会被替换成脱管文件
+- 两份 `.bak` 归档清理
+
+### 验证（实测）
+
+- `MAGIC_CONTEXT_LOG_PATH=/tmp/mc-verify.log pi -p`：日志 `config loaded from: ~/.config/cortexkit/magic-context.jsonc`，`registered embedding config for project git:511ad148…`
+- 冷启动 `pi -p`（`/tmp` 与 `~`）均返回 OK；`pi auth check` 四家 provider 全部 ready
+
+### 3. 其他
+
+- `enabledModels` 从仅 `magpie/auto/*` 扩到 `/use-fast`、`/use-deep`、`/use-gpt` 的目标模型，Ctrl+P 轮换与快捷命令范围一致（`--models` 实测解析通过）
+- 提交此前未提交的 4 个配置文件（settings / models / pi-approval 两个）与 `skills/ppt-master` 链接，恢复可回滚点
+- 实测确认：扩展目录自动发现 + `settings.extensions` 显式 `+path` 不会重复加载（隔离 `PI_CODING_AGENT_DIR` 下 factory 只跑一次）
+
+### 4. 审批扩展：home 仓库误判导致的写摩擦
+
+- 现象：session cwd 常为 `~`，而 `~` 是为 magic-context 项目身份建的 git 仓库，`pi-approval` 于是把每次写入都判成 `ask`（需人工确认）；与 magic-context 的 `allow_home_project: true` 语义相反
+- 修复：新增 `allowedWriteRoots`（`~/.pi/agent`、`~/.agents`、`~/projects`、`~/ppt-master`、`~/tmp`）——写这些目录直接 `review` 放行，home 下其余路径仍 `ask`
+- 防绕过：审批扩展自身的 `.ts/.js/.mjs/.cjs/.json5/package.json` 即使位于 `~/.pi/agent` 也强制 `ask`；扩展的 `config.json` 不在保护列表，便于调整策略
+- 验证（headless `pi -p`，无 UI 时 `ask` 即阻断）：写 `~/.pi/agent/tmp/approval-ok.txt` 成功；写 `~/approval-blocked.txt` 被阻；写 `.../pi-approval/probe.ts` 被阻
+- AGENTS.md「权限」节同步说明
+
+### 已知未解决
+
+- magic-context 存储（`~/.pi/agent/magic-context-storage`）在 Engram 备份目录之外，日志每次启动给一条 WARN；有意为之（不污染 XDG），如需备份另做
+- `dreamer.disable: true`、`embedding.provider: off`、`memory.auto_promote: false`、`auto_search` off → 记忆只靠显式 `ctx_memory`，不会自动沉淀
+
 ## 2026-10-23 - thinkingLevelMap 语义修复 + pi-approval 语法错误
 
 ### P0 修复
