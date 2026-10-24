@@ -41,7 +41,12 @@
 - `dreamer.disable: true → false`，`dreamer.pi.model = magpie/auto/deepseek-v4.1-flash`
 - 调度保留库内置默认（map-memories 02:00、verify 03:00、promote/refresh-primers 03:00、compress-cues 04:00、retrospective 05:00、classify-memories 06:00），只把 `curate` 改成每周一 04:00（内置是每天）
 - 验证：冷启动日志 `registered dreamer (map-memories 0 2 * * *, verify 0 3 * * *, curate 0 4 * * 1, …, review-user-memories 0 4 * * *)`，无模型未找到警告、无 config note
-- 已知限制（不是缺陷）：dreamer 的调度器是 pi 进程内 15 分钟轮询（`DREAM_TIMER_INTERVAL_MS`，timer 已 unref），**只有 pi 在跑时才会触发**，没有系统级 daemon；且内置窗口在凌晨 2–6 点，实际只在那些时段有 pi 会话时执行
+- 已知限制（不是缺陷，实测确认）：
+  - due 判定是 `now >= nextDueAt`（`planDueTasks`），所以**不需要凌晨开机**：任务过期后会停在“已过期”，下次任意时刻跑 pi 就补跑
+  - 但 dreamer 的调度 timer 在**项目注册之后**才启动（`registerProject`），且受 `BOOT_QUIET_MS = 120000` 启动静默期约束（timer 已 unref）。实测：`pi --mode rpc` 空劺 165 秒，boot-quiet 定时器在 120s 确实触发了（日志有 `session-projects backfilled`），但 dreamer 没有 tick（`registeredProjects.size=0`），`task_schedule_state` 仍是 0 行
+  - 结论：**不适合用 systemd timer + 短 `pi -p` 来保活**（秒退进程永远到不了 120s，空劺 RPC 又没有真实会话），一次正常的交互式会话（停留 >2 分钟）就会自然触发补跑
+  - 想立即整理可以手动跑 `/ctx-dream`
+- 首次启用时 `reconcileSchedule` 以“当前时间”为基准播种 `nextDueAt`，所以启用当天不会补跑历史，从下一个 cron 点开始
 
 ### 已知未解决
 
