@@ -8,8 +8,17 @@
     "inject_docs": false,
     "pi": { "model": "magpie/auto/deepseek-v4.1-flash" },
     "tasks": {
-      "review-user-memories": { "schedule": "0 4 * * *" },
-      "curate": { "schedule": "0 4 * * 1" }
+      "map-memories": { "schedule": "5 19 * * *" },
+      "verify": { "schedule": "25 19 * * *" },
+      "promote-primers": { "schedule": "40 19 * * *" },
+      "refresh-primers": { "schedule": "45 19 * * *" },
+      "evaluate-smart-notes": { "schedule": "50 19 * * *" },
+      "review-user-memories": { "schedule": "5 20 * * *" },
+      "compress-cues": { "schedule": "20 20 * * *" },
+      "curate": { "schedule": "40 20 * * 1" },
+      "retrospective": { "schedule": "10 21 * * *" },
+      "classify-memories": { "schedule": "30 21 * * *" },
+      "verify-broad": { "schedule": "55 21 * * 0" }
     }
   },
   "embedding": { "provider": "off" },

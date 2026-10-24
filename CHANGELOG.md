@@ -40,6 +40,7 @@
 
 - `dreamer.disable: true → false`，`dreamer.pi.model = magpie/auto/deepseek-v4.1-flash`
 - 调度保留库内置默认（map-memories 02:00、verify 03:00、promote/refresh-primers 03:00、compress-cues 04:00、retrospective 05:00、classify-memories 06:00），只把 `curate` 改成每周一 04:00（内置是每天）
+- 后续调整（同日）：全部窗口从凌晨移到 **19:00–21:55**，按库内置的相对依赖顺序错开（map-memories 19:05 → verify 19:25 → promote-primers 19:40 → refresh-primers 19:45 → evaluate-smart-notes 19:50 → review-user-memories 20:05 → compress-cues 20:20 → curate 周一 20:40 → retrospective 21:10 → classify-memories 21:30 → verify-broad 周日 21:55）。`maintain-docs` 不出现是因为 `inject_docs: false`
 - 验证：冷启动日志 `registered dreamer (map-memories 0 2 * * *, verify 0 3 * * *, curate 0 4 * * 1, …, review-user-memories 0 4 * * *)`，无模型未找到警告、无 config note
 - 已知限制（不是缺陷，实测确认）：
   - due 判定是 `now >= nextDueAt`（`planDueTasks`），所以**不需要凌晨开机**：任务过期后会停在“已过期”，下次任意时刻跑 pi 就补跑
