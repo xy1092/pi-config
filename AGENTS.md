@@ -24,7 +24,7 @@
 
 只在独立探索、独立审查或可清楚拆分的复杂任务中使用 subagent。
 可用角色在 ~/.pi/agent/agents/：explorer-fast、analyst-deep、planner、implementer、reviewer。
-使用 subagent 工具的 single/tasks/chain 参数；不存在 pi subagent CLI 子命令。
+使用 subagent 工具：单个任务用 `agent/task/cwd/model`；独立并行任务用 `workflow:"parallel"` 和 `args.tasks`；有依赖的串行任务用脚本 workflow。当前接口不接受旧的顶层 `single/tasks/chain` 参数；不存在 pi subagent CLI 子命令。
 给出完整任务、工作目录、必要文件、预期交付物。子代理不继承主对话。
 不要把已经完成的任务反复委派；同一文件的修改按顺序完成。
 sweep 专门用于大型本地代码库的多角度探索，普通搜索直接处理。
@@ -35,17 +35,31 @@ sweep 专门用于大型本地代码库的多角度探索，普通搜索直接�
 使用 Magic Context 的 ctx_memory 和 ctx_note 管理项目记忆。只保存有复用价值的已确认结论。
 临时任务进度保留在会话里。Magic Context 默认启用；单次运行可用 PI_MAGIC_CONTEXT_OFF=1 关闭。
 
+Magic Context 使用完整功能配置：本地中英多语向量检索、自动搜索提示、事实自动晋升、Git 提交索引、智能便签、项目文档注入、用户画像和 Dreamer 全部常规任务已启用。启动记忆预算 16000 token，历史摘要预算比例 25%，近期原文保护下限 96000 token；不要把这些预算理解成额外的物理上下文窗口。Historian/Dreamer 默认使用 GPT Sol / medium，DeepSeek Pro / medium 为后备；历史摘要启用二次编辑。
+用户提到“之前/上次/继续/那个方案”或需要历史事实时，主动调用 ctx_search；自动搜索提示只是线索，不等于已经读取原文。摘要不足时用 ctx_expand 找回原文，涉及精确数字、代码、配置和报错时优先读取来源，不凭摘要补造细节。重要决定、约束、失败原因、验证结果及时写入 ctx_memory 并附来源；待办用 todowrite，跨阶段提醒和条件触发事项用 ctx_note。不要为了省 token 过早丢掉有效原文，不要把密钥、密码或认证令牌写入记忆。
+本地向量模型由用户服务 magic-context-embedding.service 通过 127.0.0.1:19384/v1 提供，使用 Node/WASM 运行，避免打包版 Pi 的向量工作进程 IPC 卡住；文本仅发往本机，不走云端 embedding。Dreamer 的定时任务依赖 Pi 进程运行，不是独立的系统定时服务。ctx_* 和 todowrite 在 smart/auto 下直接放行；后台助手只加载 Magic Context 自带的作用域工具，不加载主会话的整套扩展。
+
 ## 权限
 
-默认 `/permission smart`：由一个审核模型（judge，`deepseek/deepseek-v4-flash`）逐次判断每个有副作用工具调用的风险，对应 Codex 的 approve-for-me——不靠静态白名单。判 allow 直接执行；判 ask 落回人工确认；判 deny 阻断。只读工具（read/grep/find/ls）、`ctx_*` 记忆工具、`subagent`/`sweep` 不花审核费用。失败关闭：超时、报错、输出解析失败一律退回人工；无 UI（`pi -p`）时默认不让审核模型代为放行（`judge.headless: false`）。单次判断约 0.7–0.9 秒，同参数的重复调用在会话内缓存。
+默认 `/permission smart`：策略边界内的普通 Shell、写入和子代理调用由审核模型（judge，`deepseek/deepseek-v4-flash`）结合最近最多 8 条完整用户消息逐次判断，近似 approve-for-me。allow 执行、ask 询问、deny 阻断；敏感路径、提权、高影响命令、策略要求确认的网络操作和项目外写入仍需人工确认，审核模型不能绕过。普通只读工具及明确列出的 MC 记忆工具直接放行；smart/auto 下已启用 `allowNetworkReads`，明确列出的网页查询工具参数不涉及凭据时直接放行，Shell 网络读取候选命令交审核模型判断，上传发布仍需人工确认；subagent/sweep 仍需审核。审核参数上限 24000 字符，用户上下文上限 64000 字符，每分钟最多审核 120 次；不截断操作参数或最新用户消息，超时、错误、非法 JSON、超限或缺少完整用户请求均失败关闭。当前允许 `pi -p` 使用审核模型（`judge.headless: true`），但需要人工确认时无 UI 会阻断；不复用历史批准缓存。
 
 `/permission auto` 是按策略放行（常规操作直接过，高影响才问）；`manual` 每次询问；`locked` 拒绝需询问的操作；`full` 本会话不拦截。该扩展是工具调用前的策略确认，不是操作系统沙箱。
 
-home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项目身份），因此不能靠「在仓库内」放行 home 下的写入。`write`/`edit` 的自动放行目录写在 `extensions/pi-approval/config.json` 的 `allowedWriteRoots`：`~/.pi/agent`、`~/.agents`、`~/projects`、`~/ppt-master`、`~/tmp`（smart 模式下审核模型也会拿到这份清单）。审批扩展自身的 `.ts/.js/package.json` 即使位于 `~/.pi/agent` 也必须确认，防止改白名单绕过。
+home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项目身份），因此不能靠「在仓库内」放行 home 下的写入。`write`/`edit` 的自动放行目录写在 `extensions/pi-approval/config.json` 的 `allowedWriteRoots`：`~/.pi/agent`、`~/.agents`、`~/projects`、`~/ppt-master`、`~/tmp`、`~/campus-net`、`/etc/nixos`（smart 模式下审核模型也会拿到这份清单）。审批扩展自身的 `.ts/.js/package.json` 即使位于 `~/.pi/agent` 也必须确认，防止改白名单绕过。
 高影响或需求不明确的方案选择使用 `ask_user`；不要为普通、已明确的操作重复确认。
+
+## 非交互与提问边界
+
+- 无 TTY 时不调用 sudo：`journalctl`、`systemctl status`、`coredumpctl` 不需要提权；构建验证用 `nixos-rebuild build` 或 `nh os build`。确需 root 的操作写成脚本交用户执行，或走 `pkexec`；不要用 `sudo -S` 喂密码，也不要开全局 `NOPASSWD`。
+- `ask_user` 的 `context` 必须写在每个 `questions` 条目上，不能与 `questions` 并列放在顶层；多个问题分别设置，不要合并成一段编号文本。
 
 ## 快捷命令
 
 /use-fast：DeepSeek Flash / low；/use-balanced：auto/deepseek-v4.1-flash (分组容错) / medium。
 /use-deep：DeepSeek Pro / high；/use-gpt：GPT Sol / high。
 /agent-status 查看实际模型和工具；/undo list 与 /undo last 查看或恢复 edit/write 前快照。
+
+## 自优化闭环
+
+每周用 `/weekly-review` 读 `insights/latest.md`、`--diff` 结果与 `insights/signals/`，产出优化提案；insights 数据含 prompt 原文与私人历史，不入库。
+低风险改动（AGENTS.md 追加规则 ≤15 行且附证据、明显参数误用修正、insights 脚本）可直接实施，但必须 git commit 并在 CHANGELOG.md 顶部记一行；其余只提案。边界、commit 格式与回滚见 docs/insights-policy.md。

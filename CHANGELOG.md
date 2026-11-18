@@ -1,5 +1,19 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-18 - 非交互 sudo 与 ask_user 用法规则
+
+- 证据：insights 30 天画像中 sudo 无 TTY 失败 3 次（最近 2026-11-07）、`ask_user` 顶层 `context` 与 `questions` 并用失败 9 次（最近 2026-11-14）
+- 变更：`AGENTS.md` 新增「非交互与提问边界」两条规则；同一提交顺带包含此前未提交的 Magic Context 与 subagent 接口文档更新
+- 验证：新会话加载后生效，无需重载脚本
+
+## 2026-11-13 - agent 自优化闭环 v1
+
+- 采集器：`scripts/agent-insights.py` 只读扫描 `sessions/*/*.jsonl`，输出 `insights/latest.{md,json}` 与 `insights/history/YYYY-MM-DD.json`（30 天基线 145 会话 / 6869 assistant / 5189 bash 调用，外部 token 成本 $1082）
+- 信号采集：pi CHANGELOG 与包版本、Hacker News、Reddit、arXiv、agent-reach X 搜索逐源 fail-soft，输出 `insights/signals/YYYY-Www.{json,md}`
+- 定时单元：user 单元 `pi-insights.{service,timer}`（每日画像）与 `pi-insights-weekly.{service,timer}`（每周信号），日志 `~/.local/state/pi-insights/`；只落位不 enable
+- 周 review + 护栏：`prompts/weekly-review.md`（`/weekly-review`）、`docs/insights-policy.md`（白名单/黑名单、commit 规范、单周期上限、回滚、异常处理）、`.gitignore` 排除 `insights/`、`AGENTS.md` 末尾加入口
+- 状态：文档改动 `git diff --check` 通过、`insights/` 已被忽略；`insights/latest.md` 已生成（145 会话）；信号采集器与 `/weekly-review` 模板随后续提交验证
+
 ## 2026-10-24 - pi-approval 新增 smart 模式（Codex 式 approve-for-me）
 
 ### 动机
