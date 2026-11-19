@@ -363,8 +363,8 @@ export function classify(toolName: string, input: Record<string, unknown>, cwd: 
       reason: config.alwaysAskNetwork ? "网络读取操作" : "用户可见的网页读取工具",
     };
   }
-  if (["subagent", "sweep", "ctx_search", "ctx_memory", "ctx_note", "ctx_expand", "ctx_reduce", "todowrite"].includes(toolName)) {
-    return { action: "review", reason: "已配置的本地 Agent 或记忆工具" };
+  if (["subagent", "sweep", "contact_supervisor", "ctx_search", "ctx_memory", "ctx_note", "ctx_expand", "ctx_reduce", "todowrite"].includes(toolName)) {
+    return { action: "review", reason: "已配置的本地 Agent、监督通道或记忆工具" };
   }
   return { action: "ask", reason: "未知或具有外部副作用的工具" };
 }
@@ -499,41 +499,47 @@ async function judgeToolCall(
     2,
   );
 
-  judgeCallTimes.push(now);
   const startedAt = Date.now();
-  try {
-    const response = await ctx.modelRegistry.complete(
-      model,
-      {
-        systemPrompt: JUDGE_SYSTEM,
-        messages: [{ role: "user", content: [{ type: "text", text: payload }], timestamp: Date.now() }],
-      },
-      {
-        maxTokens: 200,
-        cacheRetention: "none",
-        ...(judge.reasoning && judge.reasoning !== "off" ? { reasoningEffort: judge.reasoning } : {}),
-        signal: AbortSignal.timeout(judge.timeoutMs ?? 12_000),
-      },
-    );
-    const text = (response?.content ?? [])
-      .filter((block: any) => block?.type === "text")
-      .map((block: any) => block.text)
-      .join("\n");
-    const parsed = JSON.parse(text.trim());
-    const decision = parsed?.decision;
-    if (!["allow", "ask", "deny"].includes(decision) || typeof parsed.reason !== "string" || !parsed.reason.trim()) {
-      return { decision: "ask", reason: "审核模型输出无法解析", source: "judge-parse-error" };
+  let lastFailure = "审核模型输出无法解析";
+  // One retry: a non-JSON reply is usually a transient gateway/HTML error page.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    judgeCallTimes.push(Date.now());
+    try {
+      const response = await ctx.modelRegistry.complete(
+        model,
+        {
+          systemPrompt: JUDGE_SYSTEM,
+          messages: [{ role: "user", content: [{ type: "text", text: payload }], timestamp: Date.now() }],
+        },
+        {
+          maxTokens: 200,
+          cacheRetention: "none",
+          ...(judge.reasoning && judge.reasoning !== "off" ? { reasoningEffort: judge.reasoning } : {}),
+          signal: AbortSignal.timeout(judge.timeoutMs ?? 12_000),
+        },
+      );
+      const text = (response?.content ?? [])
+        .filter((block: any) => block?.type === "text")
+        .map((block: any) => block.text)
+        .join("\n");
+      const parsed = JSON.parse(text.trim());
+      const decision = parsed?.decision;
+      if (!["allow", "ask", "deny"].includes(decision) || typeof parsed.reason !== "string" || !parsed.reason.trim()) {
+        lastFailure = "审核模型输出无法解析";
+        continue;
+      }
+      const verdict: JudgeVerdict = {
+        decision,
+        reason: String(parsed?.reason ?? "").slice(0, 120),
+        source: `judge:${modelId}:${Date.now() - startedAt}ms`,
+      };
+      return verdict;
+    } catch (error) {
+      const message = error instanceof Error ? error.message.slice(0, 80) : "unknown";
+      lastFailure = `审核模型调用失败：${message}`;
     }
-    const verdict: JudgeVerdict = {
-      decision,
-      reason: String(parsed?.reason ?? "").slice(0, 120),
-      source: `judge:${modelId}:${Date.now() - startedAt}ms`,
-    };
-    return verdict;
-  } catch (error) {
-    const message = error instanceof Error ? error.message.slice(0, 80) : "unknown";
-    return { decision: "ask", reason: `审核模型调用失败：${message}`, source: "judge-error" };
   }
+  return { decision: "ask", reason: lastFailure, source: "judge-error" };
 }
 
 export function createApprovalHandler(readConfig = loadConfig, record = audit) {

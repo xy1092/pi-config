@@ -1,5 +1,13 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-19 - Pi 1.5.2 升级审计后的审批与 sweep 修复
+
+- 证据：1.4.0 → 1.5.2 审计（`~/tmp/pi-audit/{extensions,config,runtime}.md`）。近 7 天 `contact_supervisor` 失败 40 次（无交互下未知工具 → 直接拒绝）；`/sweep` 命令丢弃 `execute()` 返回的报告；28 次 judge `JSON Parse error` 打断 headless 写操作
+- 变更：`extensions/pi-approval/index.ts` 把 `contact_supervisor` 加入 review 名单（它只写会话内监督通道）；judge 调用改为最多重试一次，非 JSON/HTML 错误页不再直接 fail-closed
+- 变更：`extensions/pi-sweep/index.ts` 命令 handler 把报告以 `sendMessage({ customType: "sweep-report" })` 投递到会话；子进程失败保留 `errorMessage`（不再只报 `exit 0`），并拼接 assistant 的全部文本块
+- 验证：`node --test extensions/pi-approval/approval.test.mjs` 16/16（新增 contact_supervisor、judge 重试两条）；`pi -p "hi"` 加载无 stderr；RPC 实测 `/sweep` 产生 `sweep-report` custom message，并因此暴露 deepseek provider 余额 402（sweep 两个角色都依赖 deepseek，尚待改模型或充值）
+- 未改：`cacheWarming` 默认 `idle`、settings 的 4 条冗余 `+extensions` 路径、Magic Context vendor 0.49.12 升级，均留在待办
+
 ## 2026-11-19 - 默认思考档修正 + 配置基线 + Magic Context 存储回收
 
 - 证据：实测评测显示 `auto/deepseek-v4.1-flash` 的 `thinkingLevelMap` 中 `medium: null`，默认 `defaultThinkingLevel: medium` 在该模型上不生效（medium 与 off 的 reasoning token 基本一致：10 vs 9），而 30 天画像中 high=157 次、medium=90 次

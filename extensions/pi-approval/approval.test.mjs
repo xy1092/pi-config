@@ -42,6 +42,26 @@ test('smart and auto allow exact local memory tools without a reviewer', async (
   }
 });
 
+test('headless smart reviews the supervisor channel instead of blocking it', async () => {
+  const f = fixture();
+  const input = { reason: 'progress_update', message: 'lens 1/4 done' };
+  assert.equal(await f.handler({ toolName: 'contact_supervisor', input }, f.ctx), undefined);
+  assert.equal(f.calls(), 1);
+  assert.equal(f.records.length, 1);
+});
+
+test('judge retries once after a non-JSON reply', async () => {
+  const f = fixture();
+  let calls = 0;
+  f.ctx.modelRegistry.complete = async () => {
+    calls++;
+    return { content: [{ type: 'text', text: calls === 1 ? '<html>502 Bad Gateway</html>' : '{"decision":"allow","reason":"scoped read"}' }] };
+  };
+  assert.equal(await f.handler({ toolName: 'bash', input: { command: 'npm test' } }, f.ctx), undefined);
+  assert.equal(calls, 2);
+});
+
+
 test('manual and locked do not silently allow memory writes', async () => {
   for (const mode of ['manual', 'locked']) {
     const f = fixture(mode);

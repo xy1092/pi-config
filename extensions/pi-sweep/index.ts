@@ -156,6 +156,7 @@ async function runChild(
 			});
 			let buffer = "";
 			let finalText = "";
+			let lastError = "";
 			let tokensOut = 0;
 			const timer = setTimeout(() => proc.kill("SIGKILL"), PER_TASK_TIMEOUT_MS);
 			if (signal) signal.addEventListener("abort", () => proc.kill(), { once: true });
@@ -169,9 +170,11 @@ async function runChild(
 					try {
 						const ev = JSON.parse(line);
 						if (ev.type === "message_end" && ev.message?.role === "assistant") {
-							for (const part of ev.message.content ?? []) {
-								if (part.type === "text") finalText = part.text;
-							}
+							const texts = (ev.message.content ?? [])
+								.filter((part: { type?: string }) => part.type === "text")
+								.map((part: { text: string }) => part.text);
+							if (texts.length) finalText = texts.join("\n");
+							if (ev.message.errorMessage) lastError = ev.message.errorMessage;
 							tokensOut += ev.message.usage?.output || 0;
 						}
 					} catch {
@@ -183,7 +186,7 @@ async function runChild(
 			proc.on("close", (code) => {
 				clearTimeout(timer);
 				if (code === 0 && finalText) resolve({ output: finalText, tokensOut });
-				else reject(new Error(`exit ${code}`));
+				else reject(new Error(lastError || `exit ${code}`));
 			});
 			proc.on("error", (err) => {
 				clearTimeout(timer);
@@ -331,9 +334,24 @@ export default function (pi: ExtensionAPI) {
 				"sweep 已启动：多视角并行调研中，完成后输出汇总报告",
 				"info",
 			);
-			await execute(args.trim(), ctx.cwd, undefined, (d, t, note) => {
-				ctx.ui.notify(note ?? `进度 ${d}/${t}`, "info");
-			});
+			try {
+				const report = await execute(args.trim(), ctx.cwd, undefined, (d, t, note) => {
+					ctx.ui.notify(note ?? `进度 ${d}/${t}`, "info");
+				});
+				pi.sendMessage(
+					{ customType: "sweep-report", content: report, display: true },
+					{ triggerTurn: false },
+				);
+			} catch (err) {
+				pi.sendMessage(
+					{
+						customType: "sweep-report",
+						content: `Sweep failed: ${err instanceof Error ? err.message : String(err)}`,
+						display: true,
+					},
+					{ triggerTurn: false },
+				);
+			}
 		},
 	});
 }
