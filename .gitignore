@@ -14,6 +14,7 @@ pi-subagents/
 
 # 临时和缓存
 tmp/
+__pycache__/
 web-search-cache/
 *.bak
 *.bak-*

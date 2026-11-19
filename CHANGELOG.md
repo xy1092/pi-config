@@ -1,5 +1,12 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-19 - 普通 Pi 接入日常资源隔离
+
+- 普通 Pi 保留日常参数和配置，复用 `agent-lab.slice`。子代理默认每 run 并行 4 个，每会话最多 2 个活动的顶层异步 run。考研调研工作流可显式设为 7。
+- 固化日常 CodeMode 和选模基线。审批放行 smart/auto 下可验证来源的 `model_candidates` 与几条固定参数的只读命令。`/use-balanced` 使用 Flash 支持的 `low`，提示显示生效档位。
+- 画像纳入内层调用、审批耗时与 Pi 响应模型别名，修正缓存比例。恢复每日与每周定时器，Restic 增加介质条件检查及 `--status`。
+- 审批 19/19。真实 `pi -p` 返回 3 个候选并成功调用 `ctx_search`。RPC 与 Herdr 隔离探针均进入共享 slice，两项画像服务均成功执行。离盘恢复等待介质挂载。
+
 ## 2026-11-19 - Pi 1.5.2 升级审计后的审批与 sweep 修复
 
 - 证据：1.4.0 → 1.5.2 审计（`~/tmp/pi-audit/{extensions,config,runtime}.md`）。近 7 天 `contact_supervisor` 失败 40 次（无交互下未知工具 → 直接拒绝）；`/sweep` 命令丢弃 `execute()` 返回的报告；28 次 judge `JSON Parse error` 打断 headless 写操作

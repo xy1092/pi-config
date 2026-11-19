@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApprovalHandler } from './index.ts';
 
-function fixture(mode = 'smart', verdict = { decision: 'allow', reason: 'Scoped test operation' }) {
+function fixture(mode = 'smart', verdict = { decision: 'allow', reason: 'Scoped test operation' }, sources = {}) {
   const records = [];
   let calls = 0;
   let confirms = 0;
@@ -27,9 +27,61 @@ function fixture(mode = 'smart', verdict = { decision: 'allow', reason: 'Scoped 
     },
     ui: { confirm: async () => { confirms++; return false; } },
   };
-  const handler = createApprovalHandler(() => config, (...args) => records.push(args));
+  const handler = createApprovalHandler(() => config, (...args) => records.push(args), (name) => sources[name]);
   return { config, ctx, handler, records, payloads, calls: () => calls, confirms: () => confirms };
 }
+
+test('only the configured CodeMode wrapper is allowed in smart and auto', async () => {
+  const localSource = new URL('../codemode-on-demand.ts', import.meta.url).pathname;
+  const call = { toolName: 'codemode', input: { code: 'return 1;' } };
+  for (const mode of ['smart', 'auto', 'manual', 'locked']) {
+    const f = fixture(mode, undefined, { codemode: localSource });
+    const result = await f.handler(call, f.ctx);
+    if (mode === 'smart' || mode === 'auto') {
+      assert.equal(result, undefined);
+      assert.equal(f.records[0][2], 'allow');
+    } else {
+      assert.equal(result.block, true);
+    }
+    assert.equal(f.calls(), 0);
+    const nestedShell = { toolName: 'bash', input: { command: 'sudo true' }, parentToolCallId: 'outer' };
+    assert.equal((await f.handler(nestedShell, f.ctx)).block, true);
+  }
+  for (const source of [undefined, 'builtin:codemode', '/tmp/project/codemode-on-demand.ts']) {
+    const f = fixture('smart', undefined, { codemode: source });
+    assert.equal((await f.handler(call, f.ctx)).block, true);
+  }
+});
+
+test('model candidates only bypass the judge when the tool comes from the trusted user file', async () => {
+  const source = new URL('../magpie-model-candidates/index.ts', import.meta.url).pathname;
+  const call = { toolName: 'model_candidates', input: { tier: 'fast' } };
+  for (const mode of ['smart', 'auto', 'manual', 'locked']) {
+    const f = fixture(mode, undefined, { model_candidates: source });
+    const result = await f.handler(call, f.ctx);
+    if (mode === 'smart' || mode === 'auto') assert.equal(result, undefined);
+    else assert.equal(result.block, true);
+    assert.equal(f.calls(), 0);
+  }
+  const f = fixture('smart', undefined, { model_candidates: '/tmp/project/index.ts' });
+  assert.equal((await f.handler(call, f.ctx)).block, true);
+  assert.equal(f.calls(), 0);
+});
+
+test('only exact read-only shell commands skip the reviewer', async () => {
+  const f = fixture();
+  for (const cmd of ['pwd', 'uname -r', 'git rev-parse --show-toplevel',
+    'git --no-optional-locks -c core.fsmonitor=false status --short --ignore-submodules=all']) {
+    assert.equal(await f.handler({ toolName: 'bash', input: { command: cmd } }, f.ctx), undefined);
+  }
+  assert.equal(f.calls(), 0);
+  for (const cmd of ['pwd; echo other', 'git status --short', 'uname -r > output']) {
+    await f.handler({ toolName: 'bash', input: { command: cmd } }, f.ctx);
+  }
+  assert.equal(f.calls(), 3);
+  const locked = fixture('locked');
+  assert.equal((await locked.handler({ toolName: 'bash', input: { command: 'pwd' } }, locked.ctx)).block, true);
+});
 
 test('smart and auto allow exact local memory tools without a reviewer', async () => {
   for (const mode of ['smart', 'auto']) {

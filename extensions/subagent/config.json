@@ -1,0 +1,4 @@
+{
+  "globalConcurrencyLimit": 4,
+  "maxActiveAsyncRunsPerSession": 2
+}

@@ -159,10 +159,11 @@ export default function routingExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", ({ systemPromptOptions }) => {
     const codeModeActive = pi.getActiveTools().includes("codemode");
     if (codeModeActive) {
-      systemPromptOptions.sections.codemode_workflow =
-        "Prefer CodeMode for related file reads, searches, or tool results that need filtering or aggregation. " +
-        "Return only the facts, counts, or artifact references needed for the task. " +
-        "Use a direct tool for a simple single call when there is little to combine or filter.";
+      systemPromptOptions.sections.codemode_workflow = pi.getSettings().codemode?.mode === "only"
+        ? "Use CodeMode for routine tool calls, even single calls. Use direct calls for model-only tools. " +
+          "Return only the facts, counts, or artifact references needed for the task."
+        : "Prefer CodeMode for related file reads, searches, or results that need filtering or aggregation. " +
+          "Use a direct tool for a simple single call when there is little to combine or filter.";
     }
     systemPromptOptions.sections.magpie_subagent_models =
       "For authorized delegation, respect user-selected and project-pinned models. Otherwise, query " +

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run the ordinary Pi, with its usual arguments and configuration, in the shared agent slice.
+set -eu
+
+pi_bin=/run/current-system/sw/bin/pi
+slice=agent-lab.slice
+
+# Child Pi processes already in the slice inherit its limits.
+if IFS= read -r cgroup </proc/self/cgroup && [[ $cgroup == *"/$slice/"* ]]; then
+  exec "$pi_bin" "$@"
+fi
+
+# Keep SSH and minimal environments usable if the user manager or slice is absent.
+if [[ $(systemctl --user show "$slice" -p LoadState --value 2>/dev/null) != loaded ]]; then
+  printf 'pi: %s is unavailable. Starting without the shared resource limits.
+' "$slice" >&2
+  exec "$pi_bin" "$@"
+fi
+
+exec systemd-run --user --scope --collect --quiet --slice="$slice"   --unit="pi-daily-$$.scope" -- "$pi_bin" "$@"

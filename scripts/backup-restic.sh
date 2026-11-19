@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # restic 离盘备份：资料 + pi 状态 + 手写配置 + /etc/nixos
-# 介质不在就静默跳过；成功/失败都写日志，超过 7 天没有快照由 check 模式报出。
+# --ready 供 systemd ExecCondition 使用，--status 报告介质与最近一次成功时间。
 set -euo pipefail
 
 MEDIA="${RESTIC_MEDIA:-/run/media/xy/shandisk}"
@@ -10,17 +10,35 @@ LOG_DIR="$HOME/.local/state/restic-backup"
 LOG="$LOG_DIR/last.log"
 STAMP="$HOME/.local/state/restic-backup/last-success"
 
+media_ready() { mountpoint -q "$MEDIA" && [ -f "$REPO/config" ]; }
+
+case "${1:-}" in
+  --ready)
+    if media_ready; then exit 0; fi
+    printf '备份盘未挂载或仓库不可用\n' >&2
+    exit 1
+    ;;
+  --status)
+    if media_ready; then printf '备份介质可用\n'; else printf '备份介质不可用\n'; fi
+    if [ ! -f "$STAMP" ]; then printf '无成功备份记录\n'; exit 1; fi
+    printf '最近一次成功备份 %s\n' "$(cat "$STAMP")"
+    if (( $(date +%s) - $(stat -c %Y "$STAMP") > 7 * 86400 )); then
+      printf '最近一次成功备份已超过 7 天\n' >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  '') ;;
+  *) printf '用法 %s [--ready|--status]\n' "$0" >&2; exit 2 ;;
+esac
+
 mkdir -p "$LOG_DIR"
 exec > >(tee -a "$LOG") 2>&1
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 
-if ! mountpoint -q "$MEDIA" && [ ! -d "$REPO" ]; then
-  log "备份盘未挂载或仓库不存在（$REPO），跳过"
-  exit 0
-fi
-
-command -v restic >/dev/null || { log "restic 不在 PATH（尚未 switch 安装），跳过"; exit 0; }
+media_ready || { log "备份盘未挂载或仓库不可用"; exit 75; }
+command -v restic >/dev/null || { log "restic 不在 PATH"; exit 1; }
 [ -r "$PASSWORD_FILE" ] || { log "缺少密码文件 $PASSWORD_FILE"; exit 1; }
 
 export RESTIC_REPOSITORY="$REPO"

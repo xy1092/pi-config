@@ -35,6 +35,8 @@ sweep 专门用于大型本地代码库的多角度探索，普通搜索直接�
 使用 Magic Context 的 ctx_memory 和 ctx_note 管理项目记忆。只保存有复用价值的已确认结论。
 临时任务进度保留在会话里。Magic Context 默认启用；单次运行可用 PI_MAGIC_CONTEXT_OFF=1 关闭。
 
+Magic Context 是日常 Pi 的主要记忆与压缩层。普通 `pi` 复用 `agent-lab.slice`，操作与恢复见 `docs/pi-daily.md`。
+
 Magic Context 使用完整功能配置：本地中英多语向量检索、自动搜索提示、事实自动晋升、Git 提交索引、智能便签、项目文档注入、用户画像和 Dreamer 全部常规任务已启用。启动记忆预算 16000 token，历史摘要预算比例 25%，近期原文保护下限 96000 token；不要把这些预算理解成额外的物理上下文窗口。Historian/Dreamer 默认使用 GPT Sol / medium，DeepSeek Pro / medium 为后备；历史摘要启用二次编辑。
 用户提到“之前/上次/继续/那个方案”或需要历史事实时，主动调用 ctx_search；自动搜索提示只是线索，不等于已经读取原文。摘要不足时用 ctx_expand 找回原文，涉及精确数字、代码、配置和报错时优先读取来源，不凭摘要补造细节。重要决定、约束、失败原因、验证结果及时写入 ctx_memory 并附来源；待办用 todowrite，跨阶段提醒和条件触发事项用 ctx_note。不要为了省 token 过早丢掉有效原文，不要把密钥、密码或认证令牌写入记忆。
 本地向量模型由用户服务 magic-context-embedding.service 通过 127.0.0.1:19384/v1 提供，使用 Node/WASM 运行，避免打包版 Pi 的向量工作进程 IPC 卡住；文本仅发往本机，不走云端 embedding。Dreamer 的定时任务依赖 Pi 进程运行，不是独立的系统定时服务。ctx_* 和 todowrite 在 smart/auto 下直接放行；后台助手只加载 Magic Context 自带的作用域工具，不加载主会话的整套扩展。
@@ -55,7 +57,7 @@ home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项�
 
 ## 快捷命令
 
-/use-fast：DeepSeek Flash / low；/use-balanced：auto/deepseek-v4.1-flash (分组容错) / medium。
+/use-fast：DeepSeek Flash / low；/use-balanced：auto/deepseek-v4.1-flash（Magpie 路由）/ low。
 /use-deep：DeepSeek Pro / high；/use-gpt：GPT Sol / high。
 /agent-status 查看实际模型和工具；/undo list 与 /undo last 查看或恢复 edit/write 前快照。
 

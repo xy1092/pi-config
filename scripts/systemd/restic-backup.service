@@ -4,9 +4,10 @@ Documentation=file:///home/xy/tmp/habits/PLAN-fable52.md
 
 [Service]
 Type=oneshot
+ExecCondition=/home/xy/.pi/agent/scripts/backup-restic.sh --ready
 ExecStart=/home/xy/.pi/agent/scripts/backup-restic.sh
+Environment=PATH=/etc/profiles/per-user/xy/bin:/run/current-system/sw/bin
 UMask=0077
 Nice=10
 IOSchedulingClass=idle
-# 备份盘没插时脚本自己 exit 0，这里不重试也不报警
 TimeoutStartSec=2h

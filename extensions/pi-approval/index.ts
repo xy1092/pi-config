@@ -40,6 +40,8 @@ const extensionDir = dirname(fileURLToPath(import.meta.url));
 const configPath = join(extensionDir, "config.json");
 const auditDir = join(extensionDir, "audit");
 const auditPath = join(auditDir, "decisions.jsonl");
+const localCodemodePath = resolve(extensionDir, "../codemode-on-demand.ts");
+const localModelCandidatesPath = resolve(extensionDir, "../magpie-model-candidates/index.ts");
 
 function loadConfig(): Config {
   return JSON.parse(readFileSync(configPath, "utf8")) as Config;
@@ -333,6 +335,13 @@ export function classify(toolName: string, input: Record<string, unknown>, cwd: 
 
   if (toolName === "bash") {
     const command = typeof input.command === "string" ? input.command : "";
+    const mode = sessionMode ?? config.mode;
+    if ((mode === "smart" || mode === "auto") && [
+      "pwd", "uname -s", "uname -r", "uname -m", "git rev-parse --show-toplevel",
+      "git --no-optional-locks -c core.fsmonitor=false status --short --ignore-submodules=all",
+    ].includes(command.trim())) {
+      return { action: "allow", reason: "固定参数的本地只读命令" };
+    }
     if (sensitivePath.test(command)) return { action: "ask", reason: "命令涉及凭据或审批配置路径" };
     if (privilegeCommand.test(command) || destructiveCommand.test(command)) {
       return { action: "ask", reason: "提权或高影响 Shell 操作" };
@@ -542,7 +551,11 @@ async function judgeToolCall(
   return { decision: "ask", reason: lastFailure, source: "judge-error" };
 }
 
-export function createApprovalHandler(readConfig = loadConfig, record = audit) {
+export function createApprovalHandler(
+  readConfig = loadConfig,
+  record = audit,
+  getToolSource: (name: string) => string | undefined = () => undefined,
+) {
   return async (event: any, ctx: any) => {
     config = readConfig();
     if (!config.enabled) return;
@@ -550,6 +563,24 @@ export function createApprovalHandler(readConfig = loadConfig, record = audit) {
     if (effectiveMode === "full") return;
 
     const input = event.input as Record<string, unknown>;
+    // Only the local sandbox with direct model access disabled gets this exception.
+    // Pi dispatches every nested tool call through this handler again.
+    if (
+      event.toolName === "codemode" &&
+      (effectiveMode === "smart" || effectiveMode === "auto") &&
+      getToolSource(event.toolName) === localCodemodePath
+    ) {
+      record(event.toolName, {}, "allow", "本地 CodeMode 沙箱，子工具仍逐项审批");
+      return;
+    }
+    if (
+      event.toolName === "model_candidates" &&
+      (effectiveMode === "smart" || effectiveMode === "auto") &&
+      getToolSource(event.toolName) === localModelCandidatesPath
+    ) {
+      record(event.toolName, input, "allow", "已验证来源的本地模型目录查询");
+      return;
+    }
     const classification = classify(event.toolName, input, ctx.cwd);
     if (classification.action === "allow") {
       record(event.toolName, input, "allow", classification.reason);
@@ -610,7 +641,9 @@ export function createApprovalHandler(readConfig = loadConfig, record = audit) {
 }
 
 export default function (pi: ExtensionAPI) {
-  pi.on("tool_call", createApprovalHandler());
+  pi.on("tool_call", createApprovalHandler(loadConfig, audit, (name) =>
+    pi.getAllTools().find((tool) => tool.name === name)?.sourceInfo?.path,
+  ));
 
   const setPermissionMode = async (args: string, ctx: any) => {
     const requested = args.trim().toLowerCase();

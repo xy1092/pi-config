@@ -27,6 +27,8 @@ AGENT_DIR = os.path.expanduser("~/.pi/agent")
 SESS_DIR = os.path.join(AGENT_DIR, "sessions")
 OUT_DIR = os.path.join(AGENT_DIR, "insights")
 CTX_DB = os.path.join(AGENT_DIR, "magic-context-storage", "context.db")
+APPROVAL_LOG = os.path.join(AGENT_DIR, "extensions", "pi-approval", "audit", "decisions.jsonl")
+JUDGE_DURATION = re.compile(r"\bjudge:[^:\s]+:(\d+)ms\b")
 
 DAILY_FIELDS = ("sessions", "tokens_in", "tokens_out", "total_tokens",
                 "tool_calls", "tool_errors", "compactions")
@@ -105,6 +107,7 @@ def scan_one(path: str, since: dt.datetime):
     tool_errors = collections.Counter()
     stops = collections.Counter()
     tokens = collections.Counter()
+    request_models = collections.Counter()
     compactions = 0
     context_edits = 0
     user_msgs: list[str] = []
@@ -164,6 +167,9 @@ def scan_one(path: str, since: dt.datetime):
                     tokens["input"] += usage.get("input", 0) or 0
                     tokens["output"] += usage.get("output", 0) or 0
                     tokens["cacheRead"] += usage.get("cacheRead", 0) or 0
+                    tokens["cacheWrite"] += usage.get("cacheWrite", 0) or 0
+                    if msg.get("provider") and msg.get("model"):
+                        request_models[f"{msg['provider']}/{msg['model']}"] += 1
                     tokens["total"] += usage.get("totalTokens", 0) or 0
                     cost = (usage.get("cost") or {}).get("total", 0) or 0
                     tokens["cost_micro"] += int(round(cost * 1_000_000))
@@ -190,6 +196,15 @@ def scan_one(path: str, since: dt.datetime):
                                 subagent_models[args.get("model") or "(default)"] += 1
                 elif role == "toolResult":
                     name = msg.get("toolName") or "?"
+                    for nested in (msg.get("nestedCalls") or {}).get("calls", []):
+                        inner = nested.get("name") or "?"
+                        tools[inner] += 1
+                        if day:
+                            daily[day]["tool_calls"] += 1
+                        if nested.get("status") == "error":
+                            tool_errors[inner] += 1
+                            if day:
+                                daily[day]["tool_errors"] += 1
                     if msg.get("isError"):
                         tool_errors[name] += 1
                         if day:
@@ -230,6 +245,7 @@ def scan_one(path: str, since: dt.datetime):
         "context_edits": context_edits,
         "bash_cmds": bash_cmds,
         "subagent_models": dict(subagent_models),
+        "request_models": dict(request_models),
         "error_samples": error_samples,
         "daily": {k: dict(v) for k, v in daily.items()},
     }
@@ -248,6 +264,7 @@ def summarize(sessions):
     cmd_exact = collections.Counter()
     cmd_fail = collections.Counter()
     subagents = collections.Counter()
+    request_models = collections.Counter()
     error_samples = {}  # (tool, msg) -> {"count", "last_seen"}
     daily = collections.defaultdict(collections.Counter)
     hours = collections.Counter()
@@ -262,6 +279,7 @@ def summarize(sessions):
         hours[start.astimezone().hour] += 1
         for k, v in s["models"].items():
             models[k] += v
+        request_models.update(s["request_models"])
         for k, v in s["thinking"].items():
             thinking[k] += v
         for k, v in s["tools"].items():
@@ -304,6 +322,7 @@ def summarize(sessions):
         "days": days, "projects": projects, "models": models,
         "thinking": thinking, "tools": tools, "tool_errors": tool_errors,
         "stops": stops, "tokens": tokens, "cmd_family": cmd_family,
+        "request_models": request_models,
         "cmd_exact": cmd_exact, "subagent_models": subagents, "hours": hours,
         "user_prompts": user_prompts, "heavy_sessions": heavy_sessions,
         "error_samples": error_samples, "daily": daily,
@@ -477,6 +496,31 @@ def db_stats():
     return out
 
 
+def approval_latency(since):
+    """Aggregate timings from the retained approval log."""
+    samples = []
+    try:
+        with open(APPROVAL_LOG, encoding="utf-8") as audit_log:
+            for line in audit_log:
+                try:
+                    row = json.loads(line)
+                    stamp = parse_ts(row.get("timestamp"))
+                except (ValueError, TypeError):
+                    continue
+                if stamp is None or stamp < since:
+                    continue
+                match = JUDGE_DURATION.search(row.get("reason") or "")
+                if match:
+                    samples.append(int(match[1]))
+    except OSError:
+        pass
+    if not samples:
+        return {"samples": 0}
+    samples.sort()
+    return {"samples": len(samples), "p50_ms": samples[(len(samples) * 50 - 1) // 100],
+            "p95_ms": samples[(len(samples) * 95 - 1) // 100]}
+
+
 def fmt(n):
     return f"{n:,}"
 
@@ -494,9 +538,11 @@ def render(report, cfg_ctx):
     add("")
     add(f"- 输入 token {fmt(tok.get('input', 0))}，输出 {fmt(tok.get('output', 0))}，"
         f"缓存读 {fmt(tok.get('cacheRead', 0))}，合计 {fmt(tok.get('total', 0))}")
-    cache_ratio = (tok.get("cacheRead", 0) / tok.get("input", 1)) * 100 if tok.get("input") else 0
-    add(f"- 缓存命中率（cacheRead / input）：{cache_ratio:.1f}%")
-    add(f"- 外部 token 成本合计 ${tok.get('cost_micro', 0) / 1_000_000:,.2f}")
+    cached = tok.get("cacheRead", 0)
+    prompt_tokens = tok.get("input", 0) + cached + tok.get("cacheWrite", 0)
+    if prompt_tokens:
+        add(f"- 缓存读取占输入比例 {cached / prompt_tokens:.1%}")
+    add(f"- 会话记录的模型费用估算 ${tok.get('cost_micro', 0) / 1_000_000:,.2f}")
     add(f"- 上下文压缩 {report['compactions']} 次，上下文编辑 {report['context_edits']} 次")
     add("")
     add("## 2. 模型与思考档")
@@ -504,6 +550,11 @@ def render(report, cfg_ctx):
     for k, v in collections.Counter(report["models"]).most_common(12):
         add(f"- `{k}`：{v} 次")
     add("")
+    if report.get("request_models"):
+        add("Pi 响应中的模型路由（含网关别名）")
+        for model, count in collections.Counter(report["request_models"]).most_common(10):
+            add(f"- {model} ({count} 次响应)")
+        add("")
     add("思考档：" + "，".join(f"{k}={v}" for k, v in
                             collections.Counter(report["thinking"]).most_common()))
     add("")
@@ -511,6 +562,12 @@ def render(report, cfg_ctx):
                               collections.Counter(report["subagent_models"]).most_common()) or "无"))
     add("")
     add("## 3. 工具画像")
+    add("")
+    add("包含会话中保留的内层工具调用。")
+    latency = report.get("approval_latency", {})
+    if latency.get("samples"):
+        add(f"审核日志保留的 {latency['samples']} 条模型耗时记录，"
+            f"P50 {latency['p50_ms']} ms，P95 {latency['p95_ms']} ms。")
     add("")
     add("| 工具 | 调用 | 失败 | 失败率 |")
     add("|---|---|---|---|")
@@ -623,6 +680,8 @@ def main():
         "tokens": dict(agg["tokens"]),
         "models": dict(agg["models"]),
         "thinking": dict(agg["thinking"]),
+        "request_models": dict(agg["request_models"]),
+        "approval_latency": approval_latency(since),
         "tools": dict(agg["tools"]),
         "tool_errors": dict(agg["tool_errors"]),
         "stops": dict(agg["stops"]),

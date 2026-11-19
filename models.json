@@ -1302,65 +1302,6 @@
       ],
       "name": "magpie"
     },
-    "apibasis": {
-      "api": "openai-responses",
-      "baseUrl": "https://apibasis.com/v1",
-      "models": [
-        {
-          "contextWindow": 1050000,
-          "id": "gpt-5.6-sol",
-          "input": [
-            "text",
-            "image"
-          ],
-          "name": "gpt-5.6-sol",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "high": "high",
-            "low": "low",
-            "max": "max",
-            "medium": "medium",
-            "minimal": "minimal",
-            "off": "none",
-            "xhigh": "xhigh"
-          },
-          "cost": {
-            "input": 3,
-            "output": 15,
-            "cacheRead": 0.3,
-            "cacheWrite": 3
-          },
-          "maxTokens": 65536
-        },
-        {
-          "contextWindow": 1050000,
-          "id": "gpt-5.6-terra",
-          "input": [
-            "text",
-            "image"
-          ],
-          "name": "gpt-5.6-terra",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "high": "high",
-            "low": "low",
-            "max": "max",
-            "medium": "medium",
-            "minimal": "minimal",
-            "off": "none",
-            "xhigh": "xhigh"
-          },
-          "cost": {
-            "input": 3,
-            "output": 15,
-            "cacheRead": 0.3,
-            "cacheWrite": 3
-          },
-          "maxTokens": 65536
-        }
-      ],
-      "name": "apibasic"
-    },
     "deepseek": {
       "api": "openai-responses",
       "baseUrl": "https://api.deepseek.com",

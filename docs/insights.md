@@ -16,8 +16,8 @@
 | --- | --- |
 | `scripts/agent-insights.py` | 只读扫描 `sessions/*/*.jsonl` 与 Magic Context 库，生成使用画像；`--diff` 输出与上一份快照的差异 |
 | `scripts/collect-signals.py` | 联网采集外部信号，每个源独立 fail-soft，输出周报 |
-| `scripts/systemd/pi-insights.{service,timer}` | 每日跑 agent-insights.py，日志 `~/.local/state/pi-insights/daily.log` |
-| `scripts/systemd/pi-insights-weekly.{service,timer}` | 每周跑 collect-signals.py，日志同目录 `weekly.log` |
+| `scripts/systemd/pi-insights.{service,timer}` | 每日跑 agent-insights.py，运行状态与错误由用户 journal 记录 |
+| `scripts/systemd/pi-insights-weekly.{service,timer}` | 每周跑 collect-signals.py，运行状态与错误由用户 journal 记录 |
 | `prompts/weekly-review.md` | `/weekly-review` 提示模板（用户级模板目录，文件名即命令名） |
 | `docs/insights-policy.md` | 白名单/黑名单、commit 规范、回滚、每周期上限 |
 
@@ -25,17 +25,9 @@
 
 ## 安装
 
-单元文件在仓库里，由用户级 systemd 引用。以下命令需手动执行（本仓库不自动 enable 任何东西）。
+`~/.pi/agent/scripts/install-pi-daily.sh` 安装普通 Pi 启动器，并连接和启用以下两个用户定时器。也可以按下列命令单独安装定时器。
 
-### 1. 建日志目录
-
-```bash
-mkdir -p ~/.local/state/pi-insights
-```
-
-`pi-insights.service` 里也有 `ExecStartPre=mkdir -p` 兜底，但先建好能让首次手动测试写进同一文件。
-
-### 2. 安装 systemd user 单元
+### 1. 安装 systemd user 单元
 
 `cp` 是拷贝，改了仓库里的单元必须重新 `cp` 再 `daemon-reload`；若希望仓库是唯一真源则改用下面的软链。
 
@@ -57,7 +49,7 @@ ln -sf ~/.pi/agent/scripts/systemd/pi-insights-weekly.timer ~/.config/systemd/us
 systemctl --user daemon-reload
 ```
 
-### 3. 启动定时器
+### 2. 启动定时器
 
 ```bash
 systemctl --user enable --now pi-insights.timer
@@ -66,17 +58,17 @@ systemctl --user enable --now pi-insights-weekly.timer
 
 两个 timer 均为 `Persistent=true`：关机错过触发点后，下次开机补跑一次。
 
-### 4. 加载提示模板
+### 3. 加载提示模板
 
 在 pi 会话里执行 `/reload`，之后 `/weekly-review` 出现在补全中（可带可选参数，如 `/weekly-review 失败率`）。模板改动同样需要 `/reload`。
 
-### 5. 验证
+### 4. 验证
 
 ```bash
 systemd-analyze --user verify ~/.pi/agent/scripts/systemd/pi-insights{,-weekly}.{service,timer}
 systemctl --user list-timers 'pi-insights*'
 systemctl --user start pi-insights.service && systemctl --user status pi-insights.service
-tail -n 20 ~/.local/state/pi-insights/daily.log
+journalctl --user -u pi-insights.service -n 20
 ```
 
 ## 手动运行
@@ -96,11 +88,10 @@ cd ~/.pi/agent
 /etc/profiles/per-user/xy/bin/python3 scripts/collect-signals.py
 ```
 
-日志（`StandardOutput`/`StandardError` 都 `append:` 到同一文件，`UMask=0077`）：
+systemd 将报表留在 `insights/`，运行状态和错误可从 journal 查看。
 
 ```bash
-tail -f ~/.local/state/pi-insights/daily.log
-journalctl --user -u pi-insights.service -n 50
+journalctl --user -u pi-insights.service -u pi-insights-weekly.service -n 50
 ```
 
 ## 数据保留与清理
@@ -110,12 +101,9 @@ journalctl --user -u pi-insights.service -n 50
 | `insights/latest.md` · `latest.json` · `latest-diff.md` | 最新快照 | 覆盖写，无需清理 |
 | `insights/history/YYYY-MM-DD.json` | 每日快照（约 200 KB/份） | 90 天 |
 | `insights/signals/YYYY-Www.json` · `.md` | 每周外部信号 | 12 周 |
-| `~/.local/state/pi-insights/*.log` | 运行日志 | 手工轮转（未配 logrotate） |
 
 ```bash
 find ~/.pi/agent/insights/history -name '*.json' -mtime +90 -delete   # 快照留 90 天
-# 日志用截断而不是删除，保持 append 可写
-: > ~/.local/state/pi-insights/daily.log; : > ~/.local/state/pi-insights/weekly.log
 ```
 
 ## 卸载

@@ -7,8 +7,7 @@
     "magpie/auto/*",
     "magpie/group/*",
     "deepseek/deepseek-v4-flash",
-    "deepseek/deepseek-v4-pro",
-    "apibasis/gpt-5.6-sol"
+    "deepseek/deepseek-v4-pro"
   ],
   "defaultTools": [
     "read",
@@ -21,7 +20,7 @@
     "codemode"
   ],
   "codemode": {
-    "mode": "on",
+    "mode": "only",
     "inlineBudget": 0
   },
   "compaction": {
@@ -35,6 +34,7 @@
     "baseDelayMs": 2000
   },
   "extensions": [
+    "-builtin:codemode",
     "+~/.pi/agent/extensions/pi-approval/index.ts",
     "+~/.pi/agent/extensions/magic-context-loader.ts",
     "+~/.pi/agent/extensions/pi-safety/index.ts",
@@ -50,6 +50,12 @@
     "npm:pi-knowledge@0.12.0"
   ],
   "quietStartup": false,
-  "lastChangelogVersion": "1.4.0",
-  "hideThinkingBlock": false
+  "lastChangelogVersion": "1.5.2",
+  "hideThinkingBlock": false,
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-web-access@0.44.0\",\"scope\":\"user\"}": "0.44.0",
+    "{\"source\":\"npm:pi-atelier@0.16.0\",\"scope\":\"user\"}": "0.16.0",
+    "{\"source\":\"npm:pi-subagents@0.83.0\",\"scope\":\"user\"}": "0.83.0",
+    "{\"source\":\"npm:pi-knowledge@0.12.0\",\"scope\":\"user\"}": "0.12.0"
+  }
 }

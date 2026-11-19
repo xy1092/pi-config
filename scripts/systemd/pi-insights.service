@@ -3,11 +3,10 @@ Description=Daily pi agent usage insights (local session scan, no network)
 
 [Service]
 Type=oneshot
-ExecStartPre=/run/current-system/sw/bin/mkdir -p /home/xy/.local/state/pi-insights
 ExecStart=/etc/profiles/per-user/xy/bin/python3 /home/xy/.pi/agent/scripts/agent-insights.py --days 30
 WorkingDirectory=/home/xy/.pi/agent
-StandardOutput=append:/home/xy/.local/state/pi-insights/daily.log
-StandardError=append:/home/xy/.local/state/pi-insights/daily.log
+StandardOutput=null
+StandardError=journal
 UMask=0077
 Nice=10
 NoNewPrivileges=true

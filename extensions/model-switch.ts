@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const presets = {
   fast: ["deepseek", "deepseek-v4-flash", "low"],
-  balanced: ["magpie", "auto/deepseek-v4.1-flash", "medium"],
+  balanced: ["magpie", "auto/deepseek-v4.1-flash", "low"],
   deep: ["deepseek", "deepseek-v4-pro", "high"],
   gpt: ["magpie", "auto/gpt-6.1-sol", "high"],
 } as const;
@@ -14,7 +14,7 @@ export default function(pi: ExtensionAPI) {
         if (!model) { ctx.ui.notify("模型未注册：" + provider + "/" + id, "error"); return; }
         if (!await pi.setModel(model)) { ctx.ui.notify("模型凭据不可用", "error"); return; }
         pi.setThinkingLevel(thinking);
-        ctx.ui.notify("已切换：" + provider + "/" + id + " · " + thinking, "info");
+        ctx.ui.notify("已切换：" + provider + "/" + id + " · " + pi.getThinkingLevel(), "info");
       }
     });
   }
