@@ -8,17 +8,21 @@
     "~/.agents",
     "~/projects",
     "~/ppt-master",
-    "~/tmp"
+    "~/tmp",
+    "~/campus-net",
+    "/etc/nixos"
   ],
   "alwaysAskNetwork": true,
+  "allowNetworkReads": true,
   "judge": {
     "enabled": true,
     "provider": "deepseek",
     "model": "deepseek-v4-flash",
     "reasoning": "off",
     "timeoutMs": 12000,
-    "maxInputChars": 3000,
-    "maxPerMinute": 20,
-    "headless": false
+    "maxInputChars": 24000,
+    "maxContextChars": 64000,
+    "maxPerMinute": 120,
+    "headless": true
   }
 }

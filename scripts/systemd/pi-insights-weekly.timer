@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly timer for pi agent external signal collection
+
+[Timer]
+OnCalendar=Mon *-*-* 04:20:00
+Persistent=true
+RandomizedDelaySec=30m
+Unit=pi-insights-weekly.service
+
+[Install]
+WantedBy=timers.target

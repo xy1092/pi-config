@@ -1,0 +1,17 @@
+[Unit]
+Description=Weekly external signal collection for pi agent insights
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/run/current-system/sw/bin/mkdir -p /home/xy/.local/state/pi-insights
+ExecStart=/etc/profiles/per-user/xy/bin/python3 /home/xy/.pi/agent/scripts/collect-signals.py
+WorkingDirectory=/home/xy/.pi/agent
+StandardOutput=append:/home/xy/.local/state/pi-insights/weekly.log
+StandardError=append:/home/xy/.local/state/pi-insights/weekly.log
+UMask=0077
+Nice=10
+TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true

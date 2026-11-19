@@ -1,0 +1,12 @@
+[Unit]
+Description=restic 离盘备份（资料 + pi 状态 + 手写配置 + /etc/nixos）
+Documentation=file:///home/xy/tmp/habits/PLAN-fable52.md
+
+[Service]
+Type=oneshot
+ExecStart=/home/xy/.pi/agent/scripts/backup-restic.sh
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+# 备份盘没插时脚本自己 exit 0，这里不重试也不报警
+TimeoutStartSec=2h

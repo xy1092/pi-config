@@ -2,12 +2,11 @@
   "workflow": "none",
   "searchRouting": {
     "providers": [
-      "anysearch",
       "exa",
+      "anysearch",
       "duckduckgo"
     ],
     "fallbackOn": [
-      "unsupported",
       "transient",
       "quota",
       "network",

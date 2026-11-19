@@ -2,9 +2,10 @@
   "$schema": "https://pi.dev/schemas/settings.schema.json",
   "defaultProvider": "magpie",
   "defaultModel": "auto/deepseek-v4.1-flash",
-  "defaultThinkingLevel": "medium",
+  "defaultThinkingLevel": "high",
   "enabledModels": [
     "magpie/auto/*",
+    "magpie/group/*",
     "deepseek/deepseek-v4-flash",
     "deepseek/deepseek-v4-pro",
     "apibasis/gpt-5.6-sol"
@@ -16,8 +17,13 @@
     "write",
     "grep",
     "find",
-    "ls"
+    "ls",
+    "codemode"
   ],
+  "codemode": {
+    "mode": "on",
+    "inlineBudget": 0
+  },
   "compaction": {
     "enabled": true,
     "reserveTokens": 32768,
@@ -31,14 +37,19 @@
   "extensions": [
     "+~/.pi/agent/extensions/pi-approval/index.ts",
     "+~/.pi/agent/extensions/magic-context-loader.ts",
-    "+~/.pi/agent/extensions/pi-safety/index.ts"
+    "+~/.pi/agent/extensions/pi-safety/index.ts",
+    "+~/.pi/agent/extensions/resident-memory.ts"
   ],
   "packages": [
     "npm:pi-web-access@0.44.0",
     "npm:pi-ask-user@0.17.0",
     "npm:pi-atelier@0.16.0",
-    "npm:pi-compact-tools@0.16.6"
+    "npm:pi-subagents@0.83.0",
+    "npm:pi-compact-tools@0.16.6",
+    "npm:pi-powerpoint@1.0.0",
+    "npm:pi-knowledge@0.12.0"
   ],
   "quietStartup": false,
-  "lastChangelogVersion": "1.3.0"
+  "lastChangelogVersion": "1.4.0",
+  "hideThinkingBlock": false
 }

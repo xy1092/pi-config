@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily timer for pi agent usage insights
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+Persistent=true
+RandomizedDelaySec=15m
+Unit=pi-insights.service
+
+[Install]
+WantedBy=timers.target

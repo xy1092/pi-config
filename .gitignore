@@ -8,15 +8,22 @@ magic-context-storage/
 extensions/pi-approval/audit/
 extensions/pi-safety/shots/
 
+# 运行时数据（mission 索引、子代理运行态）
+missions/
+pi-subagents/
+
 # 临时和缓存
 tmp/
 web-search-cache/
 *.bak
+*.bak-*
 *.backup
 *.tmp
 
 # 备份归档（可选择性提交）
 archive/
+# 本地配置与记忆快照可能含凭据和私人历史，禁止提交
+backups/
 
 # Node modules（vendor 已在仓库中）
 node_modules/
@@ -26,3 +33,6 @@ node_modules/
 audit/*.jsonl
 models.json.bak-*
 auth.json.bak-*
+
+# Agent 自优化数据（含 prompt 原文与私人历史，禁止提交）
+insights/

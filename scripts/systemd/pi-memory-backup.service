@@ -1,0 +1,8 @@
+[Unit]
+Description=Verified online backup of Magic Context SQLite database
+
+[Service]
+Type=oneshot
+ExecStart=/etc/profiles/per-user/xy/bin/python3 /home/xy/.pi/agent/scripts/backup-magic-context.py
+UMask=0077
+Nice=10

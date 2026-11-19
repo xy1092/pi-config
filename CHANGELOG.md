@@ -1,5 +1,16 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-19 - 默认思考档修正 + 配置基线 + Magic Context 存储回收
+
+- 证据：实测评测显示 `auto/deepseek-v4.1-flash` 的 `thinkingLevelMap` 中 `medium: null`，默认 `defaultThinkingLevel: medium` 在该模型上不生效（medium 与 off 的 reasoning token 基本一致：10 vs 9），而 30 天画像中 high=157 次、medium=90 次
+- 变更：`settings.json` 默认思考档 `medium` → `high`（deepseek 与 gpt 系都映射 `high`），补文件末尾换行；移除 `extensions.disabled/subagent`（旧自定义子代理，已被 `npm:pi-subagents` 取代，git 中保留历史）
+- 变更：`extensions/pi-knowledge` 按用户要求保留（后续要建知识库），暂不削减工具面
+- 变更：Magic Context 存储回收 —— `VACUUM context.db` 260MB→105MB（freelist 40047→12）、`wal_checkpoint(TRUNCATE)` 清空 109MB WAL、删除过期轮转日志 `magic-context.log.1`（32MB），`magic-context-storage` 合计 482MB→288MB
+- 变更：`.gitignore` 增加 `missions/`、`pi-subagents/`、`*.bak-*`；本轮把此前未提交的 `models.json`、`magic-context.jsonc`、`web-search.json`、`agents/`、`docs/`、`scripts/`、herdr 与 magpie 扩展一并入库
+- 未改：`extensions` 数组里的 4 条 `+路径` 仍保留 —— Pi 会自动加载 `~/.pi/agent/extensions` 全部条目（`sweep`/`model_candidates` 未登记也会加载），条目本身冗余但删除收益小于误判风险
+- 未改：Pi 原生 `compaction.enabled` 保留 —— 30 天内 8 次压缩全部来自 Magic Context，原生压缩未触发，留作 Magic Context 关闭时的兜底
+- 验证：`settings.json` JSON 校验通过；新进程会话状态 `thinkingLevel: "high"`；`node --test extensions/pi-approval/approval.test.mjs` 全部通过；`pragma quick_check` = ok，memories/compartments 计数不变
+
 ## 2026-11-18 - 非交互 sudo 与 ask_user 用法规则
 
 - 证据：insights 30 天画像中 sudo 无 TTY 失败 3 次（最近 2026-11-07）、`ask_user` 顶层 `context` 与 `questions` 并用失败 9 次（最近 2026-11-14）

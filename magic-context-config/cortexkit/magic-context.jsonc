@@ -1,34 +1,134 @@
 {
   "enabled": true,
   "allow_home_project": true,
-  "compaction": { "enabled": true },
-  "historian": { "disable": false, "pi": { "model": "magpie/auto/deepseek-v4.1-flash" } },
-  "dreamer": {
+  "compaction": {
+    "enabled": true
+  },
+  "historian": {
     "disable": false,
-    "inject_docs": false,
-    "pi": { "model": "magpie/auto/deepseek-v4.1-flash" },
-    "tasks": {
-      "map-memories": { "schedule": "5 19 * * *" },
-      "verify": { "schedule": "25 19 * * *" },
-      "promote-primers": { "schedule": "40 19 * * *" },
-      "refresh-primers": { "schedule": "45 19 * * *" },
-      "evaluate-smart-notes": { "schedule": "50 19 * * *" },
-      "review-user-memories": { "schedule": "5 20 * * *" },
-      "compress-cues": { "schedule": "20 20 * * *" },
-      "curate": { "schedule": "40 20 * * 1" },
-      "retrospective": { "schedule": "10 21 * * *" },
-      "classify-memories": { "schedule": "30 21 * * *" },
-      "verify-broad": { "schedule": "55 21 * * 0" }
+    "two_pass": true,
+    "maxTokens": 32768,
+    "pi": {
+      "model": "magpie/auto/gpt-6.1-sol",
+      "thinking_level": "medium",
+      "fallback_models": [
+        {
+          "model": "magpie/deepseek/deepseek-v4-pro",
+          "thinking_level": "medium"
+        }
+      ]
     }
   },
-  "embedding": { "provider": "off" },
+  "dreamer": {
+    "disable": false,
+    "inject_docs": true,
+    "pi": {
+      "model": "magpie/auto/gpt-6.1-sol",
+      "thinking_level": "medium",
+      "fallback_models": [
+        {
+          "model": "magpie/deepseek/deepseek-v4-pro",
+          "thinking_level": "medium"
+        }
+      ],
+      "tasks": {
+        "verify-broad": {
+          "thinking_level": "high",
+          "timeout_minutes": 30
+        },
+        "maintain-docs": {
+          "timeout_minutes": 20
+        },
+        "retrospective": {
+          "timeout_minutes": 20
+        }
+      }
+    },
+    "tasks": {
+      "map-memories": {
+        "schedule": "5 */3 * * *"
+      },
+      "verify": {
+        "schedule": "25 */6 * * *"
+      },
+      "promote-primers": {
+        "schedule": "40 19 * * *"
+      },
+      "refresh-primers": {
+        "schedule": "45 19 * * *"
+      },
+      "evaluate-smart-notes": {
+        "schedule": "*/20 * * * *"
+      },
+      "review-user-memories": {
+        "schedule": "5 20 * * *"
+      },
+      "compress-cues": {
+        "schedule": "20 20 * * *"
+      },
+      "curate": {
+        "schedule": "40 20 * * 1"
+      },
+      "retrospective": {
+        "schedule": "10 21 * * *",
+        "recency_days": 90
+      },
+      "classify-memories": {
+        "schedule": "30 21 * * *"
+      },
+      "verify-broad": {
+        "schedule": "55 21 * * 0"
+      },
+      "maintain-docs": {
+        "schedule": "0 21 * * *",
+        "max_tokens": 20000
+      }
+    },
+    "maxTokens": 32768
+  },
+  "embedding": {
+    "provider": "openai-compatible",
+    "endpoint": "http://127.0.0.1:19384/v1",
+    "model": "Xenova/paraphrase-multilingual-MiniLM-L12-v2",
+    "max_input_tokens": 128
+  },
   "memory": {
     "enabled": true,
-    "injection_budget_tokens": 1000,
-    "auto_promote": false,
-    "auto_search": { "enabled": false },
-    "git_commit_indexing": { "enabled": false }
+    "injection_budget_tokens": 16000,
+    "auto_promote": true,
+    "auto_search": {
+      "enabled": true,
+      "score_threshold": 0.55,
+      "min_prompt_chars": 5
+    },
+    "git_commit_indexing": {
+      "enabled": true,
+      "since_days": 3650,
+      "max_commits": 20000
+    }
   },
-  "pi": { "subagent_extensions": [] },
-  "historian_timeout_ms": 180000
+  "pi": {
+    "subagent_extensions": []
+  },
+  "historian_timeout_ms": 600000,
+  "language": "zh",
+  "prompt_surface": {
+    "default": "full"
+  },
+  "execute_threshold_percentage": 60,
+  "protected_tokens": 96000,
+  "keep_reasoning_tokens": 32000,
+  "history_budget_percentage": 0.25,
+  "smart_notes": {
+    "enabled": true
+  },
+  "temporal_awareness": true,
+  "todowrite": {
+    "enabled": true,
+    "overlay": true
+  },
+  "sqlite": {
+    "cache_size_mb": 128,
+    "mmap_size_mb": 256
+  }
 }
