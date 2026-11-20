@@ -10,20 +10,36 @@
 // was added. A number that only a human maintains is a number that is wrong. The docs now
 // quote this script's output, and the CHANGELOG entries say which run produced them.
 //
+// Two rules this script keeps, because it is the thing the docs trust:
+//   - a failure is never printed as a success. Any doctor FAIL, any failing test and any test
+//     run that did not finish (killed by a signal, no TAP summary) exits non-zero, in text
+//     mode AND in --json mode. Interrupted runs are listed separately: "0 failed" and "the
+//     run was cut off" are different facts and were once printed as the same line.
+//   - numbers are read by a parser, not by a regex. `execute_threshold_percentage` accepts a
+//     number or a per-model object, may be fractional, and the config is JSONC - a regex read
+//     `60.5` as `60`, skipped the object form entirely, and could match a value inside a
+//     comment. This script parses the file with Magic Context's own JSONC parser and, when the
+//     value is not a number or a numeric `default`, says so instead of guessing.
+//
 // Read-only: doctor modes are run with --json, tests are run from the repo, nothing is written.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AGENT = path.resolve(SCRIPT_DIR, '..');
 const DOCTOR = path.join(AGENT, 'scripts', 'pi-doctor.mjs');
 
 // Every test file in the repo. Listed explicitly (not globbed) so a file that disappears is a
-// loud failure instead of a smaller total.
-const TEST_FILES = [
+// loud failure instead of a smaller total. PI_DOC_NUMBERS_TEST_FILES overrides the list: that is
+// how the script's own tests point it at a passing, a failing and an interrupted fixture
+// without touching the real suite.
+const DEFAULT_TEST_FILES = [
+  // This script's own test file is deliberately absent: executing it would spawn this script,
+  // which executes the suite again — an unbounded recursion that exhausted the slice's TasksMax.
   'scripts/pi-doctor.test.mjs',
   'scripts/compact-tools-config.test.mjs',
   'extensions/resident-memory.test.mjs',
@@ -31,6 +47,19 @@ const TEST_FILES = [
   'scripts/magic-context-overflow.test.mjs',
   'extensions/pi-approval/approval.test.mjs',
 ];
+// Hard stop for the recursion described above: a second nest level is always a bug, never work.
+if (Number(process.env.PI_DOC_NUMBERS_DEPTH || 0) >= 2) {
+  console.error('pi-doc-numbers: refusing to nest test runs deeper than 2 levels (recursion guard)');
+  process.exit(2);
+}
+
+const TEST_FILES = process.env.PI_DOC_NUMBERS_TEST_FILES
+  ? process.env.PI_DOC_NUMBERS_TEST_FILES.split(',').map((entry) => entry.trim()).filter(Boolean)
+  : DEFAULT_TEST_FILES;
+
+// The repo copy of the Magic Context config, and the file this script reads the ratio from.
+const CONFIG_FILE = process.env.PI_DOC_NUMBERS_CONFIG
+  || path.join(AGENT, 'magic-context-config', 'cortexkit', 'magic-context.jsonc');
 
 const MODES = [
   ['default', []],
@@ -72,17 +101,45 @@ function staticCount(rel) {
   return (text.match(/^test\(/gm) || []).length;
 }
 
-/** Executed case count from TAP, which is stable across Node's default reporter changes. */
-function executedCount(rel) {
-  const result = runNode(['--test', '--test-reporter=tap', rel], { cwd: AGENT });
-  const text = String(result.stdout || '');
+/**
+ * The executed counts from a TAP stream. Every field is undefined when the summary is missing,
+ * which is the signature of a run that never finished - not of a run with zero failures.
+ */
+export function countsFromTap(text) {
   const num = (name) => {
-    const match = new RegExp('^# ' + name + ' (\\d+)$', 'm').exec(text);
+    const match = new RegExp('^# ' + name + ' (\\d+)$', 'm').exec(String(text || ''));
     return match ? Number(match[1]) : undefined;
   };
-  // Node exits non-zero when a test fails, and that is exactly when the numbers matter most,
-  // so the counts are still read and reported (with the failure visible in `fail`).
-  return { pass: num('pass'), fail: num('fail'), tests: num('tests'), exit: result.status };
+  return { tests: num('tests'), pass: num('pass'), fail: num('fail') };
+}
+
+/**
+ * Run one test file and report both the counts and whether the run finished.
+ *
+ * Node exits non-zero when a test fails, and that is exactly when the numbers matter most, so
+ * the counts are read even then. But a signal (`SIGKILL`, `SIGTERM` from the timeout) or a TAP
+ * stream without the `# tests` summary means the file was cut off: its counts are unknown, and
+ * unknown must never be summed as zero.
+ */
+function executedCount(rel) {
+  // NODE_TEST_CONTEXT is inherited when this script itself runs under `node --test` (as its own
+  // test file does). A child `node --test` that sees it switches to the parent-runner protocol
+  // and prints NO TAP at all, which used to look like "0 failures". Dropping it makes the count
+  // identical whether the script is started by hand or from a test.
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  // Recursion fuse: every nesting level increments the depth, so a test file that spawns this
+  // script can never spawn the suite again. Without it, `run([], ...)` inside the test file
+  // re-ran the whole suite (including that file) and each level forked another runner.
+  const depth = Number(process.env.PI_DOC_NUMBERS_DEPTH || 0);
+  env.PI_DOC_NUMBERS_DEPTH = String(depth + 1);
+  const result = runNode(['--test', '--test-reporter=tap', rel], { cwd: AGENT, env });
+  const counts = countsFromTap(result.stdout);
+  const signal = result.signal === null || result.signal === undefined ? undefined : String(result.signal);
+  let interrupted;
+  if (signal) interrupted = 'killed by ' + signal;
+  else if (counts.tests === undefined) interrupted = 'no TAP summary (exit ' + result.status + ')';
+  return { ...counts, exit: result.status, interrupted };
 }
 
 /**
@@ -100,99 +157,202 @@ function maxExecuteThreshold() {
   return undefined;
 }
 
-/** The pinned ratio threshold from the repo copy of the Magic Context config. */
+/**
+ * Magic Context's own JSONC parser (`comment-json`, a dependency of the installed package):
+ * the config is JSONC, so comments must be skipped structurally and never text-matched.
+ */
+function loadJsonc() {
+  try {
+    const requireFromAgent = createRequire(path.join(AGENT, 'noop.js'));
+    const loaded = requireFromAgent(path.join(AGENT, 'vendor', 'node_modules', 'comment-json'));
+    return typeof loaded.parse === 'function' ? loaded.parse : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `execute_threshold_percentage` as one number, from either accepted shape.
+ *
+ * The schema is `union([number, object({default: number}).catchall(number)])`, so a per-model
+ * object is a legal config; the clamp table needs the `default` entry. A value this function
+ * cannot turn into a number is an error string, never a fallback number.
+ */
+export function thresholdPercentage(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return { value, form: 'number' };
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (typeof value.default === 'number' && Number.isFinite(value.default)) {
+      const models = Object.keys(value).length - 1;
+      return { value: value.default, form: 'per-model object, `default` entry' + (models > 0 ? ' (' + models + ' model override(s) ignored)' : '') };
+    }
+    return { error: 'is a per-model object with no numeric `default` entry; the window clamp has no single ratio' };
+  }
+  if (value === undefined) return { error: 'is not set in ' + CONFIG_FILE };
+  return { error: 'is ' + JSON.stringify(value) + ', which is neither a number nor a per-model object' };
+}
+
+/** The ratio threshold, parsed out of the JSONC config file. */
 function ratioThreshold() {
-  const file = path.join(AGENT, 'magic-context-config', 'cortexkit', 'magic-context.jsonc');
-  if (!fs.existsSync(file)) return undefined;
-  const hit = /"execute_threshold_percentage"\s*:\s*(\d+)/.exec(fs.readFileSync(file, 'utf8'));
-  return hit ? Number(hit[1]) : undefined;
+  if (!fs.existsSync(CONFIG_FILE)) return { error: 'config file not found: ' + CONFIG_FILE, missing: true };
+  const parse = loadJsonc();
+  if (!parse) return { error: 'JSONC parser unavailable (vendor/node_modules/comment-json); refusing to regex the config' };
+  let config;
+  try {
+    config = parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  } catch (error) {
+    return { error: 'config is not parsable JSONC: ' + (error && error.message ? error.message : String(error)) };
+  }
+  const found = thresholdPercentage(config && config.execute_threshold_percentage);
+  return found.error ? { error: 'execute_threshold_percentage ' + found.error } : { ...found, file: CONFIG_FILE };
 }
 
 const thousands = (value) => Math.floor(value).toLocaleString('en-US');
 
+/**
+ * The verdict: which runs are bad, and which ones merely did not finish.
+ *
+ * `fail > 0` is the obvious case. The one that used to slip through is a test process killed by
+ * a signal or a TAP stream with no summary: no `# fail` line, so the summed failures were 0 and
+ * the script exited 0 on a suite that never completed. A ratio the config cannot supply is a
+ * failure too - the clamp table would otherwise be silently absent - unless the config file
+ * itself is missing, which is a different (deployment) problem.
+ */
+export function judge({ doctor, tests, withTests, clamp }) {
+  const doctorFailures = Object.entries(doctor)
+    .filter(([, row]) => row.error || row.FAIL > 0)
+    .map(([name]) => name);
+  const interrupted = withTests
+    ? tests.filter((row) => row.interrupted).map((row) => row.file + ' (' + row.interrupted + ')')
+    : [];
+  const testFailures = withTests
+    ? tests.filter((row) => !row.interrupted && ((row.fail || 0) > 0 || (row.exit !== undefined && row.exit !== 0)))
+      .map((row) => row.file + ' (' + (row.fail || 0) + ' failed, exit ' + row.exit + ')')
+    : [];
+  const clampFailures = clamp && clamp.ratio && clamp.ratio.error && !clamp.ratio.missing
+    ? [clamp.ratio.error]
+    : [];
+  return {
+    doctorFailures,
+    testFailures,
+    interrupted,
+    clampFailures,
+    failed: doctorFailures.length > 0 || testFailures.length > 0
+      || interrupted.length > 0 || clampFailures.length > 0,
+  };
+}
+
 // ------------------------------------------------------------------ collect
 
-const doctor = {};
-for (const [name, args] of MODES) doctor[name] = doctorMode(args);
+function collect() {
+  const doctor = {};
+  for (const [name, args] of MODES) doctor[name] = doctorMode(args);
 
-const withTests = !process.argv.includes('--no-tests');
-const tests = TEST_FILES.map((rel) => {
-  const row = { file: rel, declared: staticCount(rel) };
-  if (withTests) Object.assign(row, executedCount(rel));
-  return row;
-});
-const totals = {
-  declared: tests.reduce((sum, row) => sum + row.declared, 0),
-  tests: withTests ? tests.reduce((sum, row) => sum + (row.tests || 0), 0) : undefined,
-  pass: withTests ? tests.reduce((sum, row) => sum + (row.pass || 0), 0) : undefined,
-  fail: withTests ? tests.reduce((sum, row) => sum + (row.fail || 0), 0) : undefined,
-};
+  const withTests = !process.argv.includes('--no-tests');
+  const tests = TEST_FILES.map((rel) => {
+    const row = { file: rel, declared: staticCount(rel) };
+    if (withTests) Object.assign(row, executedCount(rel));
+    return row;
+  });
+  const totals = {
+    declared: tests.reduce((sum, row) => sum + row.declared, 0),
+    tests: withTests ? tests.reduce((sum, row) => sum + (row.tests || 0), 0) : undefined,
+    pass: withTests ? tests.reduce((sum, row) => sum + (row.pass || 0), 0) : undefined,
+    fail: withTests ? tests.reduce((sum, row) => sum + (row.fail || 0), 0) : undefined,
+  };
 
-const clamp = {
-  maxExecuteThreshold: maxExecuteThreshold(),
-  ratio: ratioThreshold(),
-  rows: [],
-};
-if (clamp.maxExecuteThreshold && clamp.ratio) {
-  for (const window of WINDOWS) {
-    clamp.rows.push({
-      window,
-      capTokens: window * clamp.maxExecuteThreshold.value / 100,
-      ratioTokens: window * clamp.ratio / 100,
-    });
+  const clamp = { maxExecuteThreshold: maxExecuteThreshold(), ratio: ratioThreshold(), rows: [] };
+  if (clamp.maxExecuteThreshold && clamp.ratio.value !== undefined) {
+    for (const window of WINDOWS) {
+      clamp.rows.push({
+        window,
+        capTokens: window * clamp.maxExecuteThreshold.value / 100,
+        ratioTokens: window * clamp.ratio.value / 100,
+      });
+    }
   }
+  return { doctor, tests, totals, clamp, withTests };
 }
 
 // ------------------------------------------------------------------- print
 
-if (process.argv.includes('--json')) {
-  console.log(JSON.stringify({ doctor, tests, totals, clamp }, null, 2));
-  process.exit(0);
-}
-
 const pad = (text, width) => String(text).padEnd(width);
 
-console.log('pi-doc-numbers - computed from the installed deployment, not typed by hand');
-console.log('');
-console.log('== doctor: node scripts/pi-doctor.mjs (--json)');
-console.log(pad('mode', 10) + pad('items', 7) + pad('PASS', 6) + pad('WARN', 6) + pad('FAIL', 6) + 'exit');
-for (const [name] of MODES) {
-  const row = doctor[name];
-  if (row.error) {
-    console.log(pad(name, 10) + row.error);
-    continue;
+function printText(data) {
+  const { doctor, tests, totals, clamp, withTests } = data;
+  console.log('pi-doc-numbers - computed from the installed deployment, not typed by hand');
+  console.log('');
+  console.log('== doctor: node scripts/pi-doctor.mjs (--json)');
+  console.log(pad('mode', 10) + pad('items', 7) + pad('PASS', 6) + pad('WARN', 6) + pad('FAIL', 6) + 'exit');
+  for (const [name] of MODES) {
+    const row = doctor[name];
+    if (row.error) {
+      console.log(pad(name, 10) + row.error);
+      continue;
+    }
+    console.log(pad(name, 10) + pad(row.items, 7) + pad(row.PASS, 6) + pad(row.WARN, 6) + pad(row.FAIL, 6) + row.exit);
   }
-  console.log(pad(name, 10) + pad(row.items, 7) + pad(row.PASS, 6) + pad(row.WARN, 6) + pad(row.FAIL, 6) + row.exit);
-}
 
-console.log('');
-console.log('== tests: ' + (withTests ? 'node --test per file (executed, TAP)' : 'static `^test(` count, --no-tests'));
-console.log(pad('file', 46) + pad('declared', 9) + (withTests ? pad('tests', 7) + pad('pass', 6) + 'fail' : ''));
-for (const row of tests) {
-  console.log(pad(row.file, 46) + pad(row.declared, 9) + (withTests
-    ? pad(row.tests, 7) + pad(row.pass, 6) + row.fail
+  console.log('');
+  console.log('== tests: ' + (withTests ? 'node --test per file (executed, TAP)' : 'static `^test(` count, --no-tests'));
+  console.log(pad('file', 46) + pad('declared', 9) + (withTests ? pad('tests', 7) + pad('pass', 6) + 'fail' : ''));
+  for (const row of tests) {
+    if (row.interrupted) {
+      console.log(pad(row.file, 46) + pad(row.declared, 9) + pad('interrupted', 7) + pad('-', 6) + '-');
+      continue;
+    }
+    console.log(pad(row.file, 46) + pad(row.declared, 9) + (withTests
+      ? pad(row.tests === undefined ? '-' : row.tests, 7) + pad(row.pass === undefined ? '-' : row.pass, 6)
+        + (row.fail === undefined ? '-' : row.fail)
+      : ''));
+  }
+  console.log(pad('total', 46) + pad(totals.declared, 9) + (withTests
+    ? pad(totals.tests, 7) + pad(totals.pass, 6) + totals.fail
     : ''));
-}
-console.log(pad('total', 46) + pad(totals.declared, 9) + (withTests
-  ? pad(totals.tests, 7) + pad(totals.pass, 6) + totals.fail
-  : ''));
 
-console.log('');
-console.log('== clamp: execute_threshold_tokens (installed Magic Context formula)');
-if (!clamp.maxExecuteThreshold) {
-  console.log('MAX_EXECUTE_THRESHOLD not found in vendor/node_modules/@cortexkit/pi-magic-context/dist');
-} else if (!clamp.ratio) {
-  console.log('execute_threshold_percentage not found in magic-context-config/cortexkit/magic-context.jsonc');
-} else {
-  console.log('MAX_EXECUTE_THRESHOLD = ' + clamp.maxExecuteThreshold.value
-    + '   (' + clamp.maxExecuteThreshold.source + ')');
-  console.log('execute_threshold_percentage = ' + clamp.ratio + '   (magic-context-config/cortexkit/magic-context.jsonc)');
-  console.log(pad('window', 10) + pad(clamp.maxExecuteThreshold.value + '% x window', 16) + clamp.ratio + '% x window');
-  for (const row of clamp.rows) {
-    console.log(pad(thousands(row.window), 10) + pad(thousands(row.capTokens), 16) + thousands(row.ratioTokens));
+  console.log('');
+  console.log('== clamp: execute_threshold_tokens (installed Magic Context formula)');
+  if (!clamp.maxExecuteThreshold) {
+    console.log('MAX_EXECUTE_THRESHOLD not found in vendor/node_modules/@cortexkit/pi-magic-context/dist');
+  } else if (clamp.ratio.error) {
+    console.log(clamp.ratio.error);
+  } else {
+    console.log('MAX_EXECUTE_THRESHOLD = ' + clamp.maxExecuteThreshold.value
+      + '   (' + clamp.maxExecuteThreshold.source + ')');
+    console.log('execute_threshold_percentage = ' + clamp.ratio.value + '   ('
+      + path.relative(AGENT, clamp.ratio.file) + ', ' + clamp.ratio.form + ')');
+    console.log(pad('window', 10) + pad(clamp.maxExecuteThreshold.value + '% x window', 16)
+      + Number(clamp.ratio.value) + '% x window');
+    for (const row of clamp.rows) {
+      console.log(pad(thousands(row.window), 10) + pad(thousands(row.capTokens), 16) + thousands(row.ratioTokens));
+    }
+  }
+
+  const verdict = judge(data);
+  if (verdict.interrupted.length > 0) {
+    console.log('');
+    console.log('== interrupted (the run did not finish, counts are unknown, not zero)');
+    for (const line of verdict.interrupted) console.log('  ' + line);
+  }
+  if (verdict.failed) {
+    console.log('');
+    console.log('== failures');
+    for (const line of verdict.doctorFailures) console.log('  doctor ' + line);
+    for (const line of verdict.testFailures) console.log('  test ' + line);
+    for (const line of verdict.clampFailures) console.log('  clamp ' + line);
   }
 }
 
-const failed = Object.values(doctor).some((row) => row.error || row.FAIL > 0)
-  || (withTests && (totals.fail || 0) > 0);
-process.exit(failed ? 1 : 0);
+function main() {
+  const data = collect();
+  const verdict = judge(data);
+  if (process.argv.includes('--json')) {
+    // The verdict travels with the data and the exit code: `fail: 1` with exit 0 was the bug.
+    console.log(JSON.stringify({ ...data, verdict, exit: verdict.failed ? 1 : 0 }, null, 2));
+    process.exit(verdict.failed ? 1 : 0);
+  }
+  printText(data);
+  process.exit(verdict.failed ? 1 : 0);
+}
+
+// Only run when invoked as a script: the exports above are what the test file imports.
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) main();
