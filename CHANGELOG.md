@@ -1,5 +1,18 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - WAVE2 批次一：常驻记忆改造、工具折叠、doctor 扩展
+
+- 证据：对照 `/home/xy/tmp/akis-pi` 的缺口分析（`eval-overlap.md` 10 条判定 + `PLAN2.md`）；本轮做了缺口 1（常驻记忆）、缺口 2（搜索路由依据）、缺口 3（工具折叠）、缺口 10（doctor 扩展）。改前先核了三处 PLAN2 与实际不符的地方：`pi-compact-tools` 的配置形状是 `tools: []` + `auto_compact{}` + `custom_tools.exclude`（不是 `tools: {edit:false}` 和 `customTools`），Pi 1.5.2 的扩展 API 是 `pi.registerCommand(name, {handler})`（不是 `register_commands` 事件里 push），Magic Context 的 `execute_threshold_tokens` 是**顶层键**（不是 `thresholds` 嵌套）
+- 变更 `extensions/resident-memory-core.ts`（新增）：纯逻辑无 Pi 依赖 —— `cleanContent`（去 HTML 注释 + frontmatter）、`truncateByLine`（只切整行、末尾标注省略行数、标注长度预留保证总长不超预算）、`budgetFromEnv`（`PI_RESIDENT_MEMORY_BUDGET` 写错显式抛错，不静默回落到 6000）、`memoryPath`（`PI_RESIDENT_MEMORY_FILE` 覆盖）、`readMemoryFile`（只有 ENOENT 算空，EACCES/EISDIR 带路径抛错）。doctor 与单测 import 同一份，不另写一套
+- 变更 `extensions/resident-memory.ts`：每轮 `before_agent_start` **先删 `sections.resident_memory` 再决定是否注入**（关闭开关/删文件/清空文件之后上一轮内容不会残留）；新增 `/resident-memory` 命令，只报统计（路径、预算、frame 开销、原文/清洗后/注入字符数、是否截断与省略行数），**不打印记忆正文**（PLAN2 里的 `--full` 故意没做：那会把常驻记忆打回会话与日志）
+- 变更 `scripts/pi-doctor.mjs`：25 → 27 项。新增 `local embedding`（按 mc 配置的 endpoint 真发一次 POST，只报 dim；不通/无向量只 WARN 并写明服务可能没启动）、`vendor packages`（按 `vendor/package.json` 的 dependencies 逐个读已装版本，声明但未安装 = FAIL）、`role files`（`agents/*.md` 的 `name:` 必须等于文件名）、`resident memory canary`（禁用/无文件/空/有内容/截断五态，复用 core 的清洗与截断，只报计数）；`magic context package` 被 `vendor packages` 取代。`main()` 改 async 只为两处 `await`（import core、探活），输出顺序不变
+- 变更 `scripts/pi-doctor.test.mjs`：21 → 31 条。新增负例：vendor 依赖未安装、非法 `PI_RESIDENT_MEMORY_BUDGET`、`name:` 与文件名不符、`settings.extensions` 指向不存在路径、core 模块语法错误；新增正负对照：本地起 HTTP stub 验 embedding `dimension=384`，stub 返回空 `data` 为 WARN，关闭端口为 WARN 且退出码 0；resident canary 的空文件 WARN / `PI_RESIDENT_MEMORY_OFF=1` PASS / 截断报省略行数且 detail 里不出现正文
+- 新增 `extensions/resident-memory.test.mjs`：4 条（注册、清洗、截断、IO 错误）。注册用例用真实源文件 + 只有 `getAgentDir` 的桩包 import 真实扩展，验 hook 接线、旧 section 清除、命令输出不含正文
+- 新增 `compact-tools.json`：`style=compact`、`mode=normal`、`previewLines=8`、`tools` 含 7 个内建、`auto_compact.edit=false`（edit 不自动折叠）、`custom_tools.auto_compact=false`（自定义工具给 8 行预览而不是整行隐藏）、`custom_tools.exclude` 排除 `ask_user`/`subagent`/`bg_wait`/`contact_supervisor`/`subagent_supervisor`
+- 新增 `scripts/compact-tools-config.test.mjs`：用已装 pi-compact-tools 自己的 `loadConfig`/`mergeConfig` 跑仓库里的配置（复制源码 + 桩包），断言解析结果与零警告；负例覆盖未知 style/mode、`tools` 写成字符串、`previewLines: 0`、JSON 坏掉；最后一条让**真 Pi 二进制**在隔离 `HOME` 里加载同一个文件，断言 stderr 无 `[compact-tools]` 警告，并反转成坏值证明这条检查会响
+- 验证：`node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs extensions/resident-memory.test.mjs scripts/magic-context-home.test.mjs scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs` → 65/65；`node scripts/pi-doctor.mjs` → 23 PASS / 4 WARN / 0 FAIL（27 项，退出码 0），`--modules core|memory|magpie` = 21/5/1 且相加 27；doctor 运行前后对 10247 个文件的尺寸/mtime 快照 diff 为空；`pi --list-models -e extensions/resident-memory.ts`（隔离 HOME）无加载错误，同一方式加载 broken 相对 import 会报 `Failed to load extension`，证明这两条不是空转；`APPEND_SYSTEM.md` 未动，仍 790 字符（预算 800）
+- 未做：缺口 4（子代理选档集中）——`settings.subagents` 的优先级（调用参数 > settings > 角色文件）在 pi-subagents 0.83.0 上没实测过，且本机角色文件显式写 model 是 doctor 的检查前提，单开一轮验证再动；`docs/APPEND_SYSTEM-policy.md`（PLAN2 缺口 8）不在本批任务清单内，留后
+
 ## 2026-11-20 - 按独立审阅修 WAVE1：doctor 漏检、文档与实测不符
 
 - 证据：独立审阅给出 B1–B14 + N1–N2（file:line 已核）；其中 B2（设了 searchProvider 后 searchRouting 非法值不影响退出码）、B4（删掉 `judge.headless` 后 doctor 仍 PASS）、B5（`toolBudget: null`、block 含空串）、B6（`localhost.example.invalid` 被当回环占位）都做过负例复现；B1 那条由于审批配置的改动没提交，干净检出的 doctor 必 FAIL

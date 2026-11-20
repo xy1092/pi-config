@@ -2,29 +2,38 @@
 // bad value proves the check actually fails (FAIL where Pi would break, WARN where it only
 // degrades), so a green doctor cannot come from a check that never fires.
 //
-// Inventory - 21 cases:
+// Inventory - 31 cases:
 //   baseline, no fixture (3)
 //     --json contract, healthy deployment, bad usage + `pi list` must not be invoked
-//   mutation expected to FAIL, exit 1 (13)
+//   mutation expected to FAIL, exit 1 (18)
 //     judge model drift, missing judge.headless, unparsable approval config,
 //     Magic Context threshold drift, resident agent model missing from models.json,
 //     unresolved placeholder, malformed toolBudget JSON, toolBudget null,
 //     empty string in toolBudget.block, subagent runtime value invalid,
 //     unsupported search fallbackOn kind, unparsable web-search.json,
-//     literal credential on a non-loopback host (localhost.example.invalid)
-//   mutation expected to WARN only (4)
+//     literal credential on a non-loopback host (localhost.example.invalid),
+//     vendor dependency declared but not installed, an invalid PI_RESIDENT_MEMORY_BUDGET,
+//     a role whose name: does not match its file name, a settings.extensions path that
+//     no longer exists, an unloadable resident-memory core module
+//   mutation expected to WARN only (6)
 //     unknown search provider, invalid searchRouting while searchProvider is set,
-//     unknown toolBudget tool name, oversized APPEND_SYSTEM.md
+//     unknown toolBudget tool name, oversized APPEND_SYSTEM.md, a stopped embedding unit,
+//     an embedding unit that answers without vectors
+//   positive/negative pairs on the new checks (3)
+//     local embedding reports the live dimension; the resident canary separates empty
+//     (WARN) from disabled (PASS); truncation reports the omitted line count (PASS)
 //   module selection (1)
 //     --modules core/memory/magpie run disjoint check sets that add up to the default run
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOCTOR = path.join(AGENT, 'scripts', 'pi-doctor.mjs');
@@ -52,8 +61,40 @@ function fixture(t) {
   return dir;
 }
 
-function run(args) {
-  const result = spawnSync(process.execPath, [DOCTOR, ...args], { encoding: 'utf8', timeout: 120000 });
+// Every run points the embedding probe at a closed port unless a test overrides it: the
+// doctor must not depend on the real embedding unit being up to produce a stable report.
+const CLOSED_EMBEDDING = 'http://127.0.0.1:1/v1/embeddings';
+
+const reportOf = (stdout) => {
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+};
+
+// Async twin of run(): a stub HTTP server lives in this process, and spawnSync would
+// block this event loop, so the child could never get an answer.
+async function runAsync(args, env = {}) {
+  const options = {
+    encoding: 'utf8',
+    timeout: 120000,
+    env: { ...process.env, PI_DOCTOR_EMBEDDING_URL: CLOSED_EMBEDDING, ...env },
+  };
+  try {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, [DOCTOR, ...args], options);
+    return { status: 0, stdout, stderr, report: reportOf(stdout) };
+  } catch (error) {
+    const stdout = String(error.stdout || '');
+    return { status: typeof error.code === 'number' ? error.code : 1, stdout, stderr: String(error.stderr || ''), report: reportOf(stdout) };
+  }
+}
+
+function run(args, env = {}) {
+  const result = spawnSync(process.execPath, [DOCTOR, ...args], {
+    encoding: 'utf8', timeout: 120000,
+    env: { ...process.env, PI_DOCTOR_EMBEDDING_URL: CLOSED_EMBEDDING, ...env },
+  });
   let report;
   try {
     report = JSON.parse(result.stdout);
@@ -276,8 +317,11 @@ test('--modules decides which checks run, and the parts add up to the whole', ()
   assert.equal(labels(core.report).some((label) => /magic context|resident memory/.test(label)), false);
   assert.ok(labels(memory.report).includes('magic context thresholds'));
   assert.ok(labels(memory.report).includes('magic context embedding'));
-  assert.ok(labels(memory.report).includes('resident memory'));
   assert.equal(labels(memory.report).includes('settings.json'), false);
+  assert.ok(labels(memory.report).includes('resident memory canary'));
+  assert.ok(labels(memory.report).includes('local embedding'));
+  assert.ok(labels(core.report).includes('role files'));
+  assert.equal(labels(core.report).includes('local embedding'), false);
   assert.deepEqual(labels(magpie.report), ['magpie provider']);
   assert.equal(all.report.results.length,
     core.report.results.length + memory.report.results.length + magpie.report.results.length);
@@ -301,4 +345,128 @@ test('bad usage exits 2 and the script never calls pi list', () => {
   // `pi list` installs missing packages on Pi 1.5.2: a doctor must never run it.
   assert.equal(/'list'/.test(source), false, 'doctor must not invoke pi list');
   assert.equal(/spawnSync\([^)]*list/.test(source), false, 'doctor must not spawn a list command');
+});
+
+// ---------------------------------------------------------------- new checks
+
+/** An HTTP stub standing in for the local embedding unit. */
+async function stubEmbedding(t, body) {
+  const server = http.createServer((request, response) => {
+    let raw = '';
+    request.on('data', (chunk) => { raw += chunk; });
+    request.on('end', () => {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify(body));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return 'http://127.0.0.1:' + server.address().port + '/v1/embeddings';
+}
+
+test('a stopped embedding unit is a WARN, not a failure', () => {
+  const result = run(['--json', '--modules', 'memory']);
+  const entry = result.report.results.find((item) => item.label === 'local embedding');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, /may simply not be running/);
+  assert.equal(result.status, 0, 'a stopped optional unit must not fail the doctor');
+});
+
+test('a live embedding unit reports its dimension', async (t) => {
+  const url = await stubEmbedding(t, { data: [{ embedding: new Array(384).fill(0) }] });
+  const result = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: url });
+  const entry = result.report.results.find((item) => item.label === 'local embedding');
+  assert.equal(entry.status, 'PASS');
+  assert.match(entry.detail, /dimension=384/);
+});
+
+test('an embedding unit that answers without vectors is a WARN', async (t) => {
+  const url = await stubEmbedding(t, { data: [] });
+  const result = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: url });
+  const entry = result.report.results.find((item) => item.label === 'local embedding');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, /without an embedding array/);
+});
+
+test('a vendor dependency that is declared but not installed fails', (t) => {
+  const dir = fixture(t);
+  const link = path.join(dir, 'vendor');
+  fs.rmSync(link);
+  fs.mkdirSync(path.join(link, 'node_modules', '@cortexkit', 'pi-magic-context'), { recursive: true });
+  fs.writeFileSync(path.join(link, 'package.json'), JSON.stringify({
+    dependencies: { '@cortexkit/pi-magic-context': '^0.49.12', 'pi-ghost': '^9.9.9' },
+  }));
+  fs.writeFileSync(path.join(link, 'node_modules', '@cortexkit', 'pi-magic-context', 'package.json'),
+    JSON.stringify({ name: '@cortexkit/pi-magic-context', version: '0.49.12' }));
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'vendor packages'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'vendor packages').detail,
+    /pi-ghost is declared but not installed/);
+  assert.equal(result.status, 1);
+});
+
+test('an empty RESIDENT.md warns and the disabled switch passes', (t) => {
+  const dir = fixture(t);
+  assert.equal(fs.statSync(path.join(dir, 'memory/RESIDENT.md')).size, 0);
+  const empty = run(['--json', '--agent-dir', dir]);
+  const entry = empty.report.results.find((item) => item.label === 'resident memory canary');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, /is empty; nothing is injected/);
+
+  const disabled = run(['--json', '--agent-dir', dir], { PI_RESIDENT_MEMORY_OFF: '1' });
+  const off = disabled.report.results.find((item) => item.label === 'resident memory canary');
+  assert.equal(off.status, 'PASS');
+  assert.match(off.detail, /disabled \(PI_RESIDENT_MEMORY_OFF=1\)/);
+});
+
+test('a truncated resident memory reports how many lines are omitted', (t) => {
+  const dir = fixture(t);
+  const lines = Array.from({ length: 400 }, (_, index) => '- 第 ' + index + ' 条偏好，用来把预算撑爆');
+  fs.writeFileSync(path.join(dir, 'memory/RESIDENT.md'), lines.join('\n') + '\n');
+  const result = run(['--json', '--agent-dir', dir], { PI_RESIDENT_MEMORY_BUDGET: '800' });
+  const entry = result.report.results.find((item) => item.label === 'resident memory canary');
+  assert.equal(entry.status, 'PASS');
+  assert.match(entry.detail, /line\(s\) omitted/);
+  // Only counts, never the memory body.
+  assert.doesNotMatch(entry.detail, /第 0 条偏好/);
+});
+
+test('an invalid resident memory budget fails instead of silently falling back', (t) => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, 'memory/RESIDENT.md'), '- 中文回复\n');
+  const result = run(['--json', '--agent-dir', dir], { PI_RESIDENT_MEMORY_BUDGET: '5k' });
+  assert.equal(statusOf(result.report, 'resident memory canary'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'resident memory canary').detail,
+    /PI_RESIDENT_MEMORY_BUDGET/);
+  assert.equal(result.status, 1);
+});
+
+test('a role whose name: does not match its file name fails', (t) => {
+  const dir = fixture(t);
+  edit(path.join(dir, 'agents/reviewer.md'), 'name: reviewer', 'name: verifier');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'role files'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'role files').detail,
+    /name: verifier does not match the file name reviewer/);
+});
+
+test('a settings.extensions path that no longer exists fails', (t) => {
+  const dir = fixture(t);
+  // The shipped settings point at ~/.pi/agent/..., which resolves against the real home
+  // even for a fixture, so the negative case rewrites one entry to a path that cannot exist.
+  edit(path.join(dir, 'settings.json'), '+~/.pi/agent/extensions/resident-memory.ts',
+    '+~/.pi/agent/extensions/ghost-extension.ts');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'extensions paths'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'extensions paths').detail,
+    /ghost-extension\.ts/);
+});
+
+test('an unloadable resident-memory core module fails the canary', (t) => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, 'extensions/resident-memory-core.ts'), 'export const broken = ;\n');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'resident memory canary'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'resident memory canary').detail,
+    /cannot load .*resident-memory-core\.ts/);
 });

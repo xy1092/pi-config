@@ -9,6 +9,9 @@
 // AGENTS.md and docs/pi-upgrade.md describe?
 //
 // Every check is read-only: nothing is installed, downloaded, started or written.
+// The single network call is an embedding probe POSTed to the loopback unit from
+// magic-context.jsonc (127.0.0.1 by default): it only asks for one vector, keeps the
+// dimension, and never logs the vector or the prompt it was given.
 // That is also why this script never calls `pi list` - on Pi 1.5.2 that command
 // installs packages declared in settings.json but absent on disk, so it is a
 // write operation disguised as a listing. Package state is read from
@@ -19,7 +22,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_AGENT_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -86,9 +89,10 @@ const USAGE = [
   '  --agent-dir DIR   Pi agent directory (default: the repository this script lives in)',
   '  --modules LIST    comma list of: ' + MODULES.join(', ') + ' (default: all)',
   '                    core:   Pi binary, settings, packages, models, files, placeholders,',
-  '                            roles, judge, APPEND_SYSTEM budget, extensions, web-search,',
-  '                            subagent config, credentials, codemode, rtk, mcp.json',
-  '                    memory: Magic Context thresholds/package/embedding, RESIDENT.md',
+  '                            roles, judge, APPEND_SYSTEM budget, extensions, role files,',
+  '                            web-search, subagent config, credentials, codemode, rtk, mcp.json',
+  '                    memory: Magic Context thresholds/vendor packages/embedding,',
+  '                            resident memory canary, local embedding probe',
   '                    magpie: the magpie provider route in models.json',
   '  --json            print the result as JSON',
   '  --help            show this text',
@@ -292,7 +296,7 @@ function isLoopbackUrl(value) {
 
 // ---------------------------------------------------------------- checks
 
-function main() {
+async function main() {
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));
@@ -318,6 +322,15 @@ function main() {
       add('FAIL', 'doctor crashed in a check', String(error && error.message ? error.message : error));
     }
   };
+  // Two checks need to await (importing the resident-memory core module, probing the
+  // embedding unit). They keep their place in the output because the caller awaits them.
+  const guardAsync = async (fn) => {
+    try {
+      await fn();
+    } catch (error) {
+      add('FAIL', 'doctor crashed in a check', String(error && error.message ? error.message : error));
+    }
+  };
   // --modules gates whole groups of checks, so a module run is not silently the same
   // 23 checks every time: core covers Pi/config, memory covers Magic Context, magpie
   // covers the model route to the local Magpie service.
@@ -327,6 +340,9 @@ function main() {
   const runCore = (fn) => runIn('core', fn);
   const runMemory = (fn) => runIn('memory', fn);
   const runMagpie = (fn) => runIn('magpie', fn);
+  const runMemoryAsync = async (fn) => {
+    if (enabled.has('memory')) await guardAsync(fn);
+  };
 
   // Both Magic Context config copies that this deployment keeps in sync.
   const mcConfigCopies = () => [
@@ -710,7 +726,41 @@ function main() {
     }
   });
 
-  // 11. Magic Context: pinned thresholds in every config copy that exists.
+  // 11. Role files: agents/*.md are the files settings never lists but the subagent tool
+  //     routes by name, so the `name:` line has to match the file name. A file renamed on
+  //     disk but not inside its frontmatter silently stops being addressable.
+  runCore(() => {
+    const agentsDir = path.join(agent, 'agents');
+    if (!exists(agentsDir)) {
+      add('FAIL', 'role files', 'no agents directory at ' + agentsDir);
+      return;
+    }
+    const names = fs.readdirSync(agentsDir).filter((name) => name.endsWith('.md'));
+    if (names.length === 0) {
+      add('FAIL', 'role files', 'agents/ holds no *.md role files');
+      return;
+    }
+    const problems = [];
+    for (const name of names) {
+      const rel = 'agents/' + name;
+      const body = frontmatter(read(path.join(agentsDir, name)) || '');
+      if (!body) {
+        problems.push(rel + ': no frontmatter');
+        continue;
+      }
+      const declared = fmField(body, 'name');
+      const expected = name.replace(/\.md$/, '');
+      if (!declared || declared.length === 0) {
+        problems.push(rel + ': no name: line, and the subagent tool routes by name');
+      } else if (declared[0] !== expected) {
+        problems.push(rel + ': name: ' + declared[0] + ' does not match the file name ' + expected);
+      }
+    }
+    if (problems.length > 0) add('FAIL', 'role files', problems.join('; '));
+    else add('PASS', 'role files', names.length + ' role file(s), every name: matches its file name');
+  });
+
+  // 12. Magic Context: pinned thresholds in every config copy that exists.
   runMemory(() => {
     const candidates = mcConfigCopies();
     const present = candidates.filter(exists);
@@ -739,27 +789,86 @@ function main() {
     }
   });
 
-  // 12. Magic Context package (memory module): the version that the loader actually imports.
+  // 13. Vendor packages (memory module): vendor/node_modules is installed from
+  //     vendor/package.json, so a declared dependency that is not on disk is a loader that
+  //     fails at startup (Magic Context is the one this deployment pins).
   runMemory(() => {
-    const pkgFile = path.join(agent, 'vendor', 'node_modules', '@cortexkit', 'pi-magic-context', 'package.json');
-    const pkg = tryParse(pkgFile);
-    if (!pkg.value) add('WARN', 'magic context package', 'not found under vendor/node_modules (' + (pkg.error || 'missing') + ')');
-    else add('PASS', 'magic context package', pkg.value.version + ' (vendor)');
-  });
-
-  // 13. Resident memory (memory module): RESIDENT.md is injected every turn.
-  runMemory(() => {
-    const file = path.join(agent, 'memory', 'RESIDENT.md');
-    if (!exists(file)) {
-      add('WARN', 'resident memory', 'no RESIDENT.md; nothing is injected (fine until you write one)');
+    const manifest = tryParse(path.join(agent, 'vendor', 'package.json'));
+    const declared = manifest.value && manifest.value.dependencies;
+    if (!declared || Object.keys(declared).length === 0) {
+      add('WARN', 'vendor packages', 'no dependencies declared in vendor/package.json (' + (manifest.error || 'empty') + ')');
       return;
     }
-    const chars = [...read(file)].length;
-    if (chars === 0) add('WARN', 'resident memory', 'RESIDENT.md is empty; nothing is injected');
-    else add('PASS', 'resident memory', chars + ' chars injected every turn');
+    const problems = [];
+    const versions = [];
+    for (const name of Object.keys(declared)) {
+      const pkg = tryParse(path.join(agent, 'vendor', 'node_modules', name, 'package.json'));
+      if (!pkg.value) problems.push(name + ' is declared but not installed');
+      else versions.push(name + '@' + pkg.value.version);
+    }
+    if (problems.length > 0) add('FAIL', 'vendor packages', problems.join('; '));
+    else add('PASS', 'vendor packages', versions.join(', '));
   });
 
-  // 14. Magic Context embedding (memory module). The vectors come from a local unit serving
+  // 14. Resident memory canary (memory module): the extension injects RESIDENT.md every
+  //     turn, so this reports which of the three states it is in - disabled, empty, or a
+  //     real payload (possibly truncated by the budget) - using the extension's own
+  //     cleaning/truncation code instead of a second implementation that could drift.
+  //     Only counts and the path are reported; the memory body never reaches this output.
+  await runMemoryAsync(async () => {
+    const coreFile = path.join(agent, 'extensions', 'resident-memory-core.ts');
+    let core;
+    try {
+      core = await import(pathToFileURL(coreFile).href);
+    } catch (error) {
+      add('FAIL', 'resident memory canary', 'cannot load ' + coreFile + ': '
+        + (error && error.message ? error.message : String(error)));
+      return;
+    }
+    if (core.isDisabled()) {
+      add('PASS', 'resident memory canary', 'disabled (PI_RESIDENT_MEMORY_OFF=1); the section is removed every turn');
+      return;
+    }
+    let budget;
+    try {
+      budget = core.budgetFromEnv();
+    } catch (error) {
+      add('FAIL', 'resident memory canary', error && error.message ? error.message : String(error));
+      return;
+    }
+    const file = core.memoryPath(agent);
+    let raw;
+    try {
+      raw = await core.readMemoryFile(file);
+    } catch (error) {
+      add('FAIL', 'resident memory canary', error && error.message ? error.message : String(error));
+      return;
+    }
+    if (raw === undefined) {
+      add('PASS', 'resident memory canary', 'no file at ' + file + '; nothing is injected');
+      return;
+    }
+    const cleaned = core.cleanContent(raw);
+    if (cleaned === '') {
+      const chars = core.charCount(raw);
+      add('WARN', 'resident memory canary', chars === 0
+        ? file + ' is empty; nothing is injected'
+        : file + ' has ' + chars + ' chars but nothing survives cleaning (comments/frontmatter only); nothing is injected');
+      return;
+    }
+    const built = core.buildSection(cleaned, budget);
+    const cleanedChars = core.charCount(cleaned);
+    if (built.truncated) {
+      add('PASS', 'resident memory canary', cleanedChars + ' chars cleaned, injected '
+        + core.charCount(built.text) + ' of ' + built.memoryBudget + ' body budget, '
+        + built.omittedLines + ' line(s) omitted');
+    } else {
+      add('PASS', 'resident memory canary', cleanedChars + ' chars cleaned, injected whole (body budget '
+        + built.memoryBudget + ')');
+    }
+  });
+
+  // 15. Magic Context embedding (memory module). The vectors come from a local unit serving
   //     an OpenAI-compatible endpoint; a wrong endpoint or model degrades memory search to
   //     keyword-only without any error, so the block is validated in every config copy.
   runMemory(() => {
@@ -802,7 +911,58 @@ function main() {
     else add('PASS', 'magic context embedding', [...new Set(notes)].join(', '));
   });
 
-  // 15. Magpie route (magpie module): models.json providers.magpie is where the judge and most
+  // 16. Local embedding unit (memory module): a config that names the right endpoint still
+  //     degrades to keyword-only search when nothing is listening or the model answers with a
+  //     different dimension. One real request proves the unit is up; a missing service is a
+  //     WARN because it is often just stopped, and Pi keeps working without it.
+  //     Only the URL, the model name and the vector length are reported.
+  await runMemoryAsync(async () => {
+    const override = process.env.PI_DOCTOR_EMBEDDING_URL;
+    let endpoint = 'http://127.0.0.1:19384/v1';
+    let model = 'multilingual-e5-small';
+    for (const file of mcConfigCopies()) {
+      const embedding = (tryParse(file).value || {}).embedding;
+      if (embedding && typeof embedding.endpoint === 'string' && embedding.endpoint !== '') {
+        endpoint = embedding.endpoint;
+        if (typeof embedding.model === 'string' && embedding.model !== '') model = embedding.model;
+        break;
+      }
+    }
+    const url = override || endpoint.replace(/\/+$/, '') + '/embeddings';
+    let response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, input: 'pi-doctor probe' }),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch (error) {
+      add('WARN', 'local embedding', 'no answer from ' + url + ' ('
+        + (error && error.message ? error.message : String(error))
+        + '); the embedding unit may simply not be running');
+      return;
+    }
+    if (!response.ok) {
+      add('WARN', 'local embedding', url + ' answered HTTP ' + response.status
+        + '; the unit is up but not ready (wrong model name or still loading)');
+      return;
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = undefined;
+    }
+    const vector = payload && payload.data && payload.data[0] && payload.data[0].embedding;
+    if (Array.isArray(vector) && vector.length > 0) {
+      add('PASS', 'local embedding', model + ' @ ' + url + ' dimension=' + vector.length);
+    } else {
+      add('WARN', 'local embedding', url + ' answered without an embedding array; dimension unknown');
+    }
+  });
+
+  // 17. Magpie route (magpie module): models.json providers.magpie is where the judge and most
   //     agent roles resolve, so a missing block or a non-loopback URL breaks them all at once.
   runMagpie(() => {
     const registry = tryParse(path.join(agent, 'models.json'));
@@ -825,7 +985,7 @@ function main() {
     else add('PASS', 'magpie provider', provider.baseUrl + ', ' + models + ' model(s)');
   });
 
-  // 16. Web search routing: pi-web-access validates searchRouting while loading its
+  // 18. Web search routing: pi-web-access validates searchRouting while loading its
   //     config and throws on an unknown value, so a bad entry breaks web_search.
   //     The allowed values come from the installed package's own source, not a guess.
   runCore(() => {
@@ -916,7 +1076,7 @@ function main() {
     }
   });
 
-  // 17. Subagent runtime config: pi-subagents fails to load the config on an invalid
+  // 19. Subagent runtime config: pi-subagents fails to load the config on an invalid
   //     numeric value, so validate the keys this deployment actually sets.
   runCore(() => {
     const file = path.join(agent, 'extensions/subagent/config.json');
@@ -947,7 +1107,7 @@ function main() {
     }
   });
 
-  // 18. Credentials: only the reference shape is inspected, never a value.
+  // 20. Credentials: only the reference shape is inspected, never a value.
   runCore(() => {
     const problems = [];
     let references = 0;
@@ -989,7 +1149,7 @@ function main() {
     }
   });
 
-  // 19. codemode.mode: AGENTS.md and APPEND_SYSTEM.md describe the "only" contract.
+  // 21. codemode.mode: AGENTS.md and APPEND_SYSTEM.md describe the "only" contract.
   runCore(() => {
     const codemode = settings.codemode || {};
     if (codemode.mode === 'only') add('PASS', 'codemode', 'mode=only inlineBudget=' + codemode.inlineBudget);
@@ -999,7 +1159,7 @@ function main() {
     }
   });
 
-  // 20. Optional: rtk. Missing is not a fault, it only disables command compaction.
+  // 22. Optional: rtk. Missing is not a fault, it only disables command compaction.
   runCore(() => {
     try {
       const version = execFileSync('rtk', ['--version'], {
@@ -1011,7 +1171,7 @@ function main() {
     }
   });
 
-  // 21. Optional: mcp.json. Only present when an MCP server is configured on purpose.
+  // 23. Optional: mcp.json. Only present when an MCP server is configured on purpose.
   runCore(() => {
     const file = path.join(agent, 'mcp.json');
     if (!exists(file)) {
@@ -1061,4 +1221,4 @@ function main() {
   if (counts.FAIL > 0) process.exit(1);
 }
 
-main();
+await main();
