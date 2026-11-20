@@ -816,7 +816,9 @@ async function main() {
   //     cleaning/truncation code instead of a second implementation that could drift.
   //     Only counts and the path are reported; the memory body never reaches this output.
   await runMemoryAsync(async () => {
-    const coreFile = path.join(agent, 'extensions', 'resident-memory-core.ts');
+    // extensions/resident-memory/core.ts, not the extensions top level: Pi auto-discovers
+    // extensions/*.ts and would fail to load a helper module there (no factory function).
+    const coreFile = path.join(agent, 'extensions', 'resident-memory', 'core.ts');
     let core;
     try {
       core = await import(pathToFileURL(coreFile).href);
@@ -858,7 +860,13 @@ async function main() {
     }
     const built = core.buildSection(cleaned, budget);
     const cleanedChars = core.charCount(cleaned);
-    if (built.truncated) {
+    if (!built.injectable) {
+      // A budget that cannot hold even the frame (or one line) is a misconfiguration, not a
+      // quiet default: the documented behaviour is "inject the file", and this injects nothing.
+      add('FAIL', 'resident memory canary', 'budget ' + budget + ' injects nothing (' + built.reason
+        + '; frame is ' + core.FRAME_LENGTH + ' code points, body budget ' + built.memoryBudget
+        + '); raise ' + core.BUDGET_ENV + ' or lower the file');
+    } else if (built.truncated) {
       add('PASS', 'resident memory canary', cleanedChars + ' chars cleaned, injected '
         + core.charCount(built.text) + ' of ' + built.memoryBudget + ' body budget, '
         + built.omittedLines + ' line(s) omitted');

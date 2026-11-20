@@ -464,9 +464,25 @@ test('a settings.extensions path that no longer exists fails', (t) => {
 
 test('an unloadable resident-memory core module fails the canary', (t) => {
   const dir = fixture(t);
-  fs.writeFileSync(path.join(dir, 'extensions/resident-memory-core.ts'), 'export const broken = ;\n');
+  fs.writeFileSync(path.join(dir, 'extensions/resident-memory/core.ts'), 'export const broken = ;\n');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'resident memory canary'), 'FAIL');
   assert.match(result.report.results.find((item) => item.label === 'resident memory canary').detail,
-    /cannot load .*resident-memory-core\.ts/);
+    /cannot load .*extensions\/resident-memory\/core\.ts/);
+});
+
+test('a resident memory budget below the frame injects nothing, and the doctor fails', (t) => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, 'memory/RESIDENT.md'), '- 中文回复\n');
+  // Negative case for the frame boundary: an 85-character frame used to be emitted even
+  // though the configured budget was 1.
+  for (const budget of ['1', '3']) {
+    const result = run(['--json', '--agent-dir', dir], { PI_RESIDENT_MEMORY_BUDGET: budget });
+    const entry = result.report.results.find((item) => item.label === 'resident memory canary');
+    assert.equal(entry.status, 'FAIL', 'budget ' + budget + ' must not look healthy');
+    assert.match(entry.detail, /frame-too-big/);
+  }
+  // Control: a budget that fits the frame still passes and reports the body budget.
+  const ok = run(['--json', '--agent-dir', dir], { PI_RESIDENT_MEMORY_BUDGET: '600' });
+  assert.equal(statusOf(ok.report, 'resident memory canary'), 'PASS');
 });

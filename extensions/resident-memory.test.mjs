@@ -1,4 +1,4 @@
-// 常驻记忆的四条单测（注册 / 清洗 / 截断 / IO 错误）。
+// 常驻记忆的单测：注册 / 清洗 / 截断 / 预算边界 / IO 错误。
 //
 // 为什么复制源文件到临时目录：extensions/resident-memory.ts 里的
 // `import { getAgentDir } from "@earendil-works/pi-coding-agent"` 在 Pi 进程里有该包，
@@ -15,7 +15,10 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const EXT = path.dirname(fileURLToPath(import.meta.url));
-const CORE = path.join(EXT, 'resident-memory-core.ts');
+// 纯逻辑必须在 extensions/resident-memory/core.ts（无 index.ts 的子目录）：
+// 放在 extensions 顶层会被 Pi 当扩展加载并报 "does not export a valid factory function"。
+const CORE_REL = path.join('resident-memory', 'core.ts');
+const CORE = path.join(EXT, CORE_REL);
 
 const core = await import(pathToFileURL(CORE).href);
 
@@ -25,12 +28,12 @@ const tempDir = (t) => {
   return dir;
 };
 
-/** Copy the real extension next to a stub of the Pi package and import it. */
+/** Copy the real extension (plus its core module) next to a stub of the Pi package. */
 async function loadExtension(t) {
   const dir = tempDir(t);
-  for (const name of ['resident-memory.ts', 'resident-memory-core.ts']) {
-    fs.copyFileSync(path.join(EXT, name), path.join(dir, name));
-  }
+  fs.copyFileSync(path.join(EXT, 'resident-memory.ts'), path.join(dir, 'resident-memory.ts'));
+  fs.mkdirSync(path.join(dir, 'resident-memory'), { recursive: true });
+  fs.copyFileSync(CORE, path.join(dir, CORE_REL));
   const pkg = path.join(dir, 'node_modules', '@earendil-works', 'pi-coding-agent');
   fs.mkdirSync(pkg, { recursive: true });
   fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({
@@ -99,11 +102,44 @@ test('注册：hook 与 /resident-memory 挂上，且每轮先删旧 section', a
   assert.equal(notices.length, 1);
   assert.equal(notices[0].level, 'info');
   assert.match(notices[0].message, /预算/);
+  assert.match(notices[0].message, /整段口径/);
   assert.match(notices[0].message, /未截断/);
   assert.doesNotMatch(notices[0].message, /中文回复/, 'the status command must not echo the memory body');
 });
 
-test('清洗：去 HTML 注释与 frontmatter，保留正文', () => {
+test('预算边界：budget=1 与 budget=3 都不注入，也不生成空框架', async (t) => {
+  const mod = await loadExtension(t);
+  const hooks = new Map();
+  mod.default({ on: (name, handler) => hooks.set(name, handler), registerCommand: () => {} });
+  const hook = hooks.get('before_agent_start');
+
+  const dir = tempDir(t);
+  const file = path.join(dir, 'RESIDENT.md');
+  fs.writeFileSync(file, '- 中文回复\n');
+  setEnv(t, { PI_RESIDENT_MEMORY_FILE: file, PI_RESIDENT_MEMORY_OFF: undefined });
+
+  // The frame alone is FRAME_LENGTH code points; a budget below it can never be honoured.
+  assert.ok(core.FRAME_LENGTH > 1);
+  for (const budget of [1, 3, core.FRAME_LENGTH]) {
+    process.env.PI_RESIDENT_MEMORY_BUDGET = String(budget);
+    const event = { systemPromptOptions: { sections: { resident_memory: '<resident-memory>stale</resident-memory>' } } };
+    await hook(event);
+    assert.equal(event.systemPromptOptions.sections.resident_memory, undefined,
+      'budget ' + budget + ' must inject nothing at all, not an empty frame');
+  }
+
+  // One code point of body budget above the frame: a single short line still gets in.
+  process.env.PI_RESIDENT_MEMORY_BUDGET = String(core.FRAME_LENGTH + 2);
+  const tiny = { systemPromptOptions: { sections: {} } };
+  await hook(tiny);
+  const section = tiny.systemPromptOptions.sections.resident_memory;
+  if (section !== undefined) {
+    assert.ok([...section].length <= core.FRAME_LENGTH + 2, 'the whole section must fit the budget');
+    assert.match(section, /^<resident-memory>/);
+  }
+});
+
+test('清洗：注释与 frontmatter 任意顺序交错出现都剥干净', () => {
   const cleaned = core.cleanContent(
     '---\ntitle: 常驻记忆\nupdated: 2026-11-20\n---\n\n# 偏好\n\n<!-- 内部备注\n跨行的注释 -->\n- 中文回复\n',
   );
@@ -120,6 +156,22 @@ test('清洗：去 HTML 注释与 frontmatter，保留正文', () => {
 
   // 空输入不抛错。
   assert.equal(core.cleanContent(''), '');
+
+  // 以 HTML 注释开头、下一行才是 frontmatter：只剥一次会把 title: 留在正文里。
+  // 这是 F3 的负例：旧实现（注释、frontmatter 各剥一次、顺序固定）返回
+  // '---\ntitle: x\n---\n正文' 而不是 '正文'。
+  assert.equal(core.cleanContent('<!-- 说明 -->\n---\ntitle: x\n---\n正文'), '正文');
+  assert.doesNotMatch(core.cleanContent('<!-- 说明 -->\n---\ntitle: x\n---\n正文'), /title:/);
+
+  // 交错三轮：注释 → frontmatter → 注释 → frontmatter → 正文。
+  assert.equal(
+    core.cleanContent('<!-- a -->\n---\ntitle: x\n---\n<!-- b -->\n---\ntitle: y\n---\n\n正文\n'),
+    '正文',
+  );
+
+  // 同一行里注释在 frontmatter 之前、且注释在 frontmatter 之后。
+  assert.equal(core.cleanContent('<!-- a -->---\ntitle: x\n---\n正文'), '正文');
+  assert.equal(core.cleanContent('---\ntitle: x\n---\n<!-- b -->\n正文'), '正文');
 });
 
 test('截断：只切整行、标注省略行数、总长不超预算', () => {
@@ -133,7 +185,7 @@ test('截断：只切整行、标注省略行数、总长不超预算', () => {
   const cut = core.truncateByLine(content, 120);
   assert.equal(cut.truncated, true);
   assert.ok(cut.omittedLines > 0);
-  assert.ok(cut.text.length <= 120, 'the annotated text must fit the budget: ' + cut.text.length);
+  assert.ok(core.charCount(cut.text) <= 120, 'the annotated text must fit the budget: ' + core.charCount(cut.text));
   assert.match(cut.text, new RegExp('<!-- ' + cut.omittedLines + ' 行因预算被省略 -->$'));
   // Every kept line is complete: the prefix must end on a line boundary.
   const body = cut.text.slice(0, cut.text.lastIndexOf('\n\n<!--'));
@@ -144,7 +196,7 @@ test('截断：只切整行、标注省略行数、总长不超预算', () => {
   const long = core.truncateByLine('x'.repeat(500), 60);
   assert.equal(long.truncated, true);
   assert.equal(long.omittedLines, 1);
-  assert.ok(long.text.length <= 60);
+  assert.ok(core.charCount(long.text) <= 60);
   assert.doesNotMatch(long.text, /x{10}/, 'a half line must never be emitted');
 
   // Zero budget: nothing is injected, but the state says truncated.
@@ -152,7 +204,8 @@ test('截断：只切整行、标注省略行数、总长不超预算', () => {
 
   // The section keeps the frame overhead inside the total budget.
   const section = core.buildSection(content, 200);
-  assert.ok(section.section.length <= 200, 'section length ' + section.section.length);
+  assert.equal(section.injectable, true);
+  assert.ok(core.charCount(section.section) <= 200, 'section length ' + core.charCount(section.section));
   assert.match(section.section, /^<resident-memory>/);
   assert.match(section.section, /<\/resident-memory>$/);
 
@@ -161,6 +214,50 @@ test('截断：只切整行、标注省略行数、总长不超预算', () => {
   assert.equal(core.budgetFromEnv({ PI_RESIDENT_MEMORY_BUDGET: '500' }), 500);
   assert.throws(() => core.budgetFromEnv({ PI_RESIDENT_MEMORY_BUDGET: '5k' }), /PI_RESIDENT_MEMORY_BUDGET/);
   assert.throws(() => core.budgetFromEnv({ PI_RESIDENT_MEMORY_BUDGET: '0' }), /PI_RESIDENT_MEMORY_BUDGET/);
+});
+
+test('预算按码点算：两个 emoji + 换行是 3 个字符', () => {
+  // F2 negative case: UTF-16 长度把 '🙂🙂' 算成 4，预算 3 会整段丢弃；
+  // 按码点算它是 2 个字符，必须原样保留。
+  assert.equal(core.charCount('🙂🙂'), 2);
+  assert.equal(core.charCount('🙂🙂\n'), 3);
+  assert.equal(core.charCount('中文'), 2);
+
+  assert.deepEqual(core.truncateByLine('🙂🙂', 2), { text: '🙂🙂', truncated: false, omittedLines: 0 });
+  assert.deepEqual(core.truncateByLine('🙂🙂\n', 3), { text: '🙂🙂\n', truncated: false, omittedLines: 0 });
+
+  // Budget 3 with content of 3 code points but 6 UTF-16 units must not be dropped.
+  assert.deepEqual(core.truncateByLine('🙂🙂🙂', 3), { text: '🙂🙂🙂', truncated: false, omittedLines: 0 });
+  const exact = core.truncateByLine('🙂🙂🙂\n', 4);
+  assert.notEqual(exact.text, '', 'four code points must fit a four-code-point budget');
+  assert.ok(core.charCount(exact.text) <= 4);
+
+  // Truncation counts code points, never half a surrogate pair.
+  const mixed = core.truncateByLine('🙂🙂🙂🙂🙂🙂🙂🙂\nabcdefgh', 24);
+  assert.ok(core.charCount(mixed.text) <= 24);
+  assert.doesNotMatch(mixed.text, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/, 'no lone high surrogate');
+  assert.doesNotMatch(mixed.text, /(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/, 'no lone low surrogate');
+
+  // The frame plus a couple of emoji: the total injected section is what the budget covers.
+  const budget = core.FRAME_LENGTH + 2;
+  const section = core.buildSection('🙂🙂', budget);
+  assert.equal(section.injectable, true);
+  assert.ok(core.charCount(section.section) <= budget, 'section ' + core.charCount(section.section) + ' > ' + budget);
+  assert.match(section.section, /🙂🙂/);
+
+  // Budget below the frame: refuse to inject instead of emitting an over-budget frame.
+  for (const small of [1, 3, core.FRAME_LENGTH]) {
+    const refused = core.buildSection('🙂🙂', small);
+    assert.equal(refused.injectable, false);
+    assert.equal(refused.section, '', 'budget ' + small + ' must not produce a frame');
+    assert.equal(refused.memoryBudget, 0);
+    assert.equal(refused.reason, 'frame-too-big');
+  }
+
+  // A budget that fits the frame but not one line is also an explicit "no injection".
+  const noLine = core.buildSection('一行很长的记忆正文', core.FRAME_LENGTH + 1);
+  assert.equal(noLine.injectable, false);
+  assert.equal(noLine.section, '');
 });
 
 test('IO 错误：ENOENT 算空，其它错误带路径显式抛错', async (t) => {

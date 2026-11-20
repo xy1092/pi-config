@@ -1,5 +1,15 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - 修独立复审 F1-F3：常驻记忆模块位置、预算边界与清洗
+
+- 证据：独立复审 15 项 BLOCKER 的 F1/F2/F3 三项，全部按已装源码复现。F1 用 `pi --list-models deepseek --no-session` 复现：`Error: Failed to load extension "/home/xy/.pi/agent/extensions/resident-memory-core.ts": Extension does not export a valid factory function`。Pi 1.5.2 的自动发现规则见 `docs/extensions.md:131-136`：只认 `extensions/*.ts`、`extensions/*/index.ts`、带 `pi.extensions` 清单的 `extensions/*/package.json`，顶层的辅助模块会在每次启动时被当成扩展加载
+- 变更（F1）`extensions/resident-memory-core.ts` → `extensions/resident-memory/core.ts`（`git mv`）：该子目录既无 `index.ts` 也无 `package.json`，与既有的 `extensions/subagent/`（只有 `config.json`）同一模式，Pi 不会发现它。`extensions/resident-memory.ts` 的 import 改成 `./resident-memory/core.ts`；`scripts/pi-doctor.mjs` 的 resident canary 与单测同步改用新路径。修完 `pi --list-models deepseek --no-session` 无任何扩展加载错误（退出码 0），4→6 条 resident 单测全绿
+- 变更（F2）预算口径写死为**整段注入、含 `<resident-memory>` 框架、单位 Unicode 码点**（`DEFAULT_BUDGET` 注释 + `/resident-memory` 输出里的「整段口径，含 frame 85」）。`charCount` 改成码点计数并用于 `truncateByLine`/`FRAME_LENGTH`/`buildSection`：改前 `text.length` 是 UTF-16 长度，`🙂🙂🙂` 被算成 6，预算 3 会整段丢弃；改后算 3，原样保留。改前 `budget=1` 仍返回 85 字符的空框架（超预算 84 倍），改后 `buildSection` 返回 `injectable: false` + `reason: frame-too-big`、`section: ""`，扩展与 doctor 都按「明确不注入」处理（doctor 判 FAIL，因为文档承诺的是「注入这份文件」）；预算只够框架、放不下一行时同样不注入（`reason: no-line-fits`）
+- 变更（F3）`cleanContent` 改成**循环剥到稳定**：每轮先删 `<!-- -->` 再删开头 frontmatter 并 `trimStart`，无变化才退出。改前各剥一次且顺序固定，`<!-- 说明 -->` 后紧跟 frontmatter 时 frontmatter 不被识别，`title:` 留在注入正文里
+- 变更 `extensions/resident-memory.test.mjs`：4 → 6 条。新增「预算边界：budget=1/3/FRAME_LENGTH 都不注入」与「预算按码点算」两条，后者含 emoji 截断不留半个代理对、`buildSection(FRAME_LENGTH+2)` 整段不超预算、以及 `budget=1/3/85` 一律 `section === ""`
+- 变更 `scripts/pi-doctor.test.mjs`：31 → 32 条。新增「`PI_RESIDENT_MEMORY_BUDGET=1/3` 时 resident canary FAIL（detail 报 `frame-too-big`）、600 时 PASS」；core 模块路径负例改指 `extensions/resident-memory/core.ts`
+- 验证：`node --test extensions/resident-memory.test.mjs` → 6/6；`node --test scripts/pi-doctor.test.mjs` → 32/32；`node scripts/pi-doctor.mjs` → 23 PASS / 4 WARN / 0 FAIL（退出码 0）；`pi --list-models deepseek --no-session` 无 `Failed to load extension`
+
 ## 2026-11-20 - WAVE2 批次一文档：搜索路由依据、三条实验车道闸门
 
 - 证据：同上一条的缺口分析；本批是批次二的**文档车道**（不改任何生产配置/服务），四份文档均按「本机实测 vs 评审笔记假设」逐条对账，对不上的以本机为准并写明出外
