@@ -328,35 +328,51 @@ function isLoopbackUrl(value) {
 }
 
 /**
- * A URL safe to print: userinfo (username/password) is stripped. The doctor reports URLs and
- * lands in --json and in logs, so a credential embedded in the URL must never be echoed back.
+ * The one string this script is allowed to print for a URL it cannot normalise.
+ *
+ * A fixed placeholder and not a cleaned-up version of the input: pattern-stripping is a guess
+ * about where the secret sits, and the guesses kept losing - `alice hunter2@/v1` (a space stops
+ * the `[^\s]*@` match), `?token=sekrit` (no host, so no query parser) and `http:///v1?token=...`
+ * all came out with a synthetic credential intact. Nothing in an unparsable string can be
+ * proven safe, so nothing of it is printed.
+ */
+const REDACTED_URL = '<url withheld: not an absolute http(s) URL>';
+
+/**
+ * A URL safe to print: normalised by the URL parser first, then userinfo and secret-shaped
+ * query values are removed. The doctor reports URLs and lands in --json and in logs, so a
+ * credential embedded in a URL must never be echoed back.
+ *
+ * Order matters: normalise, THEN redact. Redacting a raw string cannot work because the parser
+ * and the string disagree about where the userinfo is (`alice:pw@host/v1` uses `alice:` as the
+ * scheme and leaves `pw@host` in the path), and a string that does not parse at all (no host,
+ * relative query, a space inside the userinfo) hides the secret from every regex that expects
+ * the URL grammar. So: what parses is printed in the parser's own shape; what does not parse is
+ * not printed at all.
  */
 function redactUrl(value) {
-  const text = String(value === undefined || value === null ? '' : value);
-  // A string can parse and still keep userinfo: `alice:pw@127.0.0.1/v1` turns `alice:`
-  // into a scheme and leaves `pw@127.0.0.1` in the opaque path, so clearing username/password
-  // on the URL object does nothing. Strip the userinfo shape from the result too, in both
-  // the `//user:pw@` and the bare `user:pw@` forms.
-  const stripUserinfo = (input) => input
-    .replace(/\/\/[^/?#\s]*@/g, '//<redacted>@')
-    .replace(/^[^/?#@\s]*@/, '<redacted>@');
-  /** Query parameters named like a secret are values too: this script prints URLs. */
-  const scrubQuery = (url) => {
-    for (const key of [...url.searchParams.keys()]) {
-      if (/key|token|secret|password|credential/i.test(key)) url.searchParams.set(key, '<redacted>');
-    }
-    return url;
-  };
+  const text = String(value === undefined || value === null ? '' : value).trim();
+  if (text === '') return 'no baseUrl';
+  let url;
   try {
-    const url = new URL(text);
-    url.username = '';
-    url.password = '';
-    return stripUserinfo(scrubQuery(url).toString());
+    url = new URL(text);
   } catch {
-    // Unparsable: no amount of parsing will help, so strip anything shaped like userinfo.
-    // `http://someone:<pw>@` (no host) and `someone:<pw>@host/v1` (no scheme) must both come out clean.
-    return stripUserinfo(text);
+    return REDACTED_URL;
   }
+  // `alice:pw@host/v1` parses as scheme `alice:` with no host, and every later string
+  // operation on it would echo the password back. Only a real http(s) URL with a host is
+  // worth printing; anything else gets the placeholder.
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return REDACTED_URL;
+  if (url.hostname === '') return REDACTED_URL;
+  url.username = '';
+  url.password = '';
+  /** Query parameters named like a secret are values too: this script prints URLs. */
+  for (const key of [...url.searchParams.keys()]) {
+    if (/key|token|secret|password|credential|auth|sig/i.test(key)) url.searchParams.set(key, '<redacted>');
+  }
+  // Belt and braces: the parser can still leave a `user:pw@` shape inside a path it did not
+  // treat as authority (`http://h/v1//u:pw@x`), and the printed form must never contain one.
+  return url.toString().replace(/\/\/[^/?#\s]*@/g, '//<redacted>@');
 }
 
 /**
@@ -399,18 +415,31 @@ function compareVersions(a, b) {
 }
 
 /**
- * Minimal semver range check for the forms vendor/package.json uses (exact, ^, ~, >=).
- * An unfamiliar form returns checked:false so the doctor reports it as unverified instead of
- * inventing a failure.
+ * Does the installed version satisfy the declared range?
  *
- * Syntax is a separate question, answered by `rangeSyntaxProblem` below: this function only
- * decides whether the INSTALLED version fits, and a range it cannot parse is "unverified",
- * not "fine".
+ * When the installed `semver` package is available it answers the question with npm's own
+ * implementation: `>=9.0.0 <10.0.0` against an installed `0.49.12` is false, and reporting that
+ * as "comparison not supported" (the old fall-through) meant a doctor PASS on a deployment
+ * whose vendored package does not satisfy its own manifest.
+ *
+ * The hand-rolled matcher below stays as a fallback for the four forms vendor/package.json can
+ * contain; it reports checked:false for anything else, which the caller prints as unverified
+ * rather than treating as fine.
+ *
+ * Syntax is a separate question, answered by `rangeSyntaxProblem` below.
  */
-function satisfiesRange(version, range) {
+function satisfiesRange(version, range, semver) {
+  const spec = String(range === undefined || range === null ? '' : range).trim();
+  if (semver && spec !== '' && semver.validRange(spec) !== null) {
+    const installed = String(version === undefined || version === null ? '' : version).trim();
+    if (semver.valid(installed) === null) {
+      return { checked: true, ok: false, why: 'installed version ' + JSON.stringify(version) + ' is not a semver version' };
+    }
+    const ok = semver.satisfies(installed, spec);
+    return { checked: true, ok, why: ok ? '' : 'not in ' + spec + ' (semver.satisfies is false)' };
+  }
   const v = parseVersion(version);
   if (!v) return { checked: true, ok: false, why: 'installed version ' + JSON.stringify(version) + ' is not x.y.z' };
-  const spec = String(range === undefined ? '' : range).trim();
   const base = (text) => parseVersion(text);
   const upperOf = (start, kind) => {
     if (kind === 'tilde') return [start[0], start[1] + 1, 0];
@@ -458,6 +487,27 @@ function loadSemver(agent) {
     const resolveFrom = createRequire(path.join(agent, 'noop.js'));
     const loaded = resolveFrom(path.join(agent, 'npm', 'node_modules', 'semver'));
     return typeof loaded.validRange === 'function' ? loaded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The installed pi-subagents frontmatter parser, or undefined when the package is not installed.
+ *
+ * Role files are consumed by pi-subagents (`loadAgentsFromDefinitionFiles`,
+ * src/agents/agents.js:1915), so its parser - not a second YAML guess - has to decide whether a
+ * role has a description. Two block-scalar shapes broke the regex version: `description: |`
+ * with an empty block is an empty string to the loader (role skipped, doctor said PASS), and
+ * `description:` followed by an indented body is a real description to the loader (doctor said
+ * FAIL). Reading the loader's own module makes the two conclusions identical by construction.
+ */
+async function loadSubagentsFrontmatter(agent) {
+  const file = path.join(agent, 'npm', 'node_modules', 'pi-subagents', 'src', 'agents', 'frontmatter.js');
+  if (!exists(file)) return undefined;
+  try {
+    const mod = await import(pathToFileURL(file).href);
+    return typeof mod.parseFrontmatter === 'function' ? mod.parseFrontmatter : undefined;
   } catch {
     return undefined;
   }
@@ -558,6 +608,8 @@ async function main() {
   const settingsPath = path.join(agent, 'settings.json');
   const settingsParsed = tryParse(settingsPath);
   const settings = settingsParsed.value || {};
+  // Loaded once: the role-files check judges descriptions with the loader's own parser.
+  const subagentsFrontmatter = await loadSubagentsFrontmatter(agent);
 
   runCore(() => add('PASS', 'platform', process.platform + '-' + process.arch));
 
@@ -956,6 +1008,9 @@ async function main() {
   //     field is missing (`loadAgentsFromDefinitionFiles`, src/agents/agents.js:1915:
   //     `if (!frontmatter.name || !frontmatter.description) continue;`), so a role file
   //     without a description is invisible to the subagent tool instead of merely unlabeled.
+  //     The verdict comes from that loader's parser (loadSubagentsFrontmatter), so
+  //     `description: |` with an empty block and an indented body are judged the way the
+  //     loader judges them instead of by a second, divergent YAML guess.
   runCore(() => {
     const agentsDir = path.join(agent, 'agents');
     if (!exists(agentsDir)) {
@@ -968,9 +1023,11 @@ async function main() {
       return;
     }
     const problems = [];
+    const notes = [];
     for (const name of names) {
       const rel = 'agents/' + name;
-      const body = frontmatter(read(path.join(agentsDir, name)) || '');
+      const text = read(path.join(agentsDir, name)) || '';
+      const body = frontmatter(text);
       if (!body) {
         problems.push(rel + ': no frontmatter');
         continue;
@@ -982,19 +1039,34 @@ async function main() {
       } else if (declared[0] !== expected) {
         problems.push(rel + ': name: ' + declared[0] + ' does not match the file name ' + expected);
       }
-      const description = fmRaw(body, 'description');
-      // `description: ""` must fail: fmRaw returns the literal `""` (two quote characters),
-      // which is truthy, while pi-subagents sees an empty string and skips the role on
-      // `!frontmatter.description`. So strip the surrounding quotes, then trim, then test.
-      const text = description === undefined ? '' : description.replace(/^["']|[\"']$/g, '').trim();
-      if (text === '') {
-        problems.push(rel + ': no description: line, or one that is empty after trim'
-          + (description !== undefined ? ' (declared as ' + JSON.stringify(description) + ')' : '')
+      // What the loader sees, not what the raw line looks like: `description: |` with an empty
+      // block resolves to "", and `description:` followed by an indented body resolves to that
+      // body. Quoted values are unquoted by the parser too, so `description: ""` is "" here.
+      // A missing package means the question cannot be answered the loader's way; saying so is
+      // honest, and a missing pi-subagents is already a FAIL in `packages installed`.
+      const parsedRole = subagentsFrontmatter ? subagentsFrontmatter(text).frontmatter : undefined;
+      if (!parsedRole) {
+        notes.push(rel + ': description not verifiable, pi-subagents is not installed under npm/node_modules');
+        continue;
+      }
+      const description = parsedRole.description;
+      const value = typeof description === 'string' ? description : '';
+      if (value === '') {
+        problems.push(rel + ': no description: line, or one the loader reads as empty'
           + ', and pi-subagents skips a role that has none (src/agents/agents.js:1915)');
+      } else if (value.trim() === '') {
+        // The loader accepts it (any truthy string), so this is not a load failure - but a
+        // description made of spaces labels nothing. WARN, not FAIL: same rule the loader uses.
+        notes.push(rel + ': description: is whitespace only; the role loads but names nothing');
       }
     }
     if (problems.length > 0) add('FAIL', 'role files', problems.join('; '));
-    else add('PASS', 'role files', names.length + ' role file(s), every name: matches its file name and every description: is set');
+    else if (notes.length > 0) {
+      add('WARN', 'role files', notes.join('; ') + '; every name: matches its file name');
+    } else {
+      add('PASS', 'role files', names.length
+        + ' role file(s), every name: matches its file name and every description: is set');
+    }
   });
 
   // 12. Magic Context: pinned thresholds in every config copy that exists.
@@ -1066,7 +1138,7 @@ async function main() {
         problems.push(name + ': declared range ' + JSON.stringify(range) + ' ' + syntax);
         continue;
       }
-      const fit = satisfiesRange(installed, range);
+      const fit = satisfiesRange(installed, range, semver);
       if (fit.checked && !fit.ok) {
         problems.push(name + ': installed ' + (installed || '(none)') + ' does not satisfy declared '
           + range + ' (' + fit.why + ')');

@@ -1,0 +1,7 @@
+{
+  // Legal JSONC but no single ratio: this must be an error, never a silently missing table
+  // and never a guessed number.
+  "execute_threshold_percentage": {
+    "magpie/auto/gpt-6.1-sol": 45
+  }
+}

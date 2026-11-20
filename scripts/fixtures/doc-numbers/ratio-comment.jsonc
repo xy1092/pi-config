@@ -1,0 +1,6 @@
+{
+  // The value a human disabled: "execute_threshold_percentage": 90
+  /* and a block comment: "execute_threshold_percentage": 75 */
+  "execute_threshold_percentage": 60,
+  "protected_tokens": 96000
+}

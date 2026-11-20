@@ -1,0 +1,9 @@
+{
+  // Per-model form, which the Magic Context schema allows: union([number, object({default}).catchall(number)]).
+  // The clamp table needs one number, so the `default` entry is used and the overrides are named.
+  "execute_threshold_percentage": {
+    "default": 65,
+    "magpie/auto/gpt-6.1-sol": 45
+  },
+  "protected_tokens": 96000
+}

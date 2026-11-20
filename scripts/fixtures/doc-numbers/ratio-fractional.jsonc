@@ -1,0 +1,6 @@
+{
+  // Fractional ratio: the old regex `("execute_threshold_percentage"\s*:\s*(\d+))` read this
+  // as 60, so every clamp value in the docs was 0.8% low.
+  "execute_threshold_percentage": 60.5,
+  "protected_tokens": 96000
+}
