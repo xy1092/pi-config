@@ -101,6 +101,14 @@ export function budgetFromEnv(env: Env = process.env): number {
 }
 
 /**
+ * 开头的 frontmatter。两个分支分别是"空 frontmatter"（`---` 紧跟 `---`）与普通
+ * frontmatter：`---\n---\n正文` 这种只有分隔线的写法以前一条都剥不掉（旧正则要求闭合
+ * `---` 前面必须有一个换行），`title:` 之类的元数据没机会出现，但整块分隔线会白占预算
+ * 并被注入成正文，所以空块也必须识别。
+ */
+const FRONTMATTER = /^---[ \t]*\r?\n(?:---[ \t]*(?:\r?\n|$)|[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$))/;
+
+/**
  * 清洗 Markdown 正文：
  *   - 去掉 <!-- ... -->（可跨行），否则注释会白占注入预算；
  *   - 去掉文件开头的 frontmatter（--- ... ---），它是元数据不是记忆内容。
@@ -119,11 +127,22 @@ export function cleanContent(text: string): string {
   for (;;) {
     const before = out;
     out = out.replace(/<!--[\s\S]*?-->/g, "").trimStart();
-    const frontmatter = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(out);
+    const frontmatter = FRONTMATTER.exec(out);
     if (frontmatter) out = out.slice(frontmatter[0].length).trimStart();
     if (out === before) break;
   }
   return out.trim();
+}
+
+/**
+ * 省略标注。truncateByLine 生成它，buildSection 用它判断"返回的只有标注、没有正文"：
+ * 两者共用同一份生成逻辑，判定不会因为文案改动而漂移。
+ *
+ * 正文里不可能出现同样的字符串：cleanContent 已经把 `<!-- ... -->` 全部删掉了，
+ * 所以标注只可能是本模块自己加的。
+ */
+export function omissionMarker(omitted: number, withGap = false): string {
+  return (withGap ? "\n\n" : "") + "<!-- " + omitted + " 行因预算被省略 -->";
 }
 
 /**
@@ -145,8 +164,7 @@ export function truncateByLine(content: string, budget: number): Truncation {
   }
   if (total <= budget) return { text, truncated: false, omittedLines: 0 };
 
-  const marker = (omitted: number, withGap: boolean) =>
-    (withGap ? "\n\n" : "") + "<!-- " + omitted + " 行因预算被省略 -->";
+  const marker = omissionMarker;
   // 省略行数最多是 lines.length，按它的位数预留，正文就不会挤出预算。
   const reserve = charCount(marker(lines.length, true));
   const limit = budget - reserve;
@@ -181,21 +199,27 @@ export function truncateByLine(content: string, budget: number): Truncation {
  * 正文连一行都放不下（budget 刚好比 frame 大一点点）时同理：空框架没有信息量。
  */
 export function buildSection(cleaned: string, budget: number): Section {
-  const empty = (reason: Section["reason"], omittedLines: number): Section => ({
+  // memoryBudget 是"正文可用额度"的真实值，即使不能注入也要如实报出：
+  // budget=86 时它确实是 1（旧代码一律报 0，把"还差 14 个字符"误导成"一点都没有"）。
+  const empty = (reason: Section["reason"], omittedLines: number, memoryBudget: number): Section => ({
     section: "",
     text: "",
     truncated: cleaned !== "",
     omittedLines,
-    memoryBudget: 0,
+    memoryBudget: Math.max(0, memoryBudget),
     injectable: false,
     reason,
   });
   const lineCount = cleaned === "" ? 0 : cleaned.split("\n").length;
-  if (!Number.isFinite(budget) || budget <= FRAME_LENGTH) return empty("frame-too-big", lineCount);
+  if (!Number.isFinite(budget) || budget <= FRAME_LENGTH) return empty("frame-too-big", lineCount, 0);
 
   const memoryBudget = budget - FRAME_LENGTH;
   const { text, truncated, omittedLines } = truncateByLine(cleaned, memoryBudget);
-  if (text === "") return empty("no-line-fits", omittedLines);
+  // 只有标注、没有一行正文时同样是"不注入"：空框架加一行"N 行被省略"没有任何信息量，
+  // 调用方看到的却是"已注入"。budget=109 时第一行放不下、标注放得下，旧代码就走了这条路。
+  if (text === "" || text === omissionMarker(omittedLines)) {
+    return empty("no-line-fits", omittedLines, memoryBudget);
+  }
 
   return {
     section: OPEN + text + CLOSE,

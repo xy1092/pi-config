@@ -21,6 +21,7 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -272,9 +273,15 @@ function fmField(body, key) {
   return values;
 }
 
-/** Raw text after `key:` on its line, without list splitting. */
+/**
+ * Raw text after `key:` on its line, without list splitting.
+ *
+ * `[ \t]*` and not `\s*`: `\s` matches newlines, so `description: ` (an empty value) would
+ * swallow the NEXT line and report e.g. `model: ...` as the description. That is how an empty
+ * description used to look non-empty to this check.
+ */
 function fmRaw(body, key) {
-  const match = new RegExp('^' + key + ':\\s*(.*)$', 'm').exec(body);
+  const match = new RegExp('^' + key + ':[ \t]*(.*)$', 'm').exec(body);
   return match ? match[1].trim() : undefined;
 }
 
@@ -326,13 +333,48 @@ function isLoopbackUrl(value) {
  */
 function redactUrl(value) {
   const text = String(value === undefined || value === null ? '' : value);
+  // A string can parse and still keep userinfo: `alice:pw@127.0.0.1/v1` turns `alice:`
+  // into a scheme and leaves `pw@127.0.0.1` in the opaque path, so clearing username/password
+  // on the URL object does nothing. Strip the userinfo shape from the result too, in both
+  // the `//user:pw@` and the bare `user:pw@` forms.
+  const stripUserinfo = (input) => input
+    .replace(/\/\/[^/?#\s]*@/g, '//<redacted>@')
+    .replace(/^[^/?#@\s]*@/, '<redacted>@');
+  /** Query parameters named like a secret are values too: this script prints URLs. */
+  const scrubQuery = (url) => {
+    for (const key of [...url.searchParams.keys()]) {
+      if (/key|token|secret|password|credential/i.test(key)) url.searchParams.set(key, '<redacted>');
+    }
+    return url;
+  };
   try {
     const url = new URL(text);
     url.username = '';
     url.password = '';
-    return url.toString();
+    return stripUserinfo(scrubQuery(url).toString());
   } catch {
-    return text.replace(/\/\/[^/?#]*@/, '//<redacted>@');
+    // Unparsable: no amount of parsing will help, so strip anything shaped like userinfo.
+    // `http://someone:<pw>@` (no host) and `someone:<pw>@host/v1` (no scheme) must both come out clean.
+    return stripUserinfo(text);
+  }
+}
+
+/**
+ * Host of a URL for a diagnostic line - never the raw input.
+ *
+ * A URL that fails to parse cannot be redacted by parsing it, and the credential check is
+ * exactly where a `user:secret@host` string shows up, so a parse failure reports the error
+ * kind and nothing else. The old code returned `base` on failure, which put a synthetic
+ * password straight into --json.
+ */
+function safeHost(value) {
+  const text = String(value === undefined || value === null ? '' : value);
+  if (text === '') return 'no baseUrl';
+  try {
+    return new URL(text).hostname || 'no host';
+  } catch (error) {
+    const kind = error && error.code ? String(error.code) : 'not an absolute URL';
+    return 'unparsable url (' + kind + ')';
   }
 }
 
@@ -360,6 +402,10 @@ function compareVersions(a, b) {
  * Minimal semver range check for the forms vendor/package.json uses (exact, ^, ~, >=).
  * An unfamiliar form returns checked:false so the doctor reports it as unverified instead of
  * inventing a failure.
+ *
+ * Syntax is a separate question, answered by `rangeSyntaxProblem` below: this function only
+ * decides whether the INSTALLED version fits, and a range it cannot parse is "unverified",
+ * not "fine".
  */
 function satisfiesRange(version, range) {
   const v = parseVersion(version);
@@ -399,6 +445,39 @@ function satisfiesRange(version, range) {
   if (!exact) return { checked: false };
   const ok = compareVersions(v, exact) === 0;
   return { checked: true, ok, why: ok ? '' : 'not exactly ' + spec };
+}
+
+/**
+ * The installed `semver` parser, or undefined when it is not on this machine.
+ *
+ * It is a real dependency of the npm tree (npm/node_modules/semver, 7.8.5), so a declared
+ * range can be judged by the same grammar npm uses instead of a hand-rolled subset.
+ */
+function loadSemver(agent) {
+  try {
+    const resolveFrom = createRequire(path.join(agent, 'noop.js'));
+    const loaded = resolveFrom(path.join(agent, 'npm', 'node_modules', 'semver'));
+    return typeof loaded.validRange === 'function' ? loaded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Is the declared range syntactically a semver range at all? Returns '' when it is.
+ *
+ * Without this, `"@cortexkit/pi-magic-context": "not-a-valid-range"` passed: parseVersion()
+ * returned undefined, satisfiesRange() answered checked:false, and "unverified" was silently
+ * treated as fine. A dependency range npm cannot parse is a FAIL, not a note.
+ */
+function rangeSyntaxProblem(range, semver) {
+  const spec = String(range === undefined || range === null ? '' : range).trim();
+  if (spec === '') return 'is empty; a dependency range must be semver';
+  if (semver) return semver.validRange(spec) === null ? 'is not a valid semver range' : '';
+  // No semver package: accept exactly the four forms satisfiesRange can compare, and call
+  // anything else invalid rather than "unverified" (that is how the bug above got through).
+  if (/^(?:\^|~|>=)?\s*\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(spec)) return '';
+  return 'is not a valid semver range (without the semver package only x.y.z, ^x.y.z, ~x.y.z and >=x.y.z are accepted)';
 }
 
 /**
@@ -904,9 +983,14 @@ async function main() {
         problems.push(rel + ': name: ' + declared[0] + ' does not match the file name ' + expected);
       }
       const description = fmRaw(body, 'description');
-      if (!description || description.trim() === '') {
-        problems.push(rel + ': no description: line, and pi-subagents skips a role that has none'
-          + ' (src/agents/agents.js:1915)');
+      // `description: ""` must fail: fmRaw returns the literal `""` (two quote characters),
+      // which is truthy, while pi-subagents sees an empty string and skips the role on
+      // `!frontmatter.description`. So strip the surrounding quotes, then trim, then test.
+      const text = description === undefined ? '' : description.replace(/^["']|[\"']$/g, '').trim();
+      if (text === '') {
+        problems.push(rel + ': no description: line, or one that is empty after trim'
+          + (description !== undefined ? ' (declared as ' + JSON.stringify(description) + ')' : '')
+          + ', and pi-subagents skips a role that has none (src/agents/agents.js:1915)');
       }
     }
     if (problems.length > 0) add('FAIL', 'role files', problems.join('; '));
@@ -964,7 +1048,9 @@ async function main() {
     }
     const lockFile = path.join(agent, 'vendor', 'package-lock.json');
     const lock = tryParseStrict(lockFile);
+    const semver = loadSemver(agent);
     const problems = [];
+    const unverified = [];
     const versions = [];
     for (const name of Object.keys(declared)) {
       const range = String(declared[name]);
@@ -975,10 +1061,17 @@ async function main() {
       }
       const installed = String(pkg.value.version || '');
       versions.push(name + '@' + (installed || 'no version field'));
+      const syntax = rangeSyntaxProblem(range, semver);
+      if (syntax !== '') {
+        problems.push(name + ': declared range ' + JSON.stringify(range) + ' ' + syntax);
+        continue;
+      }
       const fit = satisfiesRange(installed, range);
       if (fit.checked && !fit.ok) {
         problems.push(name + ': installed ' + (installed || '(none)') + ' does not satisfy declared '
           + range + ' (' + fit.why + ')');
+      } else if (!fit.checked) {
+        unverified.push(name + '@' + installed + ' vs ' + range);
       }
       if (!lock.value) {
         problems.push('vendor/package-lock.json is unusable (' + (lock.error || 'unparsable')
@@ -993,7 +1086,11 @@ async function main() {
       }
     }
     if (problems.length > 0) add('FAIL', 'vendor packages', problems.join('; '));
-    else add('PASS', 'vendor packages', versions.join(', ') + ' (declared range and lock file agree)');
+    else {
+      add('PASS', 'vendor packages', versions.join(', ') + ' (declared range and lock file agree'
+        + (unverified.length > 0 ? '; comparison not supported for ' + unverified.join(', ') : '')
+        + ')' + (semver ? '' : '; semver package absent, syntax checked against the four supported forms'));
+    }
   });
 
   // 14. Resident memory canary (memory module): the extension injects RESIDENT.md every
@@ -1143,12 +1240,33 @@ async function main() {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model, input: 'pi-doctor probe' }),
+        // Redirects are NOT followed: fetch() follows them by default, so a loopback endpoint
+        // answering 307 to a remote host would re-POST the probe body (and the prompt) there.
+        // 'manual' hands the 3xx back and the check fails instead.
+        redirect: 'manual',
         signal: AbortSignal.timeout(5000),
       });
     } catch (error) {
       const reason = redactUrlText(String(error && error.message ? error.message : error).split('\n')[0], url, shown);
       add('WARN', 'local embedding', 'no answer from ' + shown + ' (' + reason + ')'
         + '; the embedding unit may simply not be running');
+      return;
+    }
+    if (response.status >= 300 && response.status < 400) {
+      // Only the status and the redacted Location are reported: the probe must never be
+      // re-sent anywhere, not even to another loopback port, because the caller cannot tell
+      // where the body ends up.
+      const location = response.headers.get('location');
+      let target = '';
+      if (location) {
+        try {
+          target = ' redirecting to ' + redactUrl(new URL(location, url).toString());
+        } catch {
+          target = ' redirecting to an unparsable location';
+        }
+      }
+      add('FAIL', 'local embedding', shown + ' answered HTTP ' + response.status + target
+        + '; the probe is not followed (a redirect could re-send the prompt off the machine)');
       return;
     }
     if (!response.ok) {
@@ -1296,6 +1414,13 @@ async function main() {
       }
     }
 
+    // Providers follow the installed `normalizeResolvedProviderList` (gemini-search.ts:225-241),
+    // which walks the array once and, per entry: (1) treats a non-string as "" and rejects it
+    // as an invalid provider, (2) `trim().toLowerCase()`s it and rejects an unknown name,
+    // (3) rejects a repeat of an entry already accepted. So the type check comes FIRST and
+    // duplicate detection runs on the normalised value: `["exa", " ExA "]` is a duplicate
+    // (old code compared the raw strings, and `[["exa"]]` even passed because
+    // `String(["exa"]) === "exa"`).
     const routed = config.searchRouting.providers;
     if (!Array.isArray(routed) || routed.length === 0) {
       add('FAIL', 'web-search providers', 'must be a non-empty array' + context);
@@ -1305,18 +1430,34 @@ async function main() {
       add('WARN', 'web-search providers', 'cannot read RESOLVED_SEARCH_PROVIDERS from pi-web-access ' + version + ' source');
       return;
     }
-    const unknown = routed.filter((name) => !providers.includes(String(name).trim().toLowerCase()));
-    const duplicates = routed.filter((name, index) => routed.indexOf(name) !== index);
-    if (duplicates.length > 0) {
-      add('FAIL', 'web-search providers', 'duplicates rejected by pi-web-access: ' + [...new Set(duplicates)].join(', '));
-    } else if (unknown.length > 0) {
-      // An unknown provider throws (`normalizeResolvedProviderList`: "contains an invalid
-      // provider"), so this is a FAIL even though a newer release may add names: on the
-      // installed version web_search simply does not load.
-      add('FAIL', 'web-search providers', 'not in the ' + version + ' provider list: '
-        + unknown.join(', ') + ' (known: ' + providers.join(', ') + ')' + context);
+    const seen = [];
+    let providerProblem = '';
+    for (let index = 0; index < routed.length && providerProblem === ''; index += 1) {
+      const entry = routed[index];
+      if (typeof entry !== 'string') {
+        providerProblem = 'providers[' + index + '] is not a string (' + typeof entry + ': '
+          + JSON.stringify(entry) + '); pi-web-access ' + version + ' normalises it to "" and rejects it'
+          + ' as an invalid provider' + context;
+      } else if (entry.trim() === '') {
+        providerProblem = 'providers[' + index + '] is an empty string; pi-web-access ' + version
+          + ' rejects it as an invalid provider' + context;
+      } else if (!providers.includes(entry.trim().toLowerCase())) {
+        providerProblem = 'not in the ' + version + ' provider list: ' + entry.trim().toLowerCase()
+          + ' (known: ' + providers.join(', ') + ')' + context;
+      } else if (seen.includes(entry.trim().toLowerCase())) {
+        // 0.44.0 throws `must not contain duplicates: <normalised>`; the check is on the value
+        // after trim+lowercase, so "exa" and " ExA " are the same provider.
+        providerProblem = 'duplicates rejected by pi-web-access ' + version
+          + ' (compared after trim+lowercase): ' + entry.trim().toLowerCase()
+          + ' appears at index ' + seen.indexOf(entry.trim().toLowerCase()) + ' and ' + index + context;
+      } else {
+        seen.push(entry.trim().toLowerCase());
+      }
+    }
+    if (providerProblem !== '') {
+      add('FAIL', 'web-search providers', providerProblem);
     } else {
-      add('PASS', 'web-search providers', routed.join(' -> ') + ' (all known to ' + version + ')');
+      add('PASS', 'web-search providers', seen.join(' -> ') + ' (all known to ' + version + ')');
     }
   });
 
@@ -1374,9 +1515,7 @@ async function main() {
             if (isLoopbackUrl(base)) {
               local += 1;
             } else {
-              const host = (() => {
-                try { return new URL(base).hostname || base; } catch { return base || 'no baseUrl'; }
-              })();
+              const host = safeHost(base);
               problems.push(prefix + '.' + key + ' is a literal secret for non-loopback host '
                 + host + ' (length ' + child.length + ' is not a signal: any literal is a leak);'
                 + ' use a $VAR reference');

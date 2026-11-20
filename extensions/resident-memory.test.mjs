@@ -172,6 +172,19 @@ test('清洗：注释与 frontmatter 任意顺序交错出现都剥干净', () =
   // 同一行里注释在 frontmatter 之前、且注释在 frontmatter 之后。
   assert.equal(core.cleanContent('<!-- a -->---\ntitle: x\n---\n正文'), '正文');
   assert.equal(core.cleanContent('---\ntitle: x\n---\n<!-- b -->\n正文'), '正文');
+
+  // 空 frontmatter（只有两条分隔线）也必须剥掉：独立输入 "---\n---\n正文" 时
+  // 旧正则要求闭合 --- 前面必须有一个换行，于是一整个空块成了注入正文。
+  assert.equal(core.cleanContent('---\n---\n正文'), '正文');
+  assert.equal(core.cleanContent('---\r\n---\r\n正文'), '正文');
+  assert.equal(core.cleanContent('---\n---'), '');
+  assert.equal(core.cleanContent('---   \n---   \n正文'), '正文', '分隔线的尾随空格不影响识别');
+  // 缩进的 --- 不是 frontmatter 的闭合行（YAML 要求顶格），保持原样。
+  assert.equal(core.cleanContent('---\n  ---\n正文'), '---\n  ---\n正文');
+  // 空 frontmatter 与注释交错：剥完 frontmatter 后下一轮还要继续剥注释 → 循环到稳定。
+  assert.equal(core.cleanContent('<!-- a -->\n---\n---\n<!-- b -->\n正文'), '正文');
+  // 对照：单独的 --- 不是 frontmatter 而是分隔线，必须原样留在正文里。
+  assert.equal(core.cleanContent('---\n\n正文'), '---\n\n正文');
 });
 
 test('截断：只切整行、标注省略行数、总长不超预算', () => {
@@ -258,6 +271,64 @@ test('预算按码点算：两个 emoji + 换行是 3 个字符', () => {
   const noLine = core.buildSection('一行很长的记忆正文', core.FRAME_LENGTH + 1);
   assert.equal(noLine.injectable, false);
   assert.equal(noLine.section, '');
+  // 正文额度要如实报出：budget = frame + 1 时剩余 1 个码点，不是 0。
+  assert.equal(noLine.memoryBudget, 1);
+  assert.equal(noLine.reason, 'no-line-fits');
+});
+
+test('预算只放得下省略标注时不注入：budget=109 不写只有标注的 section', () => {
+  // 复现：FRAME_LENGTH=85，budget=109 → 正文额度 24 码点。200 字的单行放不下，
+  // 但 15 码点的「<!-- 1 行因预算被省略 -->」放得下，旧 buildSection 于是返回
+  // injectable:true + 只有标注的 section（注入了一段什么信息都没有的框架）。
+  const long = '长'.repeat(200);
+  const budget = core.FRAME_LENGTH + 24;
+  assert.equal(core.charCount(core.omissionMarker(1)), 18, '标记长度变了就要重算这个用例的预算');
+
+  // 先确认截断层的行为没变：标注本身确实放得下（不然这个用例会退化成"空串"那条路）。
+  assert.equal(core.truncateByLine(long, 24).text, core.omissionMarker(1));
+
+  const built = core.buildSection(long, budget);
+  assert.equal(built.injectable, false, 'only the omission marker is not an injection');
+  assert.equal(built.reason, 'no-line-fits');
+  assert.equal(built.section, '', 'no frame-only section may be produced');
+  assert.equal(built.text, '');
+  assert.equal(built.omittedLines, 1);
+  assert.equal(built.memoryBudget, 24, 'the body budget is still reported honestly');
+  assert.ok(core.charCount(built.section) <= budget);
+
+  // 对照 1：预算够放下第一行时照常注入。
+  const fits = core.buildSection('一行短记忆\n' + '长'.repeat(200), 200);
+  assert.equal(fits.injectable, true);
+  assert.match(fits.section, /一行短记忆/);
+
+  // 对照 2：多行时同样不会只剩标注——第一行进得去就连第一行一起注入。
+  const multi = core.buildSection(['短行一', '长'.repeat(300), '短行三'].join('\n'), budget);
+  assert.equal(multi.injectable, true);
+  assert.match(multi.section, /短行一/);
+  assert.ok(core.charCount(multi.section) <= budget);
+});
+
+test('budget=86 配两个 emoji：剩余正文额度报 1 个码点，不是 0', () => {
+  // FRAME_LENGTH=85，budget=86 → 正文额度 1。两个 emoji 是 2 码点，整行放不下（不切半行），
+  // 所以不注入；但「剩余 1 码点」必须如实报出，旧实现的 empty() 把 memoryBudget 写死为 0。
+  assert.equal(core.FRAME_LENGTH, 85, 'budget 86 这个用例绑定在 frame 85 上');
+  const built = core.buildSection('🙂🙂', 86);
+  assert.equal(built.injectable, false);
+  assert.equal(built.reason, 'no-line-fits');
+  assert.equal(built.memoryBudget, 1);
+  assert.equal(built.section, '');
+  assert.equal(built.omittedLines, 1);
+
+  // 同一个 budget 下单 emoji（1 码点）放得下，说明差的就是那 1 个码点而不是整段被 discard。
+  const one = core.buildSection('🙂', 86);
+  assert.equal(one.injectable, true);
+  assert.equal(one.memoryBudget, 1);
+  assert.equal(core.charCount(one.section), 86);
+
+  // frame-too-big 时额度确实是 0（没有正文额度可报）。
+  const below = core.buildSection('🙂🙂', core.FRAME_LENGTH);
+  assert.equal(below.memoryBudget, 0);
+  assert.equal(below.reason, 'frame-too-big');
 });
 
 test('IO 错误：ENOENT 算空，其它错误带路径显式抛错', async (t) => {

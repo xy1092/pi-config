@@ -755,3 +755,211 @@ test('F10: a role file without description fails', (t) => {
   assert.match(entry.detail, /agents\.js:1915/);
   assert.equal(result.status, 1);
 });
+
+// ------------------------------------------- third review round (C2, C4, C5, C6, C7)
+//
+// Each of these is the exact shape the third review produced: a value that Pi (or the
+// installed package) rejects but the doctor used to accept, or a diagnostic that echoed
+// something it must never print. The controls at the end of each test keep the case from
+// passing for the wrong reason (a check that fires on everything proves nothing).
+
+test('C2: providers entries must be non-empty strings, deduped after trim+lowercase', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const write = () => fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const providers = () => {
+    const result = run(['--json', '--agent-dir', dir]);
+    return { result, entry: result.report.results.find((item) => item.label === 'web-search providers') };
+  };
+
+  // (a) 0.44.0 compares duplicates AFTER trim().toLowerCase(): "exa" and " ExA " are the same
+  //     provider, and normalizeResolvedProviderList throws "must not contain duplicates".
+  config.searchRouting.providers = ['exa', ' ExA '];
+  write();
+  const dup = providers();
+  assert.equal(dup.entry.status, 'FAIL', '["exa", " ExA "] is a duplicate on 0.44.0');
+  assert.match(dup.entry.detail, /duplicates rejected by pi-web-access 0\.44\.0/);
+  assert.match(dup.entry.detail, /trim\+lowercase/);
+  assert.equal(dup.result.status, 1);
+
+  // (b) A non-string entry must fail. `[["exa"]]` used to pass because
+  //     String(["exa"]) === "exa"; on 0.44.0 a non-string is normalised to "" and then
+  //     rejected as an invalid provider.
+  config.searchRouting.providers = [['exa']];
+  write();
+  const nested = providers();
+  assert.equal(nested.entry.status, 'FAIL', 'a nested array is not a provider name');
+  assert.match(nested.entry.detail, /providers\[0\] is not a string \(object/);
+  assert.equal(nested.result.status, 1);
+
+  // (c) An empty / whitespace-only entry is the same invalid-provider failure.
+  config.searchRouting.providers = ['exa', '   '];
+  write();
+  const blank = providers();
+  assert.equal(blank.entry.status, 'FAIL');
+  assert.match(blank.entry.detail, /providers\[1\] is an empty string/);
+
+  // Control: the same names in legal spellings (one padded) still PASS, and the reported
+  // order is the normalised one.
+  config.searchRouting.providers = ['exa', ' anysearch '];
+  write();
+  const ok = providers();
+  assert.equal(ok.entry.status, 'PASS');
+  assert.match(ok.entry.detail, /exa -> anysearch/);
+});
+
+test('C4: a malformed provider URL is redacted in every diagnostic, never echoed', (t) => {
+  const dir = fixture(t);
+  // Built by concatenation: the value must never appear verbatim in this file either.
+  const fake = 'synth' + 'omatic' + '-key-4711';
+  const models = path.join(dir, 'models.json');
+  const config = JSON.parse(fs.readFileSync(models, 'utf8'));
+  const provider = config.providers.magpie;
+  const write = () => fs.writeFileSync(models, JSON.stringify(config, null, 2));
+
+  provider.apiKey = 'literal-key-not-a-reference';
+  for (const baseUrl of [
+    'http://someone:' + fake + '@',              // URL() throws: no host at all
+    'someone:' + fake + '@127.0.0.1:1234/v1',    // URL() parses with an empty host and keeps the userinfo
+  ]) {
+    provider.baseUrl = baseUrl;
+    write();
+    const result = run(['--json', '--agent-dir', dir]);
+    const entry = result.report.results.find((item) => item.label === 'credential references');
+    assert.equal(entry.status, 'FAIL', 'a literal key on an unparsable host is still a leak');
+    // The old code returned the raw baseUrl when new URL() failed, so the value landed in
+    // --json. Neither the reference diagnostic nor the magpie provider line may echo it.
+    assert.equal(result.stdout.includes(fake), false,
+      'the value must not appear in --json for baseUrl shape ' + JSON.stringify(baseUrl));
+    assert.equal(result.stderr.includes(fake), false, 'the value must not appear on stderr');
+    assert.equal(entry.detail.includes(fake), false, 'the detail must not echo userinfo: ' + entry.detail);
+    assert.match(entry.detail, /unparsable url \(ERR_INVALID_URL\)|no host/);
+    assert.equal(result.status, 1);
+  }
+
+  // Control: a $VAR reference on the same malformed host is not a literal secret (and $HOME
+  // is set, so the reference itself resolves).
+  provider.apiKey = '$HOME';
+  provider.baseUrl = 'someone:' + fake + '@127.0.0.1:1234/v1';
+  write();
+  const control = run(['--json', '--agent-dir', dir]);
+  const controlEntry = control.report.results.find((item) => item.label === 'credential references');
+  assert.equal(controlEntry.status, 'PASS');
+  assert.equal(control.stdout.includes(fake), false, 'redaction does not depend on the key being literal');
+});
+
+test('C5: a 3xx from the embedding unit fails and is not followed anywhere', async (t) => {
+  // Two stubs: the doctor's endpoint (loopback) answers 307, and the redirect target is
+  // 0.0.0.0 - not loopback for the doctor, but a host this machine really does reach, so a
+  // followed redirect would show up as a second request. forwarded===0 is the proof.
+  let forwarded = 0;
+  const target = http.createServer((request, response) => {
+    forwarded += 1;
+    request.resume();
+    request.on('end', () => {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ data: [{ embedding: new Array(384).fill(0) }] }));
+    });
+  });
+  await new Promise((resolve) => target.listen(0, '0.0.0.0', resolve));
+  t.after(() => new Promise((resolve) => target.close(resolve)));
+
+  let received = 0;
+  const redirector = http.createServer((request, response) => {
+    received += 1;
+    request.resume();
+    request.on('end', () => {
+      response.writeHead(307, { location: 'http://0.0.0.0:' + target.address().port + '/v1/embeddings' });
+      response.end();
+    });
+  });
+  await new Promise((resolve) => redirector.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => redirector.close(resolve)));
+
+  const url = 'http://127.0.0.1:' + redirector.address().port + '/v1/embeddings';
+  const result = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: url });
+  const entry = result.report.results.find((item) => item.label === 'local embedding');
+  assert.equal(entry.status, 'FAIL', 'a redirect is not a healthy endpoint');
+  assert.match(entry.detail, /HTTP 307/);
+  assert.match(entry.detail, /not followed/);
+  assert.equal(received, 1, 'the doctor sends exactly one request');
+  assert.equal(forwarded, 0, 'fetch() must not follow the redirect and re-POST the probe');
+  assert.equal(result.status, 1);
+
+  // Control: the same body answering 200 passes, so the FAIL above comes from the 3xx alone.
+  const direct = http.createServer((request, response) => {
+    request.resume();
+    request.on('end', () => {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ data: [{ embedding: new Array(384).fill(0) }] }));
+    });
+  });
+  await new Promise((resolve) => direct.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => direct.close(resolve)));
+  const ok = await runAsync(['--json', '--modules', 'memory'],
+    { PI_DOCTOR_EMBEDDING_URL: 'http://127.0.0.1:' + direct.address().port + '/v1/embeddings' });
+  assert.equal(statusOf(ok.report, 'local embedding'), 'PASS');
+});
+
+test('C6: a declared vendor range that is not semver fails', (t) => {
+  const dir = fixture(t);
+  fakeVendor(dir, { installed: '0.49.12' });
+  const manifest = path.join(dir, 'vendor/package.json');
+  const declared = (range) => {
+    fs.writeFileSync(manifest, JSON.stringify({ dependencies: { '@cortexkit/pi-magic-context': range } }));
+    const result = run(['--json', '--agent-dir', dir]);
+    return { result, entry: result.report.results.find((item) => item.label === 'vendor packages') };
+  };
+
+  // The review's case: a range npm cannot parse used to PASS because parseVersion() returned
+  // undefined and satisfiesRange() answered checked:false ("unverified" was treated as fine).
+  const bad = declared('not-a-valid-range');
+  assert.equal(bad.entry.status, 'FAIL');
+  assert.match(bad.entry.detail, /declared range "not-a-valid-range" is not a valid semver range/);
+  assert.equal(bad.result.status, 1);
+
+  // Same class, other shapes: npm's own parser rejects all three.
+  for (const range of ['latest', '1.2.3.4', '>=x.y.z']) {
+    const entry = declared(range).entry;
+    assert.equal(entry.status, 'FAIL', JSON.stringify(range) + ' is not a semver range');
+    assert.match(entry.detail, /not a valid semver range|is empty/);
+  }
+
+  // Control 1: the range recorded in the lock file still passes.
+  const ok = declared('^0.49.12');
+  assert.equal(ok.entry.status, 'PASS');
+  assert.match(ok.entry.detail, /pi-magic-context@0\.49\.12/);
+
+  // Control 2: a valid range this checker cannot compare is reported as uncompared, not as a
+  // failure and not silently as a comparison. `0.49` is valid semver (>=0.49.0 <0.50.0).
+  for (const range of ['>=0.49.0 <0.50.0', '0.49']) {
+    const unsupported = declared(range);
+    assert.equal(unsupported.entry.status, 'PASS', JSON.stringify(range) + ' is valid semver');
+    assert.match(unsupported.entry.detail, /comparison not supported/);
+  }
+});
+
+test('C7: a role description that is empty or only quotes fails', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'agents/reviewer.md');
+  const original = fs.readFileSync(file, 'utf8');
+  assert.match(original, /^description: .+$/m, 'the fixture role must have a description to replace');
+
+  // fmRaw() returns the text after `description:`; `""` is truthy as a string, so the old
+  // `!description` test passed while pi-subagents saw an empty value and skipped the role.
+  for (const value of ['""', "''", '"   "', ' ']) {
+    fs.writeFileSync(file, original.replace(/^description: .*$/m, 'description: ' + value));
+    const result = run(['--json', '--agent-dir', dir]);
+    const entry = result.report.results.find((item) => item.label === 'role files');
+    assert.equal(entry.status, 'FAIL', 'description ' + JSON.stringify(value) + ' must not pass');
+    assert.match(entry.detail, /empty after trim/);
+    assert.match(entry.detail, /agents\.js:1915/);
+    assert.equal(result.status, 1);
+  }
+
+  // Control: the shipped description still passes.
+  fs.writeFileSync(file, original);
+  const ok = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(ok.report, 'role files'), 'PASS');
+});
