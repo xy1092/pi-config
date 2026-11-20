@@ -1,5 +1,23 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - 按独立审阅修 WAVE1：doctor 漏检、文档与实测不符
+
+- 证据：独立审阅给出 B1–B14 + N1–N2（file:line 已核）；其中 B2（设了 searchProvider 后 searchRouting 非法值不影响退出码）、B4（删掉 `judge.headless` 后 doctor 仍 PASS）、B5（`toolBudget: null`、block 含空串）、B6（`localhost.example.invalid` 被当回环占位）都做过负例复现；B1 那条由于审批配置的改动没提交，干净检出的 doctor 必 FAIL
+- 变更 `scripts/pi-doctor.mjs`：
+  - `--modules` 真正分流：core 20 项（Pi 版本、settings、包、默认模型、文件、占位符、角色、judge、APPEND 预算、extensions、web-search、subagent 配置、凭据、codemode、rtk、mcp.json），memory 4 项（MC 阈值、MC 包、RESIDENT.md、embedding），magpie 1 项（`models.json` 的 magpie 路由）；默认 = 三者之和 25 项，`--help` 写明分组
+  - searchProvider 不再当旁路：searchRouting 非法值在 routing 生效时 FAIL，在 searchProvider 下降为 WARN 且在 detail 里写明「当前不解析，一旦被使用会抛错」
+  - `web-search.json` 解析失败从 WARN 升为 FAIL（Pi 加载即崩）；未知 provider 保持 WARN，detail 同时列未知项与合法集
+  - judge：`extensions/pi-approval/config.json` 解析失败 FAIL；`judge.{enabled,provider,model,reasoning,headless}` 缺任何一项 FAIL（缺 headless 时审批代码拒绝无 UI 使用），不再因「键不存在就跳过」放过
+  - toolBudget 按已装 pi-subagents `src/runs/shared/tool-budget.js` 的规则校验：非对象/null、hard<1、soft 非法或 >hard、block 非数组/空数组/含空串全部 FAIL；block 里的未知工具名只 WARN
+  - 凭据回环判定改为解析 URL host（仅 127.0.0.0/8、::1、localhost），`http://localhost.example.invalid` 这类只前缀相同的远端主机不再被当占位，detail 会报出主机名
+- 变更 `scripts/pi-doctor.test.mjs`：21 条用例 = 3 条基线 + 13 条期望 FAIL（退出码 1）的变异 + 4 条只期望 WARN 的变异 + 1 条模块分流；文件头写清分类与数量。上一轮 commit message 说「覆盖十一类坏配置」不准确，当时的实际数字是 9 个变异用例（7 个期望 FAIL + 2 个期望 WARN）+ 3 个基线用例 = 12，本轮在此基础上一一补上负例
+- 变更 `APPEND_SYSTEM.md`：`bash` 返回值补全为 `{output, truncated, full_output_path?, exit_code, wall_time_seconds}`（`output` 上限 1MiB，超出时中间省略、全文在 `full_output_path`），并写明受信项目的 `.pi/APPEND_SYSTEM.md` 会**替代**而不合并全局文件；改后 790 字符（预算 800）
+- 变更 `prompts/delegate.md`：删掉根本不存在的 `options.tools`（已装 pi-subagents 0.83.0 的 `SUBAGENT_OPTION_KEYS` 无此键），改成白名单内的键（`timeoutMs`/`toolTimeoutMs`/`context`/`toolBudget`/`acceptance`/`gate`/`outputSchema`/`maxOutput`），并写明写错键会报 `unknown options key`
+- 变更 `docs/pi-upgrade.md`：Restic 命令补 `-r` 仓库参数（交互 shell 无 `RESTIC_REPOSITORY`，省略直接 Fatal，实测 restic 0.18.1），备份与查询统一用 `pre-upgrade` 标签并补 `--latest 1`（`--tag` 是精确匹配，`pre-upgrade-日期` + `--tag pre-upgrade` 查不到）；写明 `scripts/backup-restic.sh` 排除了 `~/.pi/agent/vendor`、且 `~/.config/cortexkit` 不在备份路径里，所以 MC 回滚要靠 git 或升级前手工快照；NixOS 回滚改成 `nixos-rebuild test/switch --rollback`，说明先切 profile 再从 `/run/current-system` 跑 `switch-to-configuration` 会把新系统再激活一遍、本机无 `home-manager` CLI 要直接读 `~/.local/state/nix/profiles/home-manager-N-link`，并补上 `nh clean all` 默认 `-k 1` 会吃掉回滚余地的说明
+- 变更 `AGENTS.md`：删掉末尾多余空行（`git diff --check` 从报 `new blank line at EOF` 变干净）
+- 未纳入本提交（路径在 `~/.pi/agent` 之外，写入被审批拦下）：审阅目录的 `exp-magpie-mcp.md`（删未证实的 31ms）、`exp-pdf-server.py`（422 阈值只计页文本 + 删 launchd 注释）、`exp-pdf.md`（数值与说明）已改好放在 `~/.pi/agent/tmp/review-fixes/` 并附 diff，等授权后 `cp` 覆盖
+- 验证：`node scripts/pi-doctor.mjs` → 21 PASS / 4 WARN / 0 FAIL（25 项，退出码 0）；`node --test scripts/pi-doctor.test.mjs` → 21/21；同一套新用例跑旧版 doctor → 10 条失败（证明负例不是空转）；`scripts/backup-restic.sh` 里 `--exclude` 清单与 `~/.config/cortexkit` 缺失均逐行核对
+
 ## 2026-11-20 - 审批 judge 切换到 magpie/auto/deepseek-v4.1-flash
 
 - 证据：提交树里 `extensions/pi-approval/config.json` 仍是 `deepseek/deepseek-v4-flash`、`timeoutMs` 仍是 12000，而 `AGENTS.md` 已按实测写成 `judge.provider=magpie` / `judge.model=auto/deepseek-v4.1-flash`；此前 doctor 的 `judge config vs AGENTS.md` 只因这份改动没提交才 PASS，任何一次干净检出都会 FAIL

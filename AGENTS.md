@@ -84,4 +84,3 @@ home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项�
 - **写者唯一**：只并行只读任务，同一 worktree 只允许一个写者；评估/实验任务限只读，产物写到 `~/tmp`。
 - **两轮熔断**：同一验收范围连续两次 FAIL，改派最强档 `implementer` 一次修完，再由 `reviewer` 独立复核。
 - **默认 fresh context**：不假设子代理继承了主会话结论；单个有界任务直接 `subagent`，需要顺序/并行/汇总/重试才写 workflow；长任务 `async` 并显式给 `options.timeoutMs`，完成自动唤醒，不轮询。
-

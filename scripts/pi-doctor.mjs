@@ -85,6 +85,11 @@ const USAGE = [
   '  --home DIR        home directory to report (default: $HOME)',
   '  --agent-dir DIR   Pi agent directory (default: the repository this script lives in)',
   '  --modules LIST    comma list of: ' + MODULES.join(', ') + ' (default: all)',
+  '                    core:   Pi binary, settings, packages, models, files, placeholders,',
+  '                            roles, judge, APPEND_SYSTEM budget, extensions, web-search,',
+  '                            subagent config, credentials, codemode, rtk, mcp.json',
+  '                    memory: Magic Context thresholds/package/embedding, RESIDENT.md',
+  '                    magpie: the magpie provider route in models.json',
   '  --json            print the result as JSON',
   '  --help            show this text',
   '',
@@ -267,6 +272,24 @@ function resolveModel(registry, value) {
   return { parsed, model, provider };
 }
 
+/**
+ * True only for 127.0.0.0/8, ::1 and localhost. A prefix test on the URL string is not enough:
+ * http://localhost.example.invalid/ also starts with "localhost" but is a remote host, so a
+ * literal key stored against it is a real secret leak, not a local placeholder.
+ */
+function isLoopbackUrl(value) {
+  if (typeof value !== 'string' || value === '') return false;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
 // ---------------------------------------------------------------- checks
 
 function main() {
@@ -295,15 +318,30 @@ function main() {
       add('FAIL', 'doctor crashed in a check', String(error && error.message ? error.message : error));
     }
   };
+  // --modules gates whole groups of checks, so a module run is not silently the same
+  // 23 checks every time: core covers Pi/config, memory covers Magic Context, magpie
+  // covers the model route to the local Magpie service.
+  const runIn = (module, fn) => {
+    if (enabled.has(module)) guard(fn);
+  };
+  const runCore = (fn) => runIn('core', fn);
+  const runMemory = (fn) => runIn('memory', fn);
+  const runMagpie = (fn) => runIn('magpie', fn);
+
+  // Both Magic Context config copies that this deployment keeps in sync.
+  const mcConfigCopies = () => [
+    path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'cortexkit', 'magic-context.jsonc'),
+    path.join(agent, 'magic-context-config', 'cortexkit', 'magic-context.jsonc'),
+  ].filter((file, index, all) => all.indexOf(file) === index);
 
   const settingsPath = path.join(agent, 'settings.json');
   const settingsParsed = tryParse(settingsPath);
   const settings = settingsParsed.value || {};
 
-  add('PASS', 'platform', process.platform + '-' + process.arch);
+  runCore(() => add('PASS', 'platform', process.platform + '-' + process.arch));
 
   // 1. Pi binary. Read-only: --version only prints.
-  guard(() => {
+  runCore(() => {
     let version;
     try {
       version = execFileSync('pi', ['--version'], {
@@ -318,7 +356,7 @@ function main() {
   });
 
   // 2. settings.json structure
-  guard(() => {
+  runCore(() => {
     if (settingsParsed.error) {
       add('FAIL', 'settings.json', settingsParsed.error + ' at ' + settingsPath);
       return;
@@ -327,7 +365,7 @@ function main() {
   });
 
   // 3. Declared packages resolve on disk, with the declared version
-  guard(() => {
+  runCore(() => {
     const declared = settings.packages;
     if (!Array.isArray(declared) || declared.length === 0) {
       add('FAIL', 'packages installed', 'settings.json declares no packages');
@@ -362,7 +400,7 @@ function main() {
   });
 
   // 4. Default model and thinking level resolve in the registry
-  guard(() => {
+  runCore(() => {
     const registry = tryParse(path.join(agent, 'models.json'));
     if (!registry.value) {
       add('FAIL', 'models.json', registry.error + ' at ' + path.join(agent, 'models.json'));
@@ -397,7 +435,7 @@ function main() {
   });
 
   // 5. Required files
-  guard(() => {
+  runCore(() => {
     const missing = CORE_FILES.filter((rel) => {
       const text = read(path.join(agent, rel));
       return text === undefined || text.trim() === '';
@@ -418,7 +456,7 @@ function main() {
   });
 
   // 6. No unresolved placeholders
-  guard(() => {
+  runCore(() => {
     const offenders = [];
     const targets = PLACEHOLDER_FILES.map((rel) => path.join(agent, rel));
     const agentsDir = path.join(agent, 'agents');
@@ -441,7 +479,7 @@ function main() {
 
   // 7. Agent roles: a model is required here (local convention, unlike akis-pi),
   //    it must resolve in models.json, and the thinking level must be supported.
-  guard(() => {
+  runCore(() => {
     const agentsDir = path.join(agent, 'agents');
     if (!exists(agentsDir)) {
       add('FAIL', 'subagent roles', 'no agents directory at ' + agentsDir);
@@ -453,6 +491,7 @@ function main() {
     const notes = [];
     const levels = [];
     const unknownTools = new Set();
+    const unknownBudgetTools = new Set();
     for (const name of names) {
       const text = read(path.join(agentsDir, name)) || '';
       const body = frontmatter(text);
@@ -500,26 +539,49 @@ function main() {
         }
       }
 
-      // toolBudget must be inline JSON: a malformed one makes the agent file fail to load.
+      // toolBudget must be inline JSON and must satisfy the validator the installed
+      // pi-subagents runs at load time (npm/node_modules/pi-subagents/src/runs/shared/tool-budget.js):
+      // an object with hard >= 1, optional soft of 1..hard, and block that is "*" or a
+      // non-empty array of non-empty tool names. Anything else makes the run refuse to start.
       const budget = fmRaw(body, 'toolBudget');
       if (budget) {
         let parsedBudget;
+        let isJson = true;
         try {
           parsedBudget = JSON.parse(budget);
         } catch {
+          isJson = false;
           problems.push(rel + ': toolBudget is not inline JSON (' + budget + ')');
         }
-        if (parsedBudget) {
-          const hard = parsedBudget.hard;
-          const soft = parsedBudget.soft;
-          if (!Number.isInteger(hard) || hard <= 0) problems.push(rel + ': toolBudget.hard must be a positive integer');
-          if (soft !== undefined && (!Number.isInteger(soft) || soft <= 0 || soft > hard)) {
-            problems.push(rel + ': toolBudget.soft must be a positive integer no greater than hard');
+        if (isJson) {
+          if (!parsedBudget || typeof parsedBudget !== 'object' || Array.isArray(parsedBudget)) {
+            problems.push(rel + ': toolBudget must be an object with hard and optional soft/block');
+          } else {
+            const hard = parsedBudget.hard;
+            const soft = parsedBudget.soft;
+            if (!Number.isInteger(hard) || hard < 1) {
+              problems.push(rel + ': toolBudget.hard must be an integer >= 1');
+            }
+            if (soft !== undefined) {
+              if (!Number.isInteger(soft) || soft < 1) problems.push(rel + ': toolBudget.soft must be an integer >= 1');
+              else if (Number.isInteger(hard) && soft > hard) {
+                problems.push(rel + ': toolBudget.soft must be <= toolBudget.hard');
+              }
+            }
+            const block = parsedBudget.block;
+            if (block !== undefined && block !== '*') {
+              if (!Array.isArray(block) || block.length === 0) {
+                problems.push(rel + ': toolBudget.block must be "*" or a non-empty array of tool names');
+              } else if (block.some((item) => typeof item !== 'string' || item.trim() === '')) {
+                problems.push(rel + ': toolBudget.block entries must be non-empty strings');
+              } else {
+                for (const tool of block) {
+                  const name_ = tool.trim();
+                  if (!KNOWN_TOOLS.has(name_)) unknownBudgetTools.add(name + ':' + name_);
+                }
+              }
+            }
           }
-          const block = parsedBudget.block;
-          const blockOk = block === undefined || block === '*'
-            || (Array.isArray(block) && block.length > 0 && block.every((item) => typeof item === 'string'));
-          if (!blockOk) problems.push(rel + ': toolBudget.block must be a non-empty string array or "*"');
         }
       }
 
@@ -540,26 +602,48 @@ function main() {
     if (unknownTools.size > 0) {
       add('WARN', 'agent tools unknown', [...unknownTools].join(', ') + ' (extend KNOWN_TOOLS if a package added them)');
     }
+    if (unknownBudgetTools.size > 0) {
+      add('WARN', 'toolBudget unknown tools', [...unknownBudgetTools].join(', ')
+        + ' (pi-subagents accepts any name, but a typo silently blocks nothing)');
+    }
     if (notes.length > 0) add('PASS', 'thinking passthrough', notes.join('; '));
   });
 
   // 8. Approval judge config vs what AGENTS.md documents.
   //    This pair had already drifted once: deepseek-v4-flash vs magpie/auto/deepseek-v4.1-flash.
-  guard(() => {
+  //    The approval extension reads every one of these keys: a missing judge.headless makes it
+  //    refuse to run without a UI, so a missing key is a FAIL, not a documentation nit.
+  runCore(() => {
     const configFile = path.join(agent, 'extensions/pi-approval/config.json');
     const parsed = tryParse(configFile);
-    const agentsText = read(path.join(agent, 'AGENTS.md'));
-    if (!parsed.value || agentsText === undefined) {
-      add('WARN', 'judge config vs AGENTS.md', 'approval config or AGENTS.md missing');
+    if (!parsed.value) {
+      add('FAIL', 'approval config', (parsed.error || 'unparsable') + ' at ' + configFile);
       return;
     }
-    const judge = parsed.value.judge || {};
+    const agentsText = read(path.join(agent, 'AGENTS.md'));
+    if (agentsText === undefined) {
+      add('FAIL', 'judge config vs AGENTS.md', 'AGENTS.md is missing at ' + path.join(agent, 'AGENTS.md'));
+      return;
+    }
+    const judge = parsed.value.judge;
     const problems = [];
+    if (!judge || typeof judge !== 'object' || Array.isArray(judge)) {
+      add('FAIL', 'judge config vs AGENTS.md', 'the approval config has no judge block');
+      return;
+    }
+    const REQUIRED = ['enabled', 'provider', 'model', 'reasoning', 'headless'];
+    for (const key of REQUIRED) {
+      if (judge[key] === undefined || judge[key] === null || judge[key] === '') {
+        problems.push('judge.' + key + ' is missing');
+      }
+    }
+    if (problems.length > 0) {
+      add('FAIL', 'judge config vs AGENTS.md', problems.join('; '));
+      return;
+    }
     if (!parsed.value.enabled) problems.push('pi-approval is disabled but AGENTS.md describes smart mode');
-    if (!judge.enabled) problems.push('judge.enabled is not true');
-    if (!judge.provider || !judge.model) {
-      problems.push('judge.provider/judge.model missing');
-    } else if (agentsText.indexOf(judge.provider + '/' + judge.model) < 0) {
+    if (judge.enabled !== true) problems.push('judge.enabled is not true');
+    if (agentsText.indexOf(judge.provider + '/' + judge.model) < 0) {
       problems.push('AGENTS.md does not name the judge as ' + judge.provider + '/' + judge.model);
     }
     const documented = new Map();
@@ -568,7 +652,6 @@ function main() {
       if (match) documented.set(match[1], match[2]);
     }
     for (const key of ['provider', 'model', 'reasoning', 'headless']) {
-      if (judge[key] === undefined) continue;
       const actual = String(judge[key]);
       if (!documented.has(key)) problems.push('AGENTS.md has no `judge.' + key + '` bullet');
       else if (documented.get(key) !== actual) {
@@ -584,7 +667,7 @@ function main() {
   });
 
   // 9. APPEND_SYSTEM.md is injected every turn: it has a hard character budget.
-  guard(() => {
+  runCore(() => {
     const file = path.join(agent, 'APPEND_SYSTEM.md');
     const text = read(file);
     if (text === undefined) {
@@ -600,7 +683,7 @@ function main() {
   });
 
   // 10. settings.extensions paths must exist; built-in exclusions are reported.
-  guard(() => {
+  runCore(() => {
     const list = settings.extensions;
     if (!Array.isArray(list)) {
       add('WARN', 'extensions paths', 'settings.json has no extensions list');
@@ -628,65 +711,130 @@ function main() {
   });
 
   // 11. Magic Context: pinned thresholds in every config copy that exists.
-  if (enabled.has('memory')) {
-    guard(() => {
-      const candidates = [
-        path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'cortexkit', 'magic-context.jsonc'),
-        path.join(agent, 'magic-context-config', 'cortexkit', 'magic-context.jsonc'),
-      ].filter((file, index, all) => all.indexOf(file) === index);
-      const present = candidates.filter(exists);
-      if (present.length === 0) {
-        add('FAIL', 'magic context thresholds', 'no magic-context.jsonc in ' + candidates.join(' or '));
-        return;
+  runMemory(() => {
+    const candidates = mcConfigCopies();
+    const present = candidates.filter(exists);
+    if (present.length === 0) {
+      add('FAIL', 'magic context thresholds', 'no magic-context.jsonc in ' + candidates.join(' or '));
+      return;
+    }
+    const problems = [];
+    for (const file of present) {
+      const parsed = tryParse(file);
+      if (!parsed.value) {
+        problems.push(file + ': ' + parsed.error);
+        continue;
       }
-      const problems = [];
-      for (const file of present) {
-        const parsed = tryParse(file);
-        if (!parsed.value) {
-          problems.push(file + ': ' + parsed.error);
-          continue;
-        }
-        for (const [label, get, expected] of PINNED_MC) {
-          const actual = get(parsed.value);
-          if (actual !== expected) {
-            problems.push(path.basename(file) + ' ' + label + ' = ' + actual + ' (expected ' + expected + ') in ' + file);
-          }
+      for (const [label, get, expected] of PINNED_MC) {
+        const actual = get(parsed.value);
+        if (actual !== expected) {
+          problems.push(path.basename(file) + ' ' + label + ' = ' + actual + ' (expected ' + expected + ') in ' + file);
         }
       }
-      if (problems.length > 0) add('FAIL', 'magic context thresholds', problems.join('; '));
-      else {
-        add('PASS', 'magic context thresholds',
-          present.length + ' config copy(ies), ' + PINNED_MC.length + ' pinned values each');
+    }
+    if (problems.length > 0) add('FAIL', 'magic context thresholds', problems.join('; '));
+    else {
+      add('PASS', 'magic context thresholds',
+        present.length + ' config copy(ies), ' + PINNED_MC.length + ' pinned values each');
+    }
+  });
+
+  // 12. Magic Context package (memory module): the version that the loader actually imports.
+  runMemory(() => {
+    const pkgFile = path.join(agent, 'vendor', 'node_modules', '@cortexkit', 'pi-magic-context', 'package.json');
+    const pkg = tryParse(pkgFile);
+    if (!pkg.value) add('WARN', 'magic context package', 'not found under vendor/node_modules (' + (pkg.error || 'missing') + ')');
+    else add('PASS', 'magic context package', pkg.value.version + ' (vendor)');
+  });
+
+  // 13. Resident memory (memory module): RESIDENT.md is injected every turn.
+  runMemory(() => {
+    const file = path.join(agent, 'memory', 'RESIDENT.md');
+    if (!exists(file)) {
+      add('WARN', 'resident memory', 'no RESIDENT.md; nothing is injected (fine until you write one)');
+      return;
+    }
+    const chars = [...read(file)].length;
+    if (chars === 0) add('WARN', 'resident memory', 'RESIDENT.md is empty; nothing is injected');
+    else add('PASS', 'resident memory', chars + ' chars injected every turn');
+  });
+
+  // 14. Magic Context embedding (memory module). The vectors come from a local unit serving
+  //     an OpenAI-compatible endpoint; a wrong endpoint or model degrades memory search to
+  //     keyword-only without any error, so the block is validated in every config copy.
+  runMemory(() => {
+    const copies = mcConfigCopies();
+    const present = copies.filter(exists);
+    if (present.length === 0) {
+      add('FAIL', 'magic context embedding', 'no magic-context.jsonc in ' + copies.join(' or '));
+      return;
+    }
+    const problems = [];
+    const notes = [];
+    for (const file of present) {
+      const parsed = tryParse(file);
+      if (!parsed.value) {
+        problems.push(file + ': ' + parsed.error);
+        continue;
       }
-    });
-
-    guard(() => {
-      const pkgFile = path.join(agent, 'vendor', 'node_modules', '@cortexkit', 'pi-magic-context', 'package.json');
-      const pkg = tryParse(pkgFile);
-      if (!pkg.value) add('WARN', 'magic context package', 'not found under vendor/node_modules (' + (pkg.error || 'missing') + ')');
-      else add('PASS', 'magic context package', pkg.value.version + ' (vendor)');
-    });
-
-    guard(() => {
-      const file = path.join(agent, 'memory', 'RESIDENT.md');
-      if (!exists(file)) {
-        add('WARN', 'resident memory', 'no RESIDENT.md; nothing is injected (fine until you write one)');
-        return;
+      const embedding = parsed.value.embedding;
+      if (!embedding || typeof embedding !== 'object') {
+        problems.push(path.basename(file) + ' has no embedding block');
+        continue;
       }
-      const chars = [...read(file)].length;
-      if (chars === 0) add('WARN', 'resident memory', 'RESIDENT.md is empty; nothing is injected');
-      else add('PASS', 'resident memory', chars + ' chars injected every turn');
-    });
-  }
+      for (const key of ['provider', 'endpoint', 'model']) {
+        if (typeof embedding[key] !== 'string' || embedding[key].trim() === '') {
+          problems.push(path.basename(file) + ' embedding.' + key + ' is missing');
+        }
+      }
+      if (typeof embedding.endpoint === 'string' && !isLoopbackUrl(embedding.endpoint)) {
+        problems.push(path.basename(file) + ' embedding.endpoint is not loopback: ' + embedding.endpoint);
+      }
+      const maxTokens = embedding.max_input_tokens;
+      if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens <= 0)) {
+        problems.push(path.basename(file) + ' embedding.max_input_tokens must be a positive integer');
+      }
+      if (!problems.some((problem) => problem.startsWith(path.basename(file)))) {
+        notes.push(embedding.model + ' @ ' + embedding.endpoint);
+      }
+    }
+    if (problems.length > 0) add('FAIL', 'magic context embedding', problems.join('; '));
+    else add('PASS', 'magic context embedding', [...new Set(notes)].join(', '));
+  });
 
-  // 11. Web search routing: pi-web-access validates searchRouting while loading its
+  // 15. Magpie route (magpie module): models.json providers.magpie is where the judge and most
+  //     agent roles resolve, so a missing block or a non-loopback URL breaks them all at once.
+  runMagpie(() => {
+    const registry = tryParse(path.join(agent, 'models.json'));
+    if (!registry.value) {
+      add('FAIL', 'magpie provider', registry.error + ' at ' + path.join(agent, 'models.json'));
+      return;
+    }
+    const provider = (registry.value.providers || {}).magpie;
+    if (!provider) {
+      add('FAIL', 'magpie provider', 'models.json has no providers.magpie entry');
+      return;
+    }
+    const problems = [];
+    if (!isLoopbackUrl(provider.baseUrl)) {
+      problems.push('providers.magpie.baseUrl is not a loopback http URL: ' + String(provider.baseUrl));
+    }
+    const models = Array.isArray(provider.models) ? provider.models.length : 0;
+    if (models === 0) problems.push('providers.magpie declares no models');
+    if (problems.length > 0) add('FAIL', 'magpie provider', problems.join('; '));
+    else add('PASS', 'magpie provider', provider.baseUrl + ', ' + models + ' model(s)');
+  });
+
+  // 16. Web search routing: pi-web-access validates searchRouting while loading its
   //     config and throws on an unknown value, so a bad entry breaks web_search.
   //     The allowed values come from the installed package's own source, not a guess.
-  guard(() => {
+  runCore(() => {
     const configFile = path.join(agent, 'web-search.json');
     const parsed = tryParse(configFile);
     if (!parsed.value) {
-      add('WARN', 'web-search routing', 'no readable web-search.json (' + parsed.error + ')');
+      // Pi parses this file while loading pi-web-access: an unparsable one takes web_search
+      // down at load time, so it is a FAIL rather than a style note.
+      add('FAIL', 'web-search.json', (parsed.error || 'unparsable') + ' at ' + configFile);
       return;
     }
     const config = parsed.value;
@@ -694,10 +842,15 @@ function main() {
       add('PASS', 'web-search routing', 'no searchRouting block; pi-web-access defaults apply');
       return;
     }
-    if (typeof config.searchProvider === 'string' && config.searchProvider !== '') {
-      add('PASS', 'web-search routing', 'searchProvider is set, so searchRouting is not parsed');
-      return;
-    }
+    // A searchProvider makes searchRouting inert: pi-web-access never reads it, so a bad
+    // routing value breaks nothing today. It breaks the moment the provider is unset, so it
+    // is still reported - as WARN, with that exact reason - instead of being skipped.
+    const inert = typeof config.searchProvider === 'string' && config.searchProvider !== '';
+    const status = inert ? 'WARN' : 'FAIL';
+    const note = inert
+      ? 'searchRouting is not parsed while searchProvider=' + config.searchProvider
+        + ' is set, but this config throws as soon as routing is used: '
+      : '';
     const packageRoot = path.join(agent, 'npm', 'node_modules', 'pi-web-access');
     const pkg = tryParse(path.join(packageRoot, 'package.json'));
     if (!pkg.value) {
@@ -722,23 +875,26 @@ function main() {
     const version = pkg.value.version;
 
     const fallbackOn = config.searchRouting.fallbackOn;
+    let fallbackOk = false;
     if (!Array.isArray(fallbackOn) || fallbackOn.length === 0) {
-      add('FAIL', 'web-search fallbackOn', 'must be a non-empty array (pi-web-access throws on load otherwise)');
+      add(status, 'web-search fallbackOn',
+        note + 'must be a non-empty array (pi-web-access throws on load otherwise)');
     } else if (!kinds) {
       add('WARN', 'web-search fallbackOn', 'cannot read VALID_ROUTING_KINDS from pi-web-access ' + version + ' source');
     } else {
       const unknown = fallbackOn.filter((kind) => !kinds.includes(kind));
       if (unknown.length > 0) {
-        add('FAIL', 'web-search fallbackOn', 'unsupported: ' + unknown.join(', ') + ' (pi-web-access ' + version
+        add(status, 'web-search fallbackOn', note + 'unsupported: ' + unknown.join(', ') + ' (pi-web-access ' + version
           + ' only accepts ' + kinds.join(', ') + ')');
       } else {
+        fallbackOk = true;
         add('PASS', 'web-search fallbackOn', fallbackOn.join(', ') + ' (all valid in ' + version + ')');
       }
     }
 
     const routed = config.searchRouting.providers;
     if (!Array.isArray(routed) || routed.length === 0) {
-      add('FAIL', 'web-search providers', 'must be a non-empty array');
+      add(status, 'web-search providers', note + 'must be a non-empty array');
     } else if (!providers) {
       add('WARN', 'web-search providers', 'cannot read RESOLVED_SEARCH_PROVIDERS from pi-web-access ' + version + ' source');
     } else {
@@ -747,16 +903,22 @@ function main() {
       if (duplicates.length > 0) {
         add('FAIL', 'web-search providers', 'duplicates rejected by pi-web-access: ' + [...new Set(duplicates)].join(', '));
       } else if (unknown.length > 0) {
-        add('WARN', 'web-search providers', 'not in the ' + version + ' provider list: ' + unknown.join(', '));
+        // An unknown provider is a WARN: a newer pi-web-access may add names the installed
+        // source does not list yet. The detail names both the offenders and the legal set.
+        add('WARN', 'web-search providers', note + 'not in the ' + version + ' provider list: '
+          + unknown.join(', ') + ' (known: ' + providers.join(', ') + ')');
+      } else if (inert && fallbackOk) {
+        add('PASS', 'web-search routing',
+          'searchProvider=' + config.searchProvider + ' is set; searchRouting is valid if it is ever used');
       } else {
         add('PASS', 'web-search providers', routed.join(' -> ') + ' (all known to ' + version + ')');
       }
     }
   });
 
-  // 12. Subagent runtime config: pi-subagents fails to load the config on an invalid
+  // 17. Subagent runtime config: pi-subagents fails to load the config on an invalid
   //     numeric value, so validate the keys this deployment actually sets.
-  guard(() => {
+  runCore(() => {
     const file = path.join(agent, 'extensions/subagent/config.json');
     const parsed = tryParse(file);
     if (!parsed.value) {
@@ -785,8 +947,8 @@ function main() {
     }
   });
 
-  // 13. Credentials: only the reference shape is inspected, never a value.
-  guard(() => {
+  // 18. Credentials: only the reference shape is inspected, never a value.
+  runCore(() => {
     const problems = [];
     let references = 0;
     let local = 0;
@@ -800,8 +962,17 @@ function main() {
             if (!process.env[name]) problems.push(prefix + '.' + key + ' references $' + name + ', which is unset');
           } else {
             const base = typeof value.baseUrl === 'string' ? value.baseUrl : '';
-            if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/.test(base) || child.length <= 8) local += 1;
-            else problems.push(prefix + '.' + key + ' looks like a literal secret; use a $VAR reference');
+            // Loopback is decided by parsing the URL host, not by prefix matching the string:
+            // http://localhost.example.invalid/ is a remote host that only *starts* with
+            // "localhost", so a literal key stored there is a real leak.
+            if (isLoopbackUrl(base) || child.length <= 8) local += 1;
+            else {
+              const host = (() => {
+                try { return new URL(base).hostname || base; } catch { return base || 'no baseUrl'; }
+              })();
+              problems.push(prefix + '.' + key + ' looks like a literal secret for non-loopback host '
+                + host + '; use a $VAR reference');
+            }
           }
         }
         walk(child, prefix + '.' + key);
@@ -818,8 +989,8 @@ function main() {
     }
   });
 
-  // 14. codemode.mode: AGENTS.md and APPEND_SYSTEM.md describe the "only" contract.
-  guard(() => {
+  // 19. codemode.mode: AGENTS.md and APPEND_SYSTEM.md describe the "only" contract.
+  runCore(() => {
     const codemode = settings.codemode || {};
     if (codemode.mode === 'only') add('PASS', 'codemode', 'mode=only inlineBudget=' + codemode.inlineBudget);
     else {
@@ -828,8 +999,8 @@ function main() {
     }
   });
 
-  // 15. Optional: rtk. Missing is not a fault, it only disables command compaction.
-  guard(() => {
+  // 20. Optional: rtk. Missing is not a fault, it only disables command compaction.
+  runCore(() => {
     try {
       const version = execFileSync('rtk', ['--version'], {
         encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
@@ -840,8 +1011,8 @@ function main() {
     }
   });
 
-  // 16. Optional: mcp.json. Only present when an MCP server is configured on purpose.
-  guard(() => {
+  // 21. Optional: mcp.json. Only present when an MCP server is configured on purpose.
+  runCore(() => {
     const file = path.join(agent, 'mcp.json');
     if (!exists(file)) {
       add('WARN', 'mcp.json', 'absent; no MCP servers configured (optional)');

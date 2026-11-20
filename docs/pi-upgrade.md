@@ -61,7 +61,7 @@ node ~/.pi/agent/scripts/pi-doctor.mjs | grep -E 'magic context'
 
 判据：doctor 的 `magic context thresholds` 为 PASS（5 个钉住值：`memory.injection_budget_tokens` 16000、`execute_threshold_percentage` 60、`protected_tokens` 96000、`history_budget_percentage` 0.25、`historian_timeout_ms` 600000）；`magic context package` 报出版本；开一个小会话走一次压缩，确认摘要正常。
 
-**回滚**：Restic 还原 `magic-context-storage/` 与 `vendor/`（见「Restic 快照」），退出 Pi 后再还原。
+**回滚**：Restic 还原 `magic-context-storage/`（在备份范围内），退出 Pi 后再还原；`vendor/` 与 `~/.config/cortexkit` 不在日常备份里（见「Restic 快照」的排除说明），包版本靠 git 或升级前的手工快照。
 
 ## 4. 外部模块：Magpie
 
@@ -86,17 +86,28 @@ node scripts/pi-doctor.mjs          # 期望 0 FAIL
 
 ## Restic 快照
 
-升级前对状态目录做一次带标签的快照（脚本 `scripts/backup-restic.sh`，仓库 `/run/media/xy/shandisk/restic-nixos`）：
+升级前对状态目录做一次带标签的快照。仓库路径是 `/run/media/xy/shandisk/restic-nixos`（与 `scripts/backup-restic.sh` 里的 `$RESTIC_REPOSITORY` 同一处），命令必须显式带 `-r`：交互 shell 里没有 `RESTIC_REPOSITORY`，省略它 restic 只会报 `Fatal: Please specify repository location (-r or --repository-file)`（实测 restic 0.18.1）。备份盘没挂载时先用脚本的 `--ready` 判一下。
 
 ```bash
-restic backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade-$(date +%F)
-restic snapshots --tag pre-upgrade    # 确认快照在
+REPO=/run/media/xy/shandisk/restic-nixos
+~/.pi/agent/scripts/backup-restic.sh --ready          # 介质与仓库可用才继续
+restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade
+restic -r "$REPO" snapshots --tag pre-upgrade --latest 1   # 备份与查询必须用同一个标签
+```
+
+标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里，`--latest 1` 取最近一次就够。
+
+**日常备份不含 Magic Context 回滚所需的两处**：`scripts/backup-restic.sh` 用 `--exclude="$HOME/.pi/agent/vendor"` 把 MC 包本体（含 `pi-magic-context`）排除了，`~/.config/cortexkit` 也不在它列举的备份路径里（只备份了 `.config/{niri,clavis,magpie,fish,kitty,fcitx5,herdr}`）。因此 MC 的回滚是两段：`magic-context-storage/` 从 Restic 恢复；包版本与配置靠 git（`extensions/`、`magic-context-config/cortexkit/magic-context.jsonc`、`settings.json` 的 `packages` 条目）或升级前的手工快照。升级前把线上配置同步回仓库副本，这样 git 里才有可回滚的那份：
+
+```bash
+cp ~/.config/cortexkit/magic-context.jsonc ~/.pi/agent/magic-context-config/cortexkit/
+git -C ~/.pi/agent status        # 两处副本一致后再升级
 ```
 
 回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
 
 ```bash
-restic restore <snapshot-id> --target /tmp/restore
+restic -r "$REPO" restore <snapshot-id> --target /tmp/restore
 ls /tmp/restore/home/xy/.pi/agent
 cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
 ```
@@ -104,17 +115,30 @@ cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
 ## Nix 代际
 
 ```bash
-sudo nix-env --list-generations --profile /nix/var/nix/profiles/system | tail -5
-home-manager generations | head -5
+sudo nixos-rebuild list-generations | tail -5        # 系统代际（root 的 system profile）
+nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | tail -5   # HM 代际
 ```
 
-切回上一代（先试 `test` 只切换不重启，确认无异常再 `switch`）：
+两点前提：`nix-env --list-generations --profile /nix/var/nix/profiles/system` 不加 `sudo` 会因 `system.lock` 权限被拒；本机没有 `home-manager` CLI（HM 只作为 flake 里的 NixOS 模块引入），所以 HM 代际只能读 `~/.local/state/nix/profiles/home-manager-N-link` 这些链接，不要照抄 `home-manager generations`。
+
+系统回滚（**不要**先 `nix-env --switch-generation` 再从 `/run/current-system` 执行 `switch-to-configuration`：切换后 profile 已经指向旧代际，而 `/run/current-system` 仍指向正在运行的新系统，那条命令会把新系统再激活一遍）：
 
 ```bash
-sudo nix-env --list-generations --profile /nix/var/nix/profiles/system | tail -5
-sudo nix-env --switch-generation <N> --profile /nix/var/nix/profiles/system
-sudo /run/current-system/bin/switch-to-configuration switch
+sudo nixos-rebuild test --rollback      # 第一步只试：切当前系统，不写 boot 默认项
+# 复核：pi --version、node ~/.pi/agent/scripts/pi-doctor.mjs、关键服务
+sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
 ```
+
+`--rollback` 把 `/nix/var/nix/profiles/system` 回退到当前代际的上一代，不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。确实要跳到更早的代际（不是上一代）时，用 `sudo nix-env --switch-generation <N> --profile /nix/var/nix/profiles/system`，切换后用 `/nix/var/nix/profiles/system/bin/switch-to-configuration switch` 激活**目标代际自己的**路径，而不是 `/run/current-system`。
+
+home-manager 回滚要切换 profile 再跑该代际的 activate（只切链接不会激活）：
+
+```bash
+nix-env --switch-generation <N> --profile ~/.local/state/nix/profiles/home-manager
+~/.local/state/nix/profiles/home-manager/activate
+```
+
+**`nh clean` 会吃掉回滚余地**：本机用 `nh clean all` 清代际，默认 `-k 1`（每个 profile 只留 1 代）、`-K 0h`，跑完就只剩当前代际，`--rollback` 与 GRUB 里的旧代际同时失效（旧代际的 store path 会被 gc）。要给回滚留余地就用 `nh clean all -k 5 -K 30d`，或在升级验收通过前先不清理。
 
 切换后用 `which pi`、`pi --version`、`node ~/.pi/agent/scripts/pi-doctor.mjs` 复核二进制路径和版本，不要只看 `pi --version`：PATH 可能仍指向旧包装器 `~/.local/bin/pi`。
 

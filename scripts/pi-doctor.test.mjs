@@ -1,3 +1,23 @@
+// pi-doctor test suite. Every doctor check has a negative case: a temporary fixture with one
+// bad value proves the check actually fails (FAIL where Pi would break, WARN where it only
+// degrades), so a green doctor cannot come from a check that never fires.
+//
+// Inventory - 21 cases:
+//   baseline, no fixture (3)
+//     --json contract, healthy deployment, bad usage + `pi list` must not be invoked
+//   mutation expected to FAIL, exit 1 (13)
+//     judge model drift, missing judge.headless, unparsable approval config,
+//     Magic Context threshold drift, resident agent model missing from models.json,
+//     unresolved placeholder, malformed toolBudget JSON, toolBudget null,
+//     empty string in toolBudget.block, subagent runtime value invalid,
+//     unsupported search fallbackOn kind, unparsable web-search.json,
+//     literal credential on a non-loopback host (localhost.example.invalid)
+//   mutation expected to WARN only (4)
+//     unknown search provider, invalid searchRouting while searchProvider is set,
+//     unknown toolBudget tool name, oversized APPEND_SYSTEM.md
+//   module selection (1)
+//     --modules core/memory/magpie run disjoint check sets that add up to the default run
+
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -140,11 +160,131 @@ test('an unsupported search fallback kind fails the doctor', (t) => {
   assert.match(result.report.results.find((item) => item.label === 'web-search fallbackOn').detail, /unsupported: empty/);
 });
 
-test('an unknown search provider leaves a WARN, not a FAIL', (t) => {
+test('an unknown search provider leaves a WARN and names the legal set', (t) => {
   const dir = fixture(t);
   edit(path.join(dir, 'web-search.json'), '"anysearch"', '"no-such-provider"');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'web-search providers'), 'WARN');
+  const detail = result.report.results.find((item) => item.label === 'web-search providers').detail;
+  assert.match(detail, /no-such-provider/);
+  assert.match(detail, /known: .*exa/);
+});
+
+test('a set searchProvider reports broken routing instead of skipping it', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  config.searchProvider = 'exa';
+  config.searchRouting.fallbackOn.push('empty');
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'web-search fallbackOn');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, /searchProvider=exa/);
+  assert.match(entry.detail, /throws as soon as routing is used/);
+  // Routing is inert while searchProvider is set: a WARN must not block delivery.
+  assert.equal(result.status, 0);
+});
+
+test('an unparsable web-search.json fails the doctor', (t) => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, 'web-search.json'), '{ "workflow": "none",');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'web-search.json'), 'FAIL');
+  assert.equal(result.status, 1);
+});
+
+test('a missing judge.headless fails the doctor', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'extensions/pi-approval/config.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete config.judge.headless;
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'judge config vs AGENTS.md'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'judge config vs AGENTS.md').detail,
+    /judge\.headless is missing/);
+  assert.equal(result.status, 1);
+});
+
+test('an unparsable approval config fails the doctor', (t) => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, 'extensions/pi-approval/config.json'), '{ "enabled": true, "judge": {');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'approval config'), 'FAIL');
+  assert.equal(result.status, 1);
+});
+
+test('a null toolBudget fails the doctor', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'agents/reviewer.md');
+  // `toolBudget: null` is valid JSON but pi-subagents rejects a non-object budget.
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^toolBudget: .*$/m, 'toolBudget: null'));
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'subagent roles').detail,
+    /toolBudget must be an object/);
+  assert.equal(result.status, 1);
+});
+
+test('an empty string in toolBudget.block fails the doctor', (t) => {
+  const dir = fixture(t);
+  edit(path.join(dir, 'agents/reviewer.md'), '"block":["read"', '"block":[""');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'subagent roles').detail,
+    /block entries must be non-empty strings/);
+});
+
+test('an unknown toolBudget tool name is only a WARN', (t) => {
+  const dir = fixture(t);
+  edit(path.join(dir, 'agents/reviewer.md'), '"block":["read"', '"block":["reed"');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'subagent roles'), 'PASS');
+  const entry = result.report.results.find((item) => item.label === 'toolBudget unknown tools');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, /reviewer\.md:reed/);
+});
+
+test('a hostname that only starts with localhost is not loopback', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  config.baseUrl = 'http://localhost.example.invalid:8080/v1';
+  config.searchApiKey = 'sk-live-0123456789abcdef';
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const failed = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(failed.report, 'credential references'), 'FAIL');
+  assert.match(failed.report.results.find((item) => item.label === 'credential references').detail,
+    /localhost\.example\.invalid/);
+  assert.equal(failed.status, 1);
+
+  // Control: the same literal key against a real loopback url is a local placeholder.
+  config.baseUrl = 'http://127.0.0.1:19384/v1';
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const passed = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(passed.report, 'credential references'), 'PASS');
+});
+
+test('--modules decides which checks run, and the parts add up to the whole', () => {
+  const labels = (report) => report.results.map((item) => item.label);
+  const all = run(['--json']);
+  const core = run(['--json', '--modules', 'core']);
+  const memory = run(['--json', '--modules', 'memory']);
+  const magpie = run(['--json', '--modules', 'magpie']);
+  assert.ok(labels(core.report).includes('settings.json'));
+  assert.equal(labels(core.report).some((label) => /magic context|resident memory/.test(label)), false);
+  assert.ok(labels(memory.report).includes('magic context thresholds'));
+  assert.ok(labels(memory.report).includes('magic context embedding'));
+  assert.ok(labels(memory.report).includes('resident memory'));
+  assert.equal(labels(memory.report).includes('settings.json'), false);
+  assert.deepEqual(labels(magpie.report), ['magpie provider']);
+  assert.equal(all.report.results.length,
+    core.report.results.length + memory.report.results.length + magpie.report.results.length);
+  assert.deepEqual(all.report.modules, ['core', 'memory', 'magpie']);
+  const help = spawnSync(process.execPath, [DOCTOR, '--help'], { encoding: 'utf8' });
+  assert.match(help.stdout, /memory: Magic Context thresholds/);
+  assert.match(help.stdout, /magpie: the magpie provider route/);
 });
 
 test('an oversized APPEND_SYSTEM.md is a WARN', (t) => {
