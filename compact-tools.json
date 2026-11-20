@@ -16,6 +16,6 @@
   "custom_tools": {
     "enabled": true,
     "auto_compact": false,
-    "exclude": ["ask_user", "subagent", "bg_wait", "contact_supervisor", "subagent_supervisor"]
+    "exclude": ["ask_user", "subagent", "subagents_enable", "bg_wait", "contact_supervisor", "subagent_supervisor"]
   }
 }

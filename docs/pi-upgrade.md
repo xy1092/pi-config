@@ -6,11 +6,31 @@
 
 ```bash
 cd ~/.pi/agent
-node scripts/pi-doctor.mjs                                    # 人读
+node scripts/pi-doctor.mjs                                     # 人读
 node scripts/pi-doctor.mjs --json > /tmp/doctor-before.json    # 存档对比
+node scripts/pi-doctor.mjs --modules core | tail -1             # 分组复核
+node scripts/pi-doctor.mjs --modules memory | tail -1
 ```
 
 `pi-doctor` 只读：不安装、不下载、不写配置，也**不调用 `pi list`**（Pi 1.5.2 上该命令会按 `settings.json` 补装缺失包，属于写操作）。包状态直接读 `npm/node_modules/<pkg>/package.json`。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
+
+## 验收：一次跑完全部负例
+
+doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令：
+
+```bash
+cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs extensions/resident-memory.test.mjs
+```
+
+它覆盖的内容：
+
+| 文件 | 覆盖的检查 | 负例来源 |
+|---|---|---|
+| `scripts/pi-doctor.test.mjs` | doctor 全部 24–25 项 | 基线 3 条 + 逐项变异 32 条（含 F4–F10 的 BLOCKER 矩阵） |
+| `extensions/resident-memory.test.mjs` | 常驻记忆的清洗/预算/截断/IO | F2（budget=1/3、emoji 码点）、F3（注释与 frontmatter 交错） |
+| `scripts/compact-tools-config.test.mjs` | `compact-tools.json` 的真实解析 + 真 Pi 加载 | F16（`subagents_enable` 必须在排除名单里） |
+
+退回旧代码时这些用例会红（例如 F7 的 `local embedding` 在旧版只报 WARN，负例会得到 `'WARN' !== 'FAIL'`），所以“绿”不是空转。
 
 ## 升级顺序
 
@@ -56,10 +76,10 @@ vendor 包 `vendor/node_modules/@cortexkit/pi-magic-context`，当前 **0.49.12*
 
 ```bash
 # 操作数据库前退出所有 Pi 进程，避免 SQLite WAL 并发写
-node ~/.pi/agent/scripts/pi-doctor.mjs | grep -E 'magic context'
+node ~/.pi/agent/scripts/pi-doctor.mjs | grep -E 'magic context|vendor packages'
 ```
 
-判据：doctor 的 `magic context thresholds` 为 PASS（5 个钉住值：`memory.injection_budget_tokens` 16000、`execute_threshold_percentage` 60、`protected_tokens` 96000、`history_budget_percentage` 0.25、`historian_timeout_ms` 600000）；`magic context package` 报出版本；开一个小会话走一次压缩，确认摘要正常。
+判据：doctor 的 `magic context thresholds` 为 PASS（5 个钉住值：`memory.injection_budget_tokens` 16000、`execute_threshold_percentage` 60、`protected_tokens` 96000、`history_budget_percentage` 0.25、`historian_timeout_ms` 600000）；`vendor packages` 同时给出已装版本与「declared range and lock file agree」（这个检查项从 `magic context package` 改名而来，按旧名字 `grep` 会什么都查不到）；开一个小会话走一次压缩，确认摘要正常。
 
 **回滚**：Restic 还原 `magic-context-storage/`（在备份范围内），退出 Pi 后再还原；`vendor/` 与 `~/.config/cortexkit` 不在日常备份里（见「Restic 快照」的排除说明），包版本靠 git 或升级前的手工快照。
 
@@ -107,7 +127,12 @@ git -C ~/.pi/agent status        # 两处副本一致后再升级
 回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
 
 ```bash
-restic -r "$REPO" restore <snapshot-id> --target /tmp/restore
+REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；交互 shell 里没有 $RESTIC_REPOSITORY
+# 快照 id 存进变量：写成 restore <snapshot-id> 会被 shell 当成输入重定向
+SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --latest 1 --json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["short_id"])')
+echo "$SNAP"
+restic -r "$REPO" restore "$SNAP" --target /tmp/restore
 ls /tmp/restore/home/xy/.pi/agent
 cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
 ```
@@ -121,15 +146,34 @@ nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | 
 
 两点前提：`nix-env --list-generations --profile /nix/var/nix/profiles/system` 不加 `sudo` 会因 `system.lock` 权限被拒；本机没有 `home-manager` CLI（HM 只作为 flake 里的 NixOS 模块引入），所以 HM 代际只能读 `~/.local/state/nix/profiles/home-manager-N-link` 这些链接，不要照抄 `home-manager generations`。
 
-系统回滚（**不要**先 `nix-env --switch-generation` 再从 `/run/current-system` 执行 `switch-to-configuration`：切换后 profile 已经指向旧代际，而 `/run/current-system` 仍指向正在运行的新系统，那条命令会把新系统再激活一遍）：
+系统回滚分两种：回上一代用 `--rollback`；跳到更早的某一代用那一代自己的 `system-<N>-link`。本机的 `nixos-rebuild` 是 **nixos-rebuild-ng 26.05**（`readlink -f "$(command -v nixos-rebuild)"` → `/nix/store/bfmy3lkvwjd00pspa874jn4s7sbizv2d-nixos-rebuild-ng-26.05/bin/nixos-rebuild`），下面的行为都是从它的 help 与 Python 源码核过的，不是按旧版 nixos-rebuild 的印象写的。
+
+**回上一代（只能回一代）**
 
 ```bash
+sudo nixos-rebuild list-generations | tail -5        # 先看清当前是第几代
 sudo nixos-rebuild test --rollback      # 第一步只试：切当前系统，不写 boot 默认项
 # 复核：pi --version、node ~/.pi/agent/scripts/pi-doctor.mjs、关键服务
 sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
 ```
 
-`--rollback` 把 `/nix/var/nix/profiles/system` 回退到当前代际的上一代，不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。确实要跳到更早的代际（不是上一代）时，用 `sudo nix-env --switch-generation <N> --profile /nix/var/nix/profiles/system`，切换后用 `/nix/var/nix/profiles/system/bin/switch-to-configuration switch` 激活**目标代际自己的**路径，而不是 `/run/current-system`。
+`--rollback` 的定义就是“上一代”：help 原文 `roll back to the previous configuration. (The previous configuration is defined as the one before the "current" generation ...)`；实现上 `switch --rollback` 是 `nix-env --rollback -p /nix/var/nix/profiles/system`（`nix.py:603`），`test --rollback` 是直接取上一代的 `/nix/var/nix/profiles/system-<N>-link`（`nix.py:614` 的 `rollback_temporary_profile`，不动 profile）。它不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。
+
+**跳到任意一代（不是上一代）**
+
+`--rollback` 没有“回第 N 代”的参数，也不能写成 `--rollback <N>`；要指定代际就用那一代对应的链接：
+
+```bash
+ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'   # 代际列表：system-<N>-link → /nix/store/...
+# 1. 只试：直接激活那一代自己的 switch-to-configuration，不动 profile（与 test --rollback 同一机制）
+sudo /nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration test
+# 2. 验收通过后再把它固定成新的系统代际（新建一代，指向旧系统）
+sudo nixos-rebuild switch --store-path "$(readlink -f /nix/var/nix/profiles/system-<N>-link)"
+```
+
+第 2 步是 `nixos-rebuild-ng` 支持的路径：`switch --store-path X` 会先 `nix-env -p /nix/var/nix/profiles/system --set X` 再激活（`services.py:229` 的 `set_profile` + `nix.py:636`），所以它会成为一代真正的回退点。注意 `--store-path` 与 `--rollback` 互斥（`__init__.py:302` 直接报 `--store-path and --rollback are mutually exclusive`），不要两个一起写。
+
+**不要**先 `nix-env --switch-generation` 再从 `/run/current-system` 执行 `switch-to-configuration`：切换后 profile 已经指向旧代际，而 `/run/current-system` 仍指向正在运行的新系统，那条命令会把新系统再激活一遍。
 
 home-manager 回滚要切换 profile 再跑该代际的 activate（只切链接不会激活）：
 
@@ -138,7 +182,9 @@ nix-env --switch-generation <N> --profile ~/.local/state/nix/profiles/home-manag
 ~/.local/state/nix/profiles/home-manager/activate
 ```
 
-**`nh clean` 会吃掉回滚余地**：本机用 `nh clean all` 清代际，默认 `-k 1`（每个 profile 只留 1 代）、`-K 0h`，跑完就只剩当前代际，`--rollback` 与 GRUB 里的旧代际同时失效（旧代际的 store path 会被 gc）。要给回滚留余地就用 `nh clean all -k 5 -K 30d`，或在升级验收通过前先不清理。
+**`nh clean` 会吃掉回滚余地**：本机用 `nh clean all` 清代际，默认 `-k 1`（每个 profile 只留 1 代）、`-K 0h`，跑完就只剩当前代际，`--rollback` 与 `system-<N>-link` 同时失效（旧代际的 store path 会被 gc）。要给回滚留余地就用 `nh clean all -k 5 -K 30d`，或在升级验收通过前先不清理。
+
+清理前后都看一眼 `ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'`：被清掉的代际，`system-<N>-link` 就不存在了，上面的「跳到任意一代」也没得跳。
 
 切换后用 `which pi`、`pi --version`、`node ~/.pi/agent/scripts/pi-doctor.mjs` 复核二进制路径和版本，不要只看 `pi --version`：PATH 可能仍指向旧包装器 `~/.local/bin/pi`。
 

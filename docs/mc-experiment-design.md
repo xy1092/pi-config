@@ -50,17 +50,24 @@ doctor 的 `magic context thresholds` 项校验两份一致）：
 ### 实验组 / 对照组
 
 - 对照组：当前生产配置（60% 比例阈值）
-- 实验组：绝对阈值 `execute_threshold_tokens`，仅对 1M 窗口模型的会话生效；
+- 实验组：绝对阈值 `execute_threshold_tokens`，**按模型分键**，只对 1M 窗口模型生效；
   其它模型保持比例阈值。键名与形状按已装 0.49.12 的 schema 校验代码
   （`vendor/node_modules/@cortexkit/pi-magic-context/dist/index-1k729e4f.js:5726`）：
-  它是**顶层键**，接受 `default` 与按模型名（`provider/model`）分键，范围 5000–2000000，
-  超过 `90% × context_limit` 会被 clamp 并打 WARN：
+  它是**顶层键**，接受 `default` 与按模型名分键，范围 5000–2000000，
+  超过 `90% × context_limit` 会被 clamp 并打 WARN
+  （`dist/index.js:22969` 的 `execute_threshold_tokens clamped:`）：
 
   ```jsonc
   "execute_threshold_tokens": {
-    "default": 400000
+    "magpie/auto/deepseek-v4-pro": 400000,
+    "deepseek/deepseek-v4-pro": 400000
   }
   ```
+
+  **不要写 `"default": 400000`**：`default` 对所有模型生效（`resolveTokensMatchWithKey`
+  先按 `modelKeyLookupOrder` 试 `provider/model` → 裸模型名 → 破折号前缀，最后才落到
+  `default`，`dist/index.js:22942` 与 `:23047`），直接写到 16K/128K 窗口的模型上会被 clamp 到
+  `90% × context_limit`，实验组与对照组就不再有区别，数据也解释不了。按模型分键才是这个假设的写法。
 
   注意：不要写成 `"thresholds": { ... }` 这种嵌套形状。schema 里没有这个键，
   且 `MagicContextConfigSchema` 不是 strict object：多写的键会被**静默丢掉**
@@ -85,10 +92,15 @@ doctor 的 `magic context thresholds` 项校验两份一致）：
 
 ### 闸门（执行前必须满足）
 
-1. `magic-context-storage` 有可验证的备份（`restic snapshot` 存在且可读）
+1. `magic-context-storage` 有可验证的备份（`restic snapshots` 里能找到 `pre-upgrade` 那一条，
+   且能列出文件）
 2. 已有至少 10 个会话的 baseline 数据，且采集脚本本身不写生产配置
-3. `node scripts/pi-doctor.mjs` 在实验组配置下仍 0 FAIL（阈值项会 FAIL，那是预期的，
-   实验期间要显式记录"已知 FAIL 原因"，实验结束必须复原）
+3. `node scripts/pi-doctor.mjs` 在实验组配置下仍然 **0 FAIL**。
+   这一条没有例外：实验只**新增** `execute_threshold_tokens` 的按模型分键，
+   不动 doctor 钉住的 5 个值（`execute_threshold_percentage` 仍是 60），
+   所以任何 FAIL 都是配置写错了，先修好再开始。
+   真要改钉住的值，那是实验结束、采纳之后的单独提交（同一提交里同步改
+   `scripts/pi-doctor.mjs` 的 `PINNED_MC` 与 `AGENTS.md`），不是实验期间的事
 4. 有明确回滚人：删掉 `execute_threshold_tokens` 整块、确认 `execute_threshold_percentage: 60`
    仍在、重启 Pi
 

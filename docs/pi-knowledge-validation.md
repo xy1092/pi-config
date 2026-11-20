@@ -38,15 +38,28 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 
 前置：
 
-1. 生产库快照：`restic backup ~/.pi/knowledge --tag pre-knowledge-upgrade`。
+0. 仓库变量：下面的 restic 命令都显式带 `-r`。交互 shell 里没有 `RESTIC_REPOSITORY`
+   （那是 `scripts/backup-restic.sh` 内部自己设的），省略 `-r` 只会得到
+   `Fatal: Please specify repository location (-r or --repository-file)`（restic 0.18.1 实测，
+   与 `docs/pi-upgrade.md` 的 Restic 快照节一致）：
+
+   ```bash
+   REPO=/run/media/xy/shandisk/restic-nixos
+   ```
+
+1. 生产库快照：`restic -r "$REPO" backup ~/.pi/knowledge --tag pre-knowledge-upgrade`。
    **注意**：`scripts/backup-restic.sh` 只包含 `~/.pi/agent`（且排除 npm/vendor/tmp），
    不含 `~/.pi/knowledge`，所以不能指望日常备份把它带上。
+   备份完用 `restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --latest 1` 确认真的
+   落了盘（`--tag` 是精确匹配，不要给标签拼日期）。
 2. Node 版本与 `better-sqlite3` 原生绑定兼容（本机 Node v24.21.0；0.12.0 自带
    `node_modules/better-sqlite3`，新版本要重新编译或换预编译包）
 3. 采样一份"已知答案"的语料：取 3 个真实项目的 README/代码各一份，记录期望命中的
    文件名 + 行号，作为下面的对照表
 
-## 必须通过的 6 项
+## 必须验证的 6 项
+
+分级：**1、3、5、6 项任一失败就不升级**；**2、4 项失败只记已知缺陷**（下面「闸门」一节以此为准）。
 
 ### 1. Markdown 锚点行号
 
@@ -100,10 +113,10 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 
 - 判据：旧版本能正常读还原出来的库（否则"能升级"就等于"不能回滚"）
 
-## 升级步骤（6 项全过之后）
+## 升级步骤（闸门通过之后）
 
 1. 退出所有 Pi 会话（索引进程持有 SQLite）
-2. 快照：`restic backup ~/.pi/knowledge ~/.pi/agent/settings.json --tag pre-knowledge-upgrade`
+2. 快照：`restic -r "$REPO" backup ~/.pi/knowledge ~/.pi/agent/settings.json --tag pre-knowledge-upgrade`
 3. 隔离构建新版本（`ONNXRUNTIME_NODE_INSTALL=skip npm ci && npm run build`，不要在
    `~/.pi/agent/npm` 里原地构建）
 4. 先只改 `PI_KNOWLEDGE_DIR` 指向的隔离库做一次全流程（add/update/search/status/doctor）
@@ -114,14 +127,21 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 
 ```bash
 cd ~/.pi/agent
+REPO=/run/media/xy/shandisk/restic-nixos
+SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --latest 1 --json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["short_id"])')
 git checkout -- settings.json        # 回到 0.12.0
-restic restore <snapshot-id> --target /tmp/restore
+restic -r "$REPO" restore "$SNAP" --target /tmp/restore
 rm -rf ~/.pi/knowledge && mv /tmp/restore/home/xy/.pi/knowledge ~/.pi/knowledge
 # 重启 Pi
 ```
 
+`$SNAP` 是变量，不是占位符：写成 `restore <snapshot-id>` 会被 shell 当成输入重定向。
+先 `--target /tmp/restore` 核对，再动 `~/.pi/knowledge`。
+
 ## 闸门
 
-- 第 1、3、5、6 项任一失败 → 不升级
-- 第 2、4 项失败 → 记录为已知缺陷，仍可升级但要在 AGENTS.md 里写明规避方式
-- 本文件不构成"可以升级"的结论；执行前需要重新采集一遍证据（版本会变）
+- 第 **1、3、5、6** 项任一失败 → 不升级（这几项决定“升级后还能不能读、能不能回滚”）
+- 第 **2、4** 项失败 → 记录为已知缺陷，仍可升级，但要在 `AGENTS.md` 里写明规避方式
+- 这与上文「升级步骤（闸门通过之后）」一致：这里没有“六项全过”的说法，
+  只有上面这两行。本文件不构成“可以升级”的结论；执行前需要重新采集一遍证据（版本会变）

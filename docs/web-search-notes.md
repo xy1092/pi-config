@@ -35,8 +35,24 @@ serply, valyu, bocha, xcrawl, baizhi, zai, keenable, ceramic, deepseek, linkup�
 
 在 0.44.0 里，`providers` 里的未知名字和**重复名字**同样抛错
 （`normalizeResolvedProviderList`：`contains an invalid provider` /
-`must not contain duplicates`），不是静默忽略。doctor 对未知 provider 只报 WARN，
-是因为新版本可能新增名字；但按 0.44.0 的实际行为，它等价于启动即坏。
+`must not contain duplicates`），不是静默忽略。doctor 对未知 provider 直接报 FAIL：
+新版本可能新增名字，但那属于升级后重新取值的事；在**已装**的 0.44.0 上它就是加载即坏。
+
+## `searchProvider` / `useCurrentModel` 不构成旁路
+
+这一点曾被写错（说「设了 `searchProvider` 后 `searchRouting` 变死配置，所以非法值只算 WARN」）。
+0.44.0 的实际代码（`npm/node_modules/pi-web-access/gemini-search.ts`）是：
+
+- `getSearchConfig()`（:157 起）读文件后先 `normalizeSearchRouting(raw.searchRouting)`（:165），
+  再决定 `searchProvider` 用哪个值；`normalizeSearchRouting`（:185 起）对
+  `fallbackOn`/`providers`/`useCurrentModel` 的每个非法值**直接 `throw`**；
+- `searchProviderConfigured` 只影响 `getConfiguredSearchRouting()`（:215）：它返回
+  `undefined` 表示「调用时不要用配置里的 routing」，与「要不要校验」无关；
+- `useCurrentModel` 只在 `openai` 分支里决定走不走 `searchWithCurrentModelOpenAI`
+  （:26043、:26101），同样不跳过校验。
+
+所以非法 `fallbackOn`、未知 provider、非布尔的 `useCurrentModel`
+无论有没有 `searchProvider` 都是**加载失败**，doctor 一律报 FAIL。
 
 ## 当前配置
 
@@ -44,8 +60,9 @@ serply, valyu, bocha, xcrawl, baizhi, zai, keenable, ceramic, deepseek, linkup�
 
 - `searchRouting.providers`: `["exa", "anysearch", "duckduckgo"]`
 - `searchRouting.fallbackOn`: `["transient", "quota", "network", "invalid-response"]`
-- 未设 `searchProvider`：路由生效（设了 `searchProvider` 后 `getConfiguredSearchRouting()`
-  返回 `undefined`，整套 `searchRouting` 变成死配置，这也是 doctor 把非法 routing 降级成 WARN 的原因）
+- 未设 `searchProvider`：`searchProvider` 只决定「用不用配置里的 routing」
+  （设了之后 `getConfiguredSearchRouting()` 返回 `undefined`），**不影响校验**：
+  doctor 无条件校验 `searchRouting`，非法值一律 FAIL
 - `fetchRouting.providers`: `["http", "jina"]`，`allowRemoteHostedProviders: true`
 - `ssrf.allowRanges`: `["198.18.0.0/16"]`（本机 fake-IP 段）
 
@@ -85,8 +102,12 @@ fallback 值。这一点**在本机无法离线核实**（装的是 0.44.0，`CH
 
 ```bash
 node scripts/pi-doctor.mjs | grep -E "web-search"
-# PASS  web-search fallbackOn   transient, quota, network, invalid-response (all valid in 0.44.0)
-# PASS  web-search providers    exa -> anysearch -> duckduckgo (all known to 0.44.0)
+# PASS  web-search useCurrentModel  unset; it only affects provider eligibility, never validation
+# PASS  web-search fallbackOn       transient, quota, network, invalid-response (all valid in 0.44.0)
+# PASS  web-search providers        exa -> anysearch -> duckduckgo (all known to 0.44.0)
 ```
+
+注意 `web-search.json` 是**严格 JSON**（0.44.0 用 `JSON.parse`），尾逗号不是 JSONC 而是加载失败；
+根值必须是对象。doctor 已用严格解析，尾逗号/数组根都是 FAIL。
 
 doctor 的允许值是从**已装包源码**里读的，升级后不需要改 doctor。

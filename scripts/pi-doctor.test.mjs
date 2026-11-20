@@ -2,26 +2,37 @@
 // bad value proves the check actually fails (FAIL where Pi would break, WARN where it only
 // degrades), so a green doctor cannot come from a check that never fires.
 //
-// Inventory - 31 cases:
+// Inventory - 45 cases. The BLOCKER matrix at the bottom is the reproducible form of the
+// independent review's items F4-F10; `node --test scripts/pi-doctor.test.mjs` is the single
+// command that re-runs every one of them.
 //   baseline, no fixture (3)
 //     --json contract, healthy deployment, bad usage + `pi list` must not be invoked
-//   mutation expected to FAIL, exit 1 (18)
+//   mutation expected to FAIL, exit 1 (29)
 //     judge model drift, missing judge.headless, unparsable approval config,
 //     Magic Context threshold drift, resident agent model missing from models.json,
 //     unresolved placeholder, malformed toolBudget JSON, toolBudget null,
 //     empty string in toolBudget.block, subagent runtime value invalid,
 //     unsupported search fallbackOn kind, unparsable web-search.json,
-//     literal credential on a non-loopback host (localhost.example.invalid),
+//     literal key on a non-loopback host (localhost.example.invalid),
 //     vendor dependency declared but not installed, an invalid PI_RESIDENT_MEMORY_BUDGET,
 //     a role whose name: does not match its file name, a settings.extensions path that
-//     no longer exists, an unloadable resident-memory core module
-//   mutation expected to WARN only (6)
-//     unknown search provider, invalid searchRouting while searchProvider is set,
+//     no longer exists, an unloadable resident-memory core module, a resident budget
+//     below the frame,
+//     F4 non-strict web-search.json (trailing comma) and non-object root (both files),
+//     F5 unknown search provider, illegal fallbackOn, illegal useCurrentModel,
+//     F6 a 4-character literal key on a non-loopback host,
+//     F7 a 1-entry vector, a vector of strings, a missing vector, a non-loopback probe,
+//     F8 an installed vendor version that disagrees with the lock file, a broken vendor
+//     manifest, a manifest with no dependencies,
+//     F9 an empty settings.extensions entry, an entry that resolves to the agent dir,
+//     F10 a role file without description:
+//   mutation expected to WARN only (4)
 //     unknown toolBudget tool name, oversized APPEND_SYSTEM.md, a stopped embedding unit,
-//     an embedding unit that answers without vectors
-//   positive/negative pairs on the new checks (3)
+//     a credentialed loopback embedding URL (redacted, never echoed)
+//   positive/negative pairs (8)
 //     local embedding reports the live dimension; the resident canary separates empty
-//     (WARN) from disabled (PASS); truncation reports the omitted line count (PASS)
+//     (WARN) from disabled (PASS); truncation reports the omitted line count (PASS);
+//     a loopback literal key stays a placeholder; the F4-F9 controls that must still PASS
 //   module selection (1)
 //     --modules core/memory/magpie run disjoint check sets that add up to the default run
 
@@ -201,17 +212,21 @@ test('an unsupported search fallback kind fails the doctor', (t) => {
   assert.match(result.report.results.find((item) => item.label === 'web-search fallbackOn').detail, /unsupported: empty/);
 });
 
-test('an unknown search provider leaves a WARN and names the legal set', (t) => {
+test('an unknown search provider fails on the installed version', (t) => {
   const dir = fixture(t);
   edit(path.join(dir, 'web-search.json'), '"anysearch"', '"no-such-provider"');
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'web-search providers'), 'WARN');
+  // pi-web-access@0.44.0 throws while loading the config (`normalizeResolvedProviderList`:
+  // "contains an invalid provider"), so this is a load failure, not a forward-compatibility
+  // note. The detail still names the legal set read from the installed source.
+  assert.equal(statusOf(result.report, 'web-search providers'), 'FAIL');
   const detail = result.report.results.find((item) => item.label === 'web-search providers').detail;
   assert.match(detail, /no-such-provider/);
   assert.match(detail, /known: .*exa/);
+  assert.equal(result.status, 1);
 });
 
-test('a set searchProvider reports broken routing instead of skipping it', (t) => {
+test('a set searchProvider does not bypass routing validation', (t) => {
   const dir = fixture(t);
   const file = path.join(dir, 'web-search.json');
   const config = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -220,11 +235,12 @@ test('a set searchProvider reports broken routing instead of skipping it', (t) =
   fs.writeFileSync(file, JSON.stringify(config, null, 2));
   const result = run(['--json', '--agent-dir', dir]);
   const entry = result.report.results.find((item) => item.label === 'web-search fallbackOn');
-  assert.equal(entry.status, 'WARN');
+  // `searchProvider` only decides which routing is USED (getConfiguredSearchRouting); the
+  // loader still normalises and validates searchRouting on every load, so this is a FAIL.
+  assert.equal(entry.status, 'FAIL');
   assert.match(entry.detail, /searchProvider=exa/);
-  assert.match(entry.detail, /throws as soon as routing is used/);
-  // Routing is inert while searchProvider is set: a WARN must not block delivery.
-  assert.equal(result.status, 0);
+  assert.match(entry.detail, /does not skip this validation/);
+  assert.equal(result.status, 1);
 });
 
 test('an unparsable web-search.json fails the doctor', (t) => {
@@ -380,12 +396,15 @@ test('a live embedding unit reports its dimension', async (t) => {
   assert.match(entry.detail, /dimension=384/);
 });
 
-test('an embedding unit that answers without vectors is a WARN', async (t) => {
+test('an embedding unit that answers without vectors fails', async (t) => {
   const url = await stubEmbedding(t, { data: [] });
   const result = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: url });
   const entry = result.report.results.find((item) => item.label === 'local embedding');
-  assert.equal(entry.status, 'WARN');
+  // F7: a unit that answers 200 with no vector used to be a WARN. Magic Context then falls
+  // back to keyword-only search silently, so the check has to fail.
+  assert.equal(entry.status, 'FAIL');
   assert.match(entry.detail, /without an embedding array/);
+  assert.equal(result.status, 1);
 });
 
 test('a vendor dependency that is declared but not installed fails', (t) => {
@@ -485,4 +504,254 @@ test('a resident memory budget below the frame injects nothing, and the doctor f
   // Control: a budget that fits the frame still passes and reports the body budget.
   const ok = run(['--json', '--agent-dir', dir], { PI_RESIDENT_MEMORY_BUDGET: '600' });
   assert.equal(statusOf(ok.report, 'resident memory canary'), 'PASS');
+});
+
+// ------------------------------------------------- BLOCKER matrix (independent review F4-F10)
+//
+// One test per review item. Each one mutates a fixture into the exact shape the reviewer
+// produced and asserts the doctor responds with the status Pi would actually produce:
+// FAIL when the installed package throws or skips the role, PASS only where the code proves
+// the value is harmless.
+
+const APPROVAL_ENTRY = '+~/.pi/agent/extensions/pi-approval/index.ts';
+
+/** Rewrite settings.extensions through JSON so a fixture path is never hard-coded. */
+function rewriteExtensions(dir, mapEntry) {
+  const file = path.join(dir, 'settings.json');
+  const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+  settings.extensions = settings.extensions.map((entry) => mapEntry(entry));
+  fs.writeFileSync(file, JSON.stringify(settings, null, 2));
+}
+
+// F4: both files are read with JSON.parse by the packages that own them, so JSONC leniency
+// (trailing commas) and a non-object root are load failures.
+test('F4: a trailing comma in web-search.json fails instead of being accepted as JSONC', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  edit(file, '"allowRanges": ["198.18.0.0/16"]', '"allowRanges": ["198.18.0.0/16"],');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'web-search.json'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'web-search.json').detail, /not strict JSON/);
+  assert.equal(result.status, 1);
+});
+
+test('F4: a trailing comma in the approval config fails', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'extensions/pi-approval/config.json');
+  edit(file, '"headless": true\n  }', '"headless": true,\n  }');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'approval config'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'approval config').detail, /not strict JSON/);
+  assert.equal(result.status, 1);
+});
+
+test('F4: an array root fails in both strict-JSON configs', (t) => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, 'web-search.json'), '[]');
+  fs.writeFileSync(path.join(dir, 'extensions/pi-approval/config.json'), '[]');
+  const result = run(['--json', '--agent-dir', dir]);
+  const web = result.report.results.find((item) => item.label === 'web-search.json');
+  const approval = result.report.results.find((item) => item.label === 'approval config');
+  assert.equal(web.status, 'FAIL');
+  assert.match(web.detail, /root value must be a JSON object, got an array/);
+  assert.equal(approval.status, 'FAIL');
+  assert.match(approval.detail, /root value must be a JSON object, got an array/);
+  assert.equal(result.status, 1);
+});
+
+test('F5: an illegal useCurrentModel fails even with a searchProvider set', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  config.searchProvider = 'exa';
+  config.searchRouting.useCurrentModel = 'yes';
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'web-search useCurrentModel');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /must be a boolean/);
+  assert.equal(result.status, 1);
+});
+
+test('F5: an illegal fallbackOn without a searchProvider still fails, with no bypass note', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete config.searchProvider;
+  config.searchRouting.fallbackOn.push('domain-miss');
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'web-search fallbackOn');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /unsupported: domain-miss/);
+  assert.doesNotMatch(entry.detail, /searchProvider=/, 'no bypass note when no provider is set');
+});
+
+test('F6: a four-character literal key on a non-loopback host fails', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  config.baseUrl = 'http://localhost.example.invalid:8080/v1';
+  config.searchApiKey = 'abcd';
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'credential references');
+  assert.equal(entry.status, 'FAIL', 'a 4-character key is still a secret');
+  assert.match(entry.detail, /localhost\.example\.invalid/);
+  assert.match(entry.detail, /length 4 is not a signal/);
+  assert.equal(result.status, 1);
+
+  // Control: the same short value against loopback stays a local placeholder.
+  config.baseUrl = 'http://127.0.0.1:19384/v1';
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const ok = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(ok.report, 'credential references'), 'PASS');
+});
+
+/** F7 helper: a stub embedding unit that also counts how many requests it received. */
+async function stubCountingEmbedding(t, body) {
+  let received = 0;
+  const server = http.createServer((request, response) => {
+    received += 1;
+    request.resume();
+    request.on('end', () => {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify(body));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return { port: server.address().port, requests: () => received };
+}
+
+test('F7: a one-dimension vector fails', async (t) => {
+  const url = await stubEmbedding(t, { data: [{ embedding: [0.5] }] });
+  const result = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: url });
+  const entry = result.report.results.find((item) => item.label === 'local embedding');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /dimension=1 but the model publishes 384/);
+  assert.equal(result.status, 1);
+});
+
+test('F7: a vector of 384 strings fails', async (t) => {
+  const url = await stubEmbedding(t, { data: [{ embedding: new Array(384).fill('0.1') }] });
+  const result = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: url });
+  const entry = result.report.results.find((item) => item.label === 'local embedding');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /are not finite numbers/);
+});
+
+test('F7: a non-loopback probe fails and sends no request at all', async (t) => {
+  const stub = await stubCountingEmbedding(t, { data: [{ embedding: new Array(384).fill(0) }] });
+  // 0.0.0.0 is not loopback under the review's definition, and on Linux it would still reach
+  // the stub if the doctor did not refuse first - so requests()===0 is real proof.
+  const url = 'http://0.0.0.0:' + stub.port + '/v1/embeddings';
+  const result = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: url });
+  const entry = result.report.results.find((item) => item.label === 'local embedding');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /refusing to probe a non-loopback endpoint/);
+  assert.match(entry.detail, /no request was sent/);
+  assert.equal(stub.requests(), 0, 'the doctor must not POST to a non-loopback endpoint');
+  assert.equal(result.status, 1);
+});
+
+test('F7: userinfo in the URL is redacted, never echoed', async (t) => {
+  const stub = await stubCountingEmbedding(t, { data: [{ embedding: new Array(384).fill(0) }] });
+  const fake = 'hunter2-not-a-real-secret';
+  // (a) non-loopback: FAIL path, the URL is only ever printed redacted.
+  const remote = 'http://user:' + fake + '@0.0.0.0:' + stub.port + '/v1/embeddings';
+  const failed = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: remote });
+  assert.equal(statusOf(failed.report, 'local embedding'), 'FAIL');
+  assert.equal(failed.stdout.includes(fake), false, 'the userinfo value must not appear in --json');
+  assert.equal(failed.stderr.includes(fake), false, 'the userinfo value must not appear on stderr');
+  assert.equal(stub.requests(), 0);
+
+  // (b) loopback with userinfo: fetch() rejects such a URL and quotes it back, so the WARN
+  // detail has to be redacted too.
+  const local = 'http://user:' + fake + '@127.0.0.1:' + stub.port + '/v1/embeddings';
+  const warned = await runAsync(['--json', '--modules', 'memory'], { PI_DOCTOR_EMBEDDING_URL: local });
+  const entry = warned.report.results.find((item) => item.label === 'local embedding');
+  assert.ok(['WARN', 'FAIL'].includes(entry.status));
+  assert.equal(warned.stdout.includes(fake), false, 'the userinfo value must not appear in --json');
+  assert.equal(entry.detail.includes(fake), false, 'the detail must not echo userinfo: ' + entry.detail);
+});
+
+// F8: the installed vendor version must match BOTH the declared range and package-lock.json.
+function fakeVendor(dir, options) {
+  const vendor = path.join(dir, 'vendor');
+  fs.rmSync(vendor, { force: true, recursive: true });
+  const name = '@cortexkit/pi-magic-context';
+  const pkgDir = path.join(vendor, 'node_modules', name);
+  fs.mkdirSync(pkgDir, { recursive: true });
+  fs.writeFileSync(path.join(vendor, 'package.json'), options.manifest
+    || JSON.stringify({ dependencies: { [name]: '^0.49.12' } }));
+  if (options.lock !== null) {
+    fs.writeFileSync(path.join(vendor, 'package-lock.json'), options.lock
+      || JSON.stringify({ lockfileVersion: 3, packages: { ['node_modules/' + name]: { version: '0.49.12' } } }));
+  }
+  fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name, version: options.installed }));
+  return vendor;
+}
+
+test('F8: an installed vendor version that disagrees with the lock file fails', (t) => {
+  const dir = fixture(t);
+  fakeVendor(dir, { installed: '0.48.0' });
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'vendor packages');
+  assert.equal(entry.status, 'FAIL', '0.48.0 must not pass while the lock file records 0.49.12');
+  assert.match(entry.detail, /does not satisfy declared \^0\.49\.12/);
+  assert.match(entry.detail, /package-lock\.json records 0\.49\.12/);
+  assert.equal(result.status, 1);
+});
+
+test('F8: a broken vendor manifest fails instead of warning', (t) => {
+  const dir = fixture(t);
+  fakeVendor(dir, { installed: '0.49.12', manifest: '{ "dependencies": ' });
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'vendor packages');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /vendor\/package\.json is unusable/);
+});
+
+test('F8: a vendor manifest with no dependencies fails', (t) => {
+  const dir = fixture(t);
+  fakeVendor(dir, { installed: '0.49.12', manifest: JSON.stringify({ dependencies: {} }) });
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'vendor packages');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /declares no dependencies/);
+});
+
+// F9: settings.extensions entries must name a real extension entry point.
+test('F9: an empty settings.extensions entry fails', (t) => {
+  const dir = fixture(t);
+  rewriteExtensions(dir, (entry) => (entry === APPROVAL_ENTRY ? '' : entry));
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'extensions paths');
+  assert.equal(entry.status, 'FAIL', 'an empty string is not a valid loaded path');
+  assert.match(entry.detail, /empty string entry/);
+  assert.equal(result.status, 1);
+});
+
+test('F9: a settings.extensions entry that resolves to the agent dir fails', (t) => {
+  const dir = fixture(t);
+  rewriteExtensions(dir, (entry) => (entry === APPROVAL_ENTRY ? dir : entry));
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'extensions paths');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /resolves to the agent directory itself/);
+});
+
+// F10: pi-subagents skips a role whose frontmatter has no description
+// (src/agents/agents.js:1915: `if (!frontmatter.name || !frontmatter.description) continue;`).
+test('F10: a role file without description fails', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'agents/reviewer.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, ''));
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'role files');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /no description: line/);
+  assert.match(entry.detail, /agents\.js:1915/);
+  assert.equal(result.status, 1);
 });

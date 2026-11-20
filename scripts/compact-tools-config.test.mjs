@@ -96,9 +96,22 @@ test('the shipped compact-tools.json loads without a single warning', async (t) 
   const excluded = resolved.custom_tools.exclude;
   // Names come from the installed packages, not from akis-pi: pi-ask-user registers
   // ask_user; pi-subagents registers subagent and bg_wait; the intercom channel
-  // registers contact_supervisor and subagent_supervisor.
+  // registers contact_supervisor and subagent_supervisor. `subagents_enable` is the
+  // delegation loader pi-subagents 0.83.0 registers itself
+  // (npm/node_modules/pi-subagents/src/extension/tool-activation.js:6 LOADER_NAME,
+  // registered at :117) - the collapse list matches on the exact tool name
+  // (pi-compact-tools extensions/compact-tools.ts:552
+  // `customTools.exclude.includes(row.toolName)`), so a missing entry is not a prefix match.
   assert.deepEqual(excluded,
-    ['ask_user', 'subagent', 'bg_wait', 'contact_supervisor', 'subagent_supervisor']);
+    ['ask_user', 'subagent', 'subagents_enable', 'bg_wait', 'contact_supervisor', 'subagent_supervisor']);
+
+  // Negative case: the loader name must be in the list, and the list must be what the config
+  // parser produced (not a copy that happens to be sorted differently).
+  assert.ok(excluded.includes('subagents_enable'), 'subagents_enable must be excluded from collapsing');
+  const registered = fs.readdirSync(path.join(AGENT, 'npm', 'node_modules', 'pi-subagents', 'src', 'extension'))
+    .map((name) => fs.readFileSync(path.join(AGENT, 'npm', 'node_modules', 'pi-subagents', 'src', 'extension', name), 'utf8'))
+    .join('\n');
+  assert.match(registered, /subagents_enable/, 'the installed pi-subagents source must still name the loader');
 });
 
 test('an unknown style, a string tools list and previewLines 0 all warn and fall back', async (t) => {

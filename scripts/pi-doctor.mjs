@@ -211,6 +211,32 @@ function tryParse(file) {
   }
 }
 
+/**
+ * Strict JSON (plain JSON.parse) whose root must be an object.
+ *
+ * The configs Pi loads through `JSON.parse` - pi-web-access reads web-search.json, the
+ * approval extension reads its config.json - do NOT tolerate the JSONC this repo uses for
+ * magic-context.jsonc: a trailing comma is a hard load failure, not a style nit. A non-object
+ * root ([] or a bare string) breaks the same way, so both are errors instead of being
+ * normalised away by the JSONC parser.
+ */
+function tryParseStrict(file) {
+  const text = read(file);
+  if (text === undefined) return { error: 'missing' };
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    return { error: 'not strict JSON (JSON.parse rejects it: '
+      + (error && error.message ? error.message : String(error)) + ')', text };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    const kind = Array.isArray(value) ? 'an array' : value === null ? 'null' : JSON.stringify(value);
+    return { error: 'root value must be a JSON object, got ' + kind, text };
+  }
+  return { value, text };
+}
+
 /** First `---` fenced block of an agent markdown file. */
 function frontmatter(text) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
@@ -292,6 +318,106 @@ function isLoopbackUrl(value) {
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/**
+ * A URL safe to print: userinfo (username/password) is stripped. The doctor reports URLs and
+ * lands in --json and in logs, so a credential embedded in the URL must never be echoed back.
+ */
+function redactUrl(value) {
+  const text = String(value === undefined || value === null ? '' : value);
+  try {
+    const url = new URL(text);
+    url.username = '';
+    url.password = '';
+    return url.toString();
+  } catch {
+    return text.replace(/\/\/[^/?#]*@/, '//<redacted>@');
+  }
+}
+
+/**
+ * Redact an arbitrary message that may quote a URL: replace the exact url with its redacted
+ * form, then strip any remaining `//user:pass@` userinfo. Used for fetch() errors, which quote
+ * the request URL back verbatim.
+ */
+function redactUrlText(message, url, shown) {
+  return String(message).split(String(url)).join(String(shown)).replace(/\/\/[^/?#\s]*@/g, '//<redacted>@');
+}
+
+function parseVersion(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(String(value === undefined ? '' : value).trim());
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return 0;
+}
+
+/**
+ * Minimal semver range check for the forms vendor/package.json uses (exact, ^, ~, >=).
+ * An unfamiliar form returns checked:false so the doctor reports it as unverified instead of
+ * inventing a failure.
+ */
+function satisfiesRange(version, range) {
+  const v = parseVersion(version);
+  if (!v) return { checked: true, ok: false, why: 'installed version ' + JSON.stringify(version) + ' is not x.y.z' };
+  const spec = String(range === undefined ? '' : range).trim();
+  const base = (text) => parseVersion(text);
+  const upperOf = (start, kind) => {
+    if (kind === 'tilde') return [start[0], start[1] + 1, 0];
+    if (start[0] > 0) return [start[0] + 1, 0, 0];
+    if (start[1] > 0) return [0, start[1] + 1, 0];
+    return [0, 0, start[2] + 1];
+  };
+  const caret = /^\^\s*(.+)$/.exec(spec);
+  const tilde = /^~\s*(.+)$/.exec(spec);
+  const gte = /^>=\s*(.+)$/.exec(spec);
+  if (caret) {
+    const start = base(caret[1]);
+    if (!start) return { checked: false };
+    const upper = upperOf(start, 'caret');
+    const ok = compareVersions(v, start) >= 0 && compareVersions(v, upper) < 0;
+    return { checked: true, ok, why: ok ? '' : 'not in ^' + caret[1] + ' (<' + upper.join('.') + ')' };
+  }
+  if (tilde) {
+    const start = base(tilde[1]);
+    if (!start) return { checked: false };
+    const upper = upperOf(start, 'tilde');
+    const ok = compareVersions(v, start) >= 0 && compareVersions(v, upper) < 0;
+    return { checked: true, ok, why: ok ? '' : 'not in ~' + tilde[1] + ' (<' + upper.join('.') + ')' };
+  }
+  if (gte) {
+    const start = base(gte[1]);
+    if (!start) return { checked: false };
+    const ok = compareVersions(v, start) >= 0;
+    return { checked: true, ok, why: ok ? '' : 'below >=' + gte[1] };
+  }
+  const exact = base(spec);
+  if (!exact) return { checked: false };
+  const ok = compareVersions(v, exact) === 0;
+  return { checked: true, ok, why: ok ? '' : 'not exactly ' + spec };
+}
+
+/**
+ * Published output dimensions of the embedding models this deployment can point at.
+ * The probe only sees the length of one vector, so without this table a unit answering with
+ * 1 number - or with 384 strings - would look healthy while memory search silently degrades.
+ * Matched case-insensitively on a substring, so `Xenova/...` and bare repo names both work.
+ */
+const EMBEDDING_DIMENSIONS = [
+  ['paraphrase-multilingual-minilm-l12-v2', 384],
+  ['multilingual-e5-small', 384],
+  ['multilingual-e5-base', 768],
+  ['multilingual-e5-large', 1024],
+];
+
+function expectedEmbeddingDimension(model) {
+  const name = String(model === undefined || model === null ? '' : model).toLowerCase();
+  const hit = EMBEDDING_DIMENSIONS.find((entry) => name.includes(entry[0]));
+  return hit ? hit[1] : undefined;
 }
 
 // ---------------------------------------------------------------- checks
@@ -631,7 +757,9 @@ async function main() {
   //    refuse to run without a UI, so a missing key is a FAIL, not a documentation nit.
   runCore(() => {
     const configFile = path.join(agent, 'extensions/pi-approval/config.json');
-    const parsed = tryParse(configFile);
+    // Strict JSON, object root: the approval extension calls JSON.parse on this file, so a
+    // trailing comma or a [] root is a load failure, not the JSONC this repo allows elsewhere.
+    const parsed = tryParseStrict(configFile);
     if (!parsed.value) {
       add('FAIL', 'approval config', (parsed.error || 'unparsable') + ' at ' + configFile);
       return;
@@ -698,28 +826,44 @@ async function main() {
     }
   });
 
-  // 10. settings.extensions paths must exist; built-in exclusions are reported.
+  // 10. settings.extensions paths must be real, distinct extension entries. An empty string
+  //     or a bare "+" resolves to the agent directory itself, which used to be counted as a
+  //     valid loaded path: nothing is loaded there, the entry is simply dead weight.
   runCore(() => {
     const list = settings.extensions;
     if (!Array.isArray(list)) {
       add('WARN', 'extensions paths', 'settings.json has no extensions list');
       return;
     }
-    const missing = [];
+    const problems = [];
     const excluded = [];
     let loaded = 0;
     for (const entry of list) {
-      const text = String(entry || '');
+      const text = String(entry === undefined || entry === null ? '' : entry);
+      if (text.trim() === '') {
+        problems.push('an empty string entry (it resolves to the agent directory, not an extension)');
+        continue;
+      }
       if (text.startsWith('-')) {
         excluded.push(text.slice(1));
         continue;
       }
-      loaded += 1;
-      const target = text.replace(/^\+/, '').replace('{{HOME}}', home).replace('{{AGENT_DIR}}', agent);
+      const bare = text.replace(/^\+/, '');
+      const target = bare.replace('{{HOME}}', home).replace('{{AGENT_DIR}}', agent);
+      if (target.trim() === '') {
+        problems.push(JSON.stringify(text) + ' names no path (it resolves to the agent directory)');
+        continue;
+      }
       const resolved = path.resolve(agent, target.replace(/^~(?=\/|$)/, home));
-      if (!exists(resolved)) missing.push(text);
+      if (resolved === agent) {
+        problems.push(JSON.stringify(text) + ' resolves to the agent directory itself (' + agent
+          + '), which is not an extension entry point');
+        continue;
+      }
+      loaded += 1;
+      if (!exists(resolved)) problems.push(JSON.stringify(text) + ' does not exist (' + resolved + ')');
     }
-    if (missing.length > 0) add('FAIL', 'extensions paths', 'missing: ' + missing.join(', '));
+    if (problems.length > 0) add('FAIL', 'extensions paths', problems.join('; '));
     else {
       add('PASS', 'extensions paths', loaded + ' path(s) resolve'
         + (excluded.length > 0 ? '; excluded: ' + excluded.join(', ') : ''));
@@ -729,6 +873,10 @@ async function main() {
   // 11. Role files: agents/*.md are the files settings never lists but the subagent tool
   //     routes by name, so the `name:` line has to match the file name. A file renamed on
   //     disk but not inside its frontmatter silently stops being addressable.
+  //     `description` is required too: pi-subagents 0.83.0 skips a role outright when either
+  //     field is missing (`loadAgentsFromDefinitionFiles`, src/agents/agents.js:1915:
+  //     `if (!frontmatter.name || !frontmatter.description) continue;`), so a role file
+  //     without a description is invisible to the subagent tool instead of merely unlabeled.
   runCore(() => {
     const agentsDir = path.join(agent, 'agents');
     if (!exists(agentsDir)) {
@@ -755,9 +903,14 @@ async function main() {
       } else if (declared[0] !== expected) {
         problems.push(rel + ': name: ' + declared[0] + ' does not match the file name ' + expected);
       }
+      const description = fmRaw(body, 'description');
+      if (!description || description.trim() === '') {
+        problems.push(rel + ': no description: line, and pi-subagents skips a role that has none'
+          + ' (src/agents/agents.js:1915)');
+      }
     }
     if (problems.length > 0) add('FAIL', 'role files', problems.join('; '));
-    else add('PASS', 'role files', names.length + ' role file(s), every name: matches its file name');
+    else add('PASS', 'role files', names.length + ' role file(s), every name: matches its file name and every description: is set');
   });
 
   // 12. Magic Context: pinned thresholds in every config copy that exists.
@@ -791,23 +944,56 @@ async function main() {
 
   // 13. Vendor packages (memory module): vendor/node_modules is installed from
   //     vendor/package.json, so a declared dependency that is not on disk is a loader that
-  //     fails at startup (Magic Context is the one this deployment pins).
+  //     fails at startup (Magic Context is the one this deployment pins). The installed
+  //     version is cross-checked against BOTH the declared range and package-lock.json:
+  //     a hand-edited package.json (0.49.12 -> 0.48.0) used to pass because nothing read the
+  //     version at all, and a broken manifest was only a WARN.
   runMemory(() => {
-    const manifest = tryParse(path.join(agent, 'vendor', 'package.json'));
-    const declared = manifest.value && manifest.value.dependencies;
-    if (!declared || Object.keys(declared).length === 0) {
-      add('WARN', 'vendor packages', 'no dependencies declared in vendor/package.json (' + (manifest.error || 'empty') + ')');
+    const manifestFile = path.join(agent, 'vendor', 'package.json');
+    const manifest = tryParseStrict(manifestFile);
+    if (!manifest.value) {
+      add('FAIL', 'vendor packages', 'vendor/package.json is unusable: ' + (manifest.error || 'unparsable')
+        + ' at ' + manifestFile);
       return;
     }
+    const declared = manifest.value.dependencies;
+    if (!declared || typeof declared !== 'object' || Object.keys(declared).length === 0) {
+      add('FAIL', 'vendor packages', 'vendor/package.json declares no dependencies;'
+        + ' vendor/node_modules cannot be reproduced from it');
+      return;
+    }
+    const lockFile = path.join(agent, 'vendor', 'package-lock.json');
+    const lock = tryParseStrict(lockFile);
     const problems = [];
     const versions = [];
     for (const name of Object.keys(declared)) {
+      const range = String(declared[name]);
       const pkg = tryParse(path.join(agent, 'vendor', 'node_modules', name, 'package.json'));
-      if (!pkg.value) problems.push(name + ' is declared but not installed');
-      else versions.push(name + '@' + pkg.value.version);
+      if (!pkg.value) {
+        problems.push(name + ' is declared but not installed (' + range + ')');
+        continue;
+      }
+      const installed = String(pkg.value.version || '');
+      versions.push(name + '@' + (installed || 'no version field'));
+      const fit = satisfiesRange(installed, range);
+      if (fit.checked && !fit.ok) {
+        problems.push(name + ': installed ' + (installed || '(none)') + ' does not satisfy declared '
+          + range + ' (' + fit.why + ')');
+      }
+      if (!lock.value) {
+        problems.push('vendor/package-lock.json is unusable (' + (lock.error || 'unparsable')
+          + '), so the installed version cannot be cross-checked');
+        continue;
+      }
+      const entry = lock.value.packages && lock.value.packages['node_modules/' + name];
+      const locked = entry && entry.version;
+      if (locked === undefined) problems.push(name + ' has no entry in vendor/package-lock.json');
+      else if (String(locked) !== installed) {
+        problems.push(name + ': installed ' + (installed || '(none)') + ' but vendor/package-lock.json records ' + locked);
+      }
     }
     if (problems.length > 0) add('FAIL', 'vendor packages', problems.join('; '));
-    else add('PASS', 'vendor packages', versions.join(', '));
+    else add('PASS', 'vendor packages', versions.join(', ') + ' (declared range and lock file agree)');
   });
 
   // 14. Resident memory canary (memory module): the extension injects RESIDENT.md every
@@ -905,14 +1091,16 @@ async function main() {
         }
       }
       if (typeof embedding.endpoint === 'string' && !isLoopbackUrl(embedding.endpoint)) {
-        problems.push(path.basename(file) + ' embedding.endpoint is not loopback: ' + embedding.endpoint);
+        // Redacted: the endpoint may carry userinfo (user:password@host) and this output is
+        // printed and JSON-serialised, so the URL must never be echoed back verbatim.
+        problems.push(path.basename(file) + ' embedding.endpoint is not loopback: ' + redactUrl(embedding.endpoint));
       }
       const maxTokens = embedding.max_input_tokens;
       if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens <= 0)) {
         problems.push(path.basename(file) + ' embedding.max_input_tokens must be a positive integer');
       }
       if (!problems.some((problem) => problem.startsWith(path.basename(file)))) {
-        notes.push(embedding.model + ' @ ' + embedding.endpoint);
+        notes.push(embedding.model + ' @ ' + redactUrl(embedding.endpoint));
       }
     }
     if (problems.length > 0) add('FAIL', 'magic context embedding', problems.join('; '));
@@ -921,9 +1109,15 @@ async function main() {
 
   // 16. Local embedding unit (memory module): a config that names the right endpoint still
   //     degrades to keyword-only search when nothing is listening or the model answers with a
-  //     different dimension. One real request proves the unit is up; a missing service is a
-  //     WARN because it is often just stopped, and Pi keeps working without it.
-  //     Only the URL, the model name and the vector length are reported.
+  //     different dimension. One real request proves the unit is up.
+  //     Hard rules (they used to be "any non-empty array is fine"):
+  //       - a non-loopback endpoint is a FAIL *before* any request is sent: this script must not
+  //         ship an embedding prompt off the machine because a config was edited;
+  //       - the vector length must equal the model's published dimension (384 here), and every
+  //         entry must be a number, so a 1-element stub or 384 strings cannot pass;
+  //       - a missing vector is a FAIL, not a WARN.
+  //     A stopped unit stays a WARN: it is often just not running and Pi keeps working.
+  //     Only the redacted URL, the model name and the vector length are reported.
   await runMemoryAsync(async () => {
     const override = process.env.PI_DOCTOR_EMBEDDING_URL;
     let endpoint = 'http://127.0.0.1:19384/v1';
@@ -937,6 +1131,12 @@ async function main() {
       }
     }
     const url = override || endpoint.replace(/\/+$/, '') + '/embeddings';
+    const shown = redactUrl(url);
+    if (!isLoopbackUrl(url)) {
+      add('FAIL', 'local embedding', 'refusing to probe a non-loopback endpoint ' + shown
+        + ' (only 127.0.0.0/8, ::1 and localhost are allowed; no request was sent)');
+      return;
+    }
     let response;
     try {
       response = await fetch(url, {
@@ -946,13 +1146,13 @@ async function main() {
         signal: AbortSignal.timeout(5000),
       });
     } catch (error) {
-      add('WARN', 'local embedding', 'no answer from ' + url + ' ('
-        + (error && error.message ? error.message : String(error))
-        + '); the embedding unit may simply not be running');
+      const reason = redactUrlText(String(error && error.message ? error.message : error).split('\n')[0], url, shown);
+      add('WARN', 'local embedding', 'no answer from ' + shown + ' (' + reason + ')'
+        + '; the embedding unit may simply not be running');
       return;
     }
     if (!response.ok) {
-      add('WARN', 'local embedding', url + ' answered HTTP ' + response.status
+      add('WARN', 'local embedding', shown + ' answered HTTP ' + response.status
         + '; the unit is up but not ready (wrong model name or still loading)');
       return;
     }
@@ -963,11 +1163,30 @@ async function main() {
       payload = undefined;
     }
     const vector = payload && payload.data && payload.data[0] && payload.data[0].embedding;
-    if (Array.isArray(vector) && vector.length > 0) {
-      add('PASS', 'local embedding', model + ' @ ' + url + ' dimension=' + vector.length);
-    } else {
-      add('WARN', 'local embedding', url + ' answered without an embedding array; dimension unknown');
+    const expected = expectedEmbeddingDimension(model);
+    if (!Array.isArray(vector) || vector.length === 0) {
+      add('FAIL', 'local embedding', shown + ' answered without an embedding array'
+        + '; memory search would silently fall back to keywords');
+      return;
     }
+    const nonNumbers = vector.filter((value) => typeof value !== 'number' || !Number.isFinite(value));
+    if (nonNumbers.length > 0) {
+      add('FAIL', 'local embedding', shown + ' returned ' + vector.length + ' entries but '
+        + nonNumbers.length + ' are not finite numbers (first offender is a '
+        + typeof nonNumbers[0] + '); Magic Context needs a numeric vector');
+      return;
+    }
+    if (expected === undefined) {
+      add('WARN', 'local embedding', model + ' @ ' + shown + ' dimension=' + vector.length
+        + '; this model has no known dimension in the doctor, so it cannot be verified');
+      return;
+    }
+    if (vector.length !== expected) {
+      add('FAIL', 'local embedding', model + ' @ ' + shown + ' dimension=' + vector.length
+        + ' but the model publishes ' + expected + '; the vectors would not match the stored index');
+      return;
+    }
+    add('PASS', 'local embedding', model + ' @ ' + shown + ' dimension=' + vector.length + ' (as published)');
   });
 
   // 17. Magpie route (magpie module): models.json providers.magpie is where the judge and most
@@ -985,20 +1204,29 @@ async function main() {
     }
     const problems = [];
     if (!isLoopbackUrl(provider.baseUrl)) {
-      problems.push('providers.magpie.baseUrl is not a loopback http URL: ' + String(provider.baseUrl));
+      problems.push('providers.magpie.baseUrl is not a loopback http URL: ' + redactUrl(provider.baseUrl));
     }
     const models = Array.isArray(provider.models) ? provider.models.length : 0;
     if (models === 0) problems.push('providers.magpie declares no models');
     if (problems.length > 0) add('FAIL', 'magpie provider', problems.join('; '));
-    else add('PASS', 'magpie provider', provider.baseUrl + ', ' + models + ' model(s)');
+    else add('PASS', 'magpie provider', redactUrl(provider.baseUrl) + ', ' + models + ' model(s)');
   });
 
-  // 18. Web search routing: pi-web-access validates searchRouting while loading its
-  //     config and throws on an unknown value, so a bad entry breaks web_search.
+  // 18. Web search routing: pi-web-access validates web-search.json while loading its config
+  //     and throws on an unknown value, so a bad entry breaks web_search for that process.
   //     The allowed values come from the installed package's own source, not a guess.
+  //
+  //     Two hard rules proven from the installed source (pi-web-access@0.44.0,
+  //     gemini-search.ts:157-208, `getSearchConfig` / `normalizeSearchRouting`):
+  //       - the file is read with plain `JSON.parse` and must have an object root;
+  //       - `searchRouting` is normalised and validated on EVERY load. `searchProvider` and
+  //         `searchRouting.useCurrentModel` only affect which routing is *used*
+  //         (`getConfiguredSearchRouting`, gemini-search.ts:215) - they never skip validation,
+  //         so an illegal fallbackOn or an unknown provider is a load failure either way.
+  //         There is no "inert because searchProvider is set" bypass: that claim was wrong.
   runCore(() => {
     const configFile = path.join(agent, 'web-search.json');
-    const parsed = tryParse(configFile);
+    const parsed = tryParseStrict(configFile);
     if (!parsed.value) {
       // Pi parses this file while loading pi-web-access: an unparsable one takes web_search
       // down at load time, so it is a FAIL rather than a style note.
@@ -1010,15 +1238,11 @@ async function main() {
       add('PASS', 'web-search routing', 'no searchRouting block; pi-web-access defaults apply');
       return;
     }
-    // A searchProvider makes searchRouting inert: pi-web-access never reads it, so a bad
-    // routing value breaks nothing today. It breaks the moment the provider is unset, so it
-    // is still reported - as WARN, with that exact reason - instead of being skipped.
-    const inert = typeof config.searchProvider === 'string' && config.searchProvider !== '';
-    const status = inert ? 'WARN' : 'FAIL';
-    const note = inert
-      ? 'searchRouting is not parsed while searchProvider=' + config.searchProvider
-        + ' is set, but this config throws as soon as routing is used: '
-      : '';
+    if (!config.searchRouting || typeof config.searchRouting !== 'object' || Array.isArray(config.searchRouting)) {
+      add('FAIL', 'web-search routing', 'searchRouting must be an object (pi-web-access throws on load:'
+        + ' "searchRouting in <path> must be an object")');
+      return;
+    }
     const packageRoot = path.join(agent, 'npm', 'node_modules', 'pi-web-access');
     const pkg = tryParse(path.join(packageRoot, 'package.json'));
     if (!pkg.value) {
@@ -1041,46 +1265,58 @@ async function main() {
     const kinds = extract('VALID_ROUTING_KINDS');
     const providers = extract('RESOLVED_SEARCH_PROVIDERS');
     const version = pkg.value.version;
+    const context = typeof config.searchProvider === 'string' && config.searchProvider !== ''
+      ? ' (searchProvider=' + config.searchProvider + ' does not skip this validation)'
+      : '';
+
+    const useCurrentModel = config.searchRouting.useCurrentModel;
+    if (useCurrentModel !== undefined && typeof useCurrentModel !== 'boolean') {
+      add('FAIL', 'web-search useCurrentModel',
+        'must be a boolean (pi-web-access ' + version + ' throws on load: "searchRouting.useCurrentModel ...'
+        + ' must be a boolean")' + context);
+    } else if (useCurrentModel === undefined) {
+      add('PASS', 'web-search useCurrentModel', 'unset; it only affects provider eligibility, never validation');
+    } else {
+      add('PASS', 'web-search useCurrentModel', String(useCurrentModel));
+    }
 
     const fallbackOn = config.searchRouting.fallbackOn;
-    let fallbackOk = false;
     if (!Array.isArray(fallbackOn) || fallbackOn.length === 0) {
-      add(status, 'web-search fallbackOn',
-        note + 'must be a non-empty array (pi-web-access throws on load otherwise)');
+      add('FAIL', 'web-search fallbackOn',
+        'must be a non-empty array (pi-web-access throws on load otherwise)' + context);
     } else if (!kinds) {
       add('WARN', 'web-search fallbackOn', 'cannot read VALID_ROUTING_KINDS from pi-web-access ' + version + ' source');
     } else {
       const unknown = fallbackOn.filter((kind) => !kinds.includes(kind));
       if (unknown.length > 0) {
-        add(status, 'web-search fallbackOn', note + 'unsupported: ' + unknown.join(', ') + ' (pi-web-access ' + version
-          + ' only accepts ' + kinds.join(', ') + ')');
+        add('FAIL', 'web-search fallbackOn', 'unsupported: ' + unknown.join(', ') + ' (pi-web-access ' + version
+          + ' only accepts ' + kinds.join(', ') + ')' + context);
       } else {
-        fallbackOk = true;
         add('PASS', 'web-search fallbackOn', fallbackOn.join(', ') + ' (all valid in ' + version + ')');
       }
     }
 
     const routed = config.searchRouting.providers;
     if (!Array.isArray(routed) || routed.length === 0) {
-      add(status, 'web-search providers', note + 'must be a non-empty array');
-    } else if (!providers) {
+      add('FAIL', 'web-search providers', 'must be a non-empty array' + context);
+      return;
+    }
+    if (!providers) {
       add('WARN', 'web-search providers', 'cannot read RESOLVED_SEARCH_PROVIDERS from pi-web-access ' + version + ' source');
+      return;
+    }
+    const unknown = routed.filter((name) => !providers.includes(String(name).trim().toLowerCase()));
+    const duplicates = routed.filter((name, index) => routed.indexOf(name) !== index);
+    if (duplicates.length > 0) {
+      add('FAIL', 'web-search providers', 'duplicates rejected by pi-web-access: ' + [...new Set(duplicates)].join(', '));
+    } else if (unknown.length > 0) {
+      // An unknown provider throws (`normalizeResolvedProviderList`: "contains an invalid
+      // provider"), so this is a FAIL even though a newer release may add names: on the
+      // installed version web_search simply does not load.
+      add('FAIL', 'web-search providers', 'not in the ' + version + ' provider list: '
+        + unknown.join(', ') + ' (known: ' + providers.join(', ') + ')' + context);
     } else {
-      const unknown = routed.filter((name) => !providers.includes(name));
-      const duplicates = routed.filter((name, index) => routed.indexOf(name) !== index);
-      if (duplicates.length > 0) {
-        add('FAIL', 'web-search providers', 'duplicates rejected by pi-web-access: ' + [...new Set(duplicates)].join(', '));
-      } else if (unknown.length > 0) {
-        // An unknown provider is a WARN: a newer pi-web-access may add names the installed
-        // source does not list yet. The detail names both the offenders and the legal set.
-        add('WARN', 'web-search providers', note + 'not in the ' + version + ' provider list: '
-          + unknown.join(', ') + ' (known: ' + providers.join(', ') + ')');
-      } else if (inert && fallbackOk) {
-        add('PASS', 'web-search routing',
-          'searchProvider=' + config.searchProvider + ' is set; searchRouting is valid if it is ever used');
-      } else {
-        add('PASS', 'web-search providers', routed.join(' -> ') + ' (all known to ' + version + ')');
-      }
+      add('PASS', 'web-search providers', routed.join(' -> ') + ' (all known to ' + version + ')');
     }
   });
 
@@ -1133,13 +1369,17 @@ async function main() {
             // Loopback is decided by parsing the URL host, not by prefix matching the string:
             // http://localhost.example.invalid/ is a remote host that only *starts* with
             // "localhost", so a literal key stored there is a real leak.
-            if (isLoopbackUrl(base) || child.length <= 8) local += 1;
-            else {
+            // The value's LENGTH is never a signal: a four-character key is still a secret,
+            // and the old `child.length <= 8` shortcut let exactly that shape through.
+            if (isLoopbackUrl(base)) {
+              local += 1;
+            } else {
               const host = (() => {
                 try { return new URL(base).hostname || base; } catch { return base || 'no baseUrl'; }
               })();
-              problems.push(prefix + '.' + key + ' looks like a literal secret for non-loopback host '
-                + host + '; use a $VAR reference');
+              problems.push(prefix + '.' + key + ' is a literal secret for non-loopback host '
+                + host + ' (length ' + child.length + ' is not a signal: any literal is a leak);'
+                + ' use a $VAR reference');
             }
           }
         }

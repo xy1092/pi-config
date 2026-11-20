@@ -1,5 +1,24 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - 修独立复审 F4-F17：doctor 严格化、负例矩阵、文档与实验副本
+
+- 证据：同一份独立复审的其余 12 项（F4-F16）+ 收敛机制 F17；每条都以已装源码或实跑输出为准。关键源码位置：`pi-web-access@0.44.0` 的 `gemini-search.ts:157-208`（`JSON.parse` + 无条件 `normalizeSearchRouting`）、`pi-subagents@0.83.0` 的 `src/agents/agents.js:1915`（缺 name/description 的 yml 会被 `continue` 跳过）与 `src/extension/tool-activation.js:6/117`（`subagents_enable` 加载器）、`pi-compact-tools@0.16.6` 的 `extensions/compact-tools.ts:552`（`exclude.includes(row.toolName)` 精确匹配）、`nixos-rebuild-ng 26.05` 的 `nix.py:603/614` + `services.py:229`
+- 变更（F4）doctor 新增 `tryParseStrict`：`web-search.json` 与 `extensions/pi-approval/config.json` 改用 `JSON.parse`（尾逗号 = FAIL，不再按 JSONC 接受），且根值必须是对象（`[]` = FAIL）。改前两者都走 `parseJsonc` + 不看根类型
+- 变更（F5）`searchRouting` 改为**无条件校验**：非法 `fallbackOn`、未知/重复 provider、非布尔 `useCurrentModel` 一律 FAIL，`searchProvider` 不再降级成 WARN（旧逻辑建立在「设了 searchProvider 就变死配置」的错误假设上；已装源码里 `searchProviderConfigured` 只影响 `getConfiguredSearchRouting()`，不影响加载期校验）。新增 `web-search useCurrentModel` 检查项（24→28 项，只因 `--modules` 组合不同而变）。`docs/web-search-notes.md` 里那段「旁路」说明整段重写
+- 变更（F6）凭据检查删掉 `child.length <= 8` 的捷径：已装配置里只有一个字面 key（`models.json` 的 `providers.magpie`，loopback），所以本机仍 PASS；四字符假 key 配 `localhost.example.invalid` 现在会 FAIL，detail 里写明「length N is not a signal」
+- 变更（F7）embedding 探活收紧：非回环 URL **直接 FAIL 且不发请求**（连 probing 语句都不走到）；向量必须是数值且长度等于模型公称维数（`EMBEDDING_DIMENSIONS`：paraphrase-multilingual-MiniLM-L12-v2 / multilingual-e5-small 384、e5-base 768、e5-large 1024），1 维/384 个字符串/缺向量全部 FAIL（旧版全 PASS/WARN）；URL 的 userinfo 统一经 `redactUrl`/`redactUrlText` 脱敏（包括 `fetch` 把带凭据 URL 原文回显的报错），输出与 `--json` 都不再可能回显密码
+- 变更（F8）`vendor packages` 同时校验声明范围与 `vendor/package-lock.json`：手改已装版本为 0.48.0（锁文件记 0.49.12）现在 FAIL；manifest 解析失败/无 dependencies 也从 WARN 升为 FAIL
+- 变更（F9）`extensions paths` 校验空串、解析后等于 agent 目录本身、不存在三类；旧实现把空串当有效路径（`path.resolve(agent, '')` 就是 agent 目录）
+- 变更（F10）`role files` 新增 `description:` 必填（pi-subagents 缺它时**直接跳过该角色**，不是只少个标签）
+- 变更（F16）`compact-tools.json` 的 `custom_tools.exclude` 补 `subagents_enable`；`scripts/compact-tools-config.test.mjs` 同步断言这个名单并回查已装 pi-subagents 源码确实注册了这个名字
+- 变更（F11）`docs/pi-upgrade.md`：`restore <snapshot-id>` 的占位符会被 shell 当输入重定向，改成 `SNAP=$(restic ... --json | python3 ...)` + `restore "$SNAP"`；检查项旧名 `magic context package` 改为 `vendor packages`（连同 `grep` 一起改，否则什么也查不到）；Nix 回滚节根据 `nixos-rebuild-ng` 的实际实现重写 —— `--rollback` 只回上一代（`nix-env --rollback -p /nix/var/nix/profiles/system`；`test --rollback` 走上一代的 `system-<N>-link`），要指定任意代际用 `system-<N>-link/bin/switch-to-configuration test` 试跑、用 `nixos-rebuild switch --store-path "$(readlink -f .../system-<N>-link)"` 固定（`--store-path` 与 `--rollback` 互斥），并补上 `nh clean all` 默认 `-k 1 -K 0h` 会连 `system-<N>-link` 一起清掉的提醒（`nh clean all --help` 实测）
+- 变更（F14）`docs/mc-experiment-design.md`：400000 示例从 `"default"` 改成按模型分键（`default` 对所有模型生效，写到小窗口模型上会被 clamp 到 90%，实验组与对照组就没区别了；查找顺序见 `dist/index.js:22942/23047`）；闸门去掉「0 FAIL 与预期阈值 FAIL」的自相矛盾，统一为「实验组配置下仍 0 FAIL，任何 FAIL 都是配置写错」；`restic snapshot` → `restic snapshots`
+- 变更（F15）`docs/pi-knowledge-validation.md`：两条备份命令与一条还原命令补 `-r "$REPO"`（交互 shell 无 `RESTIC_REPOSITORY`，省略直接 Fatal）；「6 项全过之后」与「第 2、4 项可失败」的矛盾改成「必须验证的 6 项（1/3/5/6 必须过，2/4 记已知缺陷）」+ 「升级步骤（闸门通过之后）」
+- 变更（F12/F13，路径在 `~/.pi/agent` 之外，本轮已获授权写入）`exp-pdf-server.py` 的 422 阈值只统计 `page.get_text` 的页文本（排除 `<!-- Page N -->` 与表格 Markdown），422 文本带上计得数字；`exp-pdf.md` 换成实测数值表；`exp-magpie-mcp.md` 删掉未落盘的 31ms 说法
+- 变更（F17）负例矩阵：`scripts/pi-doctor.test.mjs` 31→48 条（新增 F4-F10 的 16 条 + F2 的 frame 边界 1 条），`extensions/resident-memory.test.mjs` 4→6 条，`scripts/compact-tools-config.test.mjs` 加 F16 断言。一次跑完全部负例的命令写进本文件与 `docs/pi-upgrade.md` 的「验收：一次跑完全部负例」一节
+- 验证：`node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs extensions/resident-memory.test.mjs` → 58/58；其余三份现有测试 26/26；`node scripts/pi-doctor.mjs` → 24 PASS / 4 WARN / 0 FAIL（28 项），`--json` 同计数，`--modules core` = 19/3/0（22 项）、`--modules memory` = 4/1/0（5 项）、`--modules magpie` = 1/0/0，三者相加 = 28。同一套新用例跑 HEAD 版 doctor → 24 条失败（F4 尾逗号旧为 PASS、F6 四字符 key 旧为 PASS、F7 一维向量旧为 PASS、F8 0.48.0 旧为 PASS、F8 坏 manifest 旧为 WARN、F9 空串旧为 PASS、F10 缺 description 旧为 PASS、F5 useCurrentModel 旧无此项）；HEAD 版 resident → 5 条失败（budget 1 仍产出 85 字符框架、`<!-- -->` 后的 frontmatter 留在正文、emoji 按 UTF-16 被整段丢弃）；PDF 阈值用真 pymupdf 造 198/260 字符两份 PDF 实测：同一份 198 字符页文本旧口径计 210（HTTP 200）、新口径计 198（HTTP 422），260 字符两份都是 200
+- 未做：F1-F3 在同一天的另一个提交（`fix(resident): …`）里；`nixos-rebuild` 的回滚链只做了源码与 `--help` 核对，没有真实切代际（需要 root，且本任务不授权重启服务）
+
 ## 2026-11-20 - 修独立复审 F1-F3：常驻记忆模块位置、预算边界与清洗
 
 - 证据：独立复审 15 项 BLOCKER 的 F1/F2/F3 三项，全部按已装源码复现。F1 用 `pi --list-models deepseek --no-session` 复现：`Error: Failed to load extension "/home/xy/.pi/agent/extensions/resident-memory-core.ts": Extension does not export a valid factory function`。Pi 1.5.2 的自动发现规则见 `docs/extensions.md:131-136`：只认 `extensions/*.ts`、`extensions/*/index.ts`、带 `pi.extensions` 清单的 `extensions/*/package.json`，顶层的辅助模块会在每次启动时被当成扩展加载
