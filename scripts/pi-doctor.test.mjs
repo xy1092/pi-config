@@ -2,12 +2,13 @@
 // bad value proves the check actually fails (FAIL where Pi would break, WARN where it only
 // degrades), so a green doctor cannot come from a check that never fires.
 //
-// Inventory - 45 cases. The BLOCKER matrix at the bottom is the reproducible form of the
-// independent review's items F4-F10; `node --test scripts/pi-doctor.test.mjs` is the single
-// command that re-runs every one of them.
+// Counts are deliberately absent: a hand-maintained total rotted every time a case was added.
+// `node scripts/pi-doc-numbers.mjs` executes this file and prints the number the docs quote.
+//
+// What the cases cover:
 //   baseline, no fixture (3)
 //     --json contract, healthy deployment, bad usage + `pi list` must not be invoked
-//   mutation expected to FAIL, exit 1 (29)
+//   mutation expected to FAIL, exit 1
 //     judge model drift, missing judge.headless, unparsable approval config,
 //     Magic Context threshold drift, resident agent model missing from models.json,
 //     unresolved placeholder, malformed toolBudget JSON, toolBudget null,
@@ -17,22 +18,20 @@
 //     vendor dependency declared but not installed, an invalid PI_RESIDENT_MEMORY_BUDGET,
 //     a role whose name: does not match its file name, a settings.extensions path that
 //     no longer exists, an unloadable resident-memory core module, a resident budget
-//     below the frame,
-//     F4 non-strict web-search.json (trailing comma) and non-object root (both files),
-//     F5 unknown search provider, illegal fallbackOn, illegal useCurrentModel,
-//     F6 a 4-character literal key on a non-loopback host,
-//     F7 a 1-entry vector, a vector of strings, a missing vector, a non-loopback probe,
-//     F8 an installed vendor version that disagrees with the lock file, a broken vendor
-//     manifest, a manifest with no dependencies,
-//     F9 an empty settings.extensions entry, an entry that resolves to the agent dir,
-//     F10 a role file without description:
-//   mutation expected to WARN only (4)
+//     below the frame
+//   mutation expected to WARN only
 //     unknown toolBudget tool name, oversized APPEND_SYSTEM.md, a stopped embedding unit,
 //     a credentialed loopback embedding URL (redacted, never echoed)
-//   positive/negative pairs (8)
+//   positive/negative pairs
 //     local embedding reports the live dimension; the resident canary separates empty
 //     (WARN) from disabled (PASS); truncation reports the omitted line count (PASS);
-//     a loopback literal key stays a placeholder; the F4-F9 controls that must still PASS
+//     a loopback literal key stays a placeholder; every control that must still PASS
+//   review matrices - one case per review item, named after the item
+//     F4-F10 from the first independent review (JSON strictness, provider lists, redaction,
+//     probe redirects, vendor ranges/lock file, extensions paths, role descriptions);
+//     C2/C4-C7 from the later rounds (same checks, the shapes that still leaked: a space
+//     inside userinfo, a query with no host, `>=9.0.0 <10.0.0` against an installed
+//     `0.49.12`, `description: |` with an empty block, `description:` plus an indented body)
 //   module selection (1)
 //     --modules core/memory/magpie run disjoint check sets that add up to the default run
 
@@ -849,6 +848,51 @@ test('C4: a malformed provider URL is redacted in every diagnostic, never echoed
   assert.equal(control.stdout.includes(fake), false, 'redaction does not depend on the key being literal');
 });
 
+test('C4: the magpie provider line never echoes a synthetic credential either', (t) => {
+  // The review named this item: `providers.magpie.baseUrl` itself reached --json, not just the
+  // credential diagnostic. Three shapes defeat every string-level strip: a space inside the
+  // userinfo (`alice hunter2@/v1`, which no `[^\s]*@` matches), a query with no host at all
+  // (`?token=...`, which has no authority for a query parser to find), and the triple-slash
+  // form. The provider line prints a URL on both its PASS and its FAIL path, so both are asked.
+  const dir = fixture(t);
+  const fake = 'synth' + 'omatic' + '-key-4711';
+  const models = path.join(dir, 'models.json');
+  const config = JSON.parse(fs.readFileSync(models, 'utf8'));
+  const provider = config.providers.magpie;
+  provider.apiKey = '$HOME';
+  const providerEntry = (result) => result.report.results.find((item) => item.label === 'magpie provider');
+
+  for (const baseUrl of [
+    'alice ' + fake + '@',
+    'alice ' + fake + '@/v1',
+    '?token=' + fake,
+    'http:///v1?token=' + fake,
+    '/v1?api_key=' + fake,
+  ]) {
+    provider.baseUrl = baseUrl;
+    fs.writeFileSync(models, JSON.stringify(config, null, 2));
+    const result = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+    const entry = providerEntry(result);
+    assert.equal(entry.status, 'FAIL', 'a non-loopback baseUrl is a FAIL: ' + JSON.stringify(baseUrl));
+    assert.match(entry.detail, /not a loopback http URL/);
+    assert.equal(result.stdout.includes(fake), false,
+      'the magpie provider item must not echo the credential for ' + JSON.stringify(baseUrl));
+    assert.equal(entry.detail.includes(fake), false, 'the detail must not echo it: ' + entry.detail);
+    assert.equal(result.status, 1);
+  }
+
+  // The PASS path prints the URL too: userinfo is dropped and a secret-shaped query value is
+  // replaced, so a loopback endpoint can be reported without its credential.
+  provider.baseUrl = 'http://alice:' + fake + '@127.0.0.1:3425/v1?token=' + fake;
+  fs.writeFileSync(models, JSON.stringify(config, null, 2));
+  const loopback = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+  const passed = providerEntry(loopback);
+  assert.equal(passed.status, 'PASS', 'the endpoint is loopback, so it passes: ' + passed.detail);
+  assert.equal(loopback.stdout.includes(fake), false, 'the PASS line must be redacted too');
+  assert.match(passed.detail, /token=%3Credacted%3E/);
+  assert.equal(loopback.status, 0);
+});
+
 test('C5: a 3xx from the embedding unit fails and is not followed anywhere', async (t) => {
   // Two stubs: the doctor's endpoint (loopback) answers 307, and the redirect target is
   // 0.0.0.0 - not loopback for the doctor, but a host this machine really does reach, so a
@@ -902,7 +946,7 @@ test('C5: a 3xx from the embedding unit fails and is not followed anywhere', asy
   assert.equal(statusOf(ok.report, 'local embedding'), 'PASS');
 });
 
-test('C6: a declared vendor range that is not semver fails', (t) => {
+test('C6: a declared range the installed version does not satisfy fails', (t) => {
   const dir = fixture(t);
   fakeVendor(dir, { installed: '0.49.12' });
   const manifest = path.join(dir, 'vendor/package.json');
@@ -912,54 +956,106 @@ test('C6: a declared vendor range that is not semver fails', (t) => {
     return { result, entry: result.report.results.find((item) => item.label === 'vendor packages') };
   };
 
-  // The review's case: a range npm cannot parse used to PASS because parseVersion() returned
-  // undefined and satisfiesRange() answered checked:false ("unverified" was treated as fine).
+  // The review's case: the installed 0.49.12 against `>=9.0.0 <10.0.0` is false for npm's own
+  // semver.satisfies, and the doctor used to answer PASS ("comparison not supported").
+  const mismatch = declared('>=9.0.0 <10.0.0');
+  assert.equal(mismatch.entry.status, 'FAIL', '0.49.12 does not satisfy >=9.0.0 <10.0.0');
+  assert.match(mismatch.entry.detail, /does not satisfy declared >=9\.0\.0 <10\.0\.0/);
+  assert.match(mismatch.entry.detail, /semver\.satisfies is false/);
+  assert.equal(mismatch.result.status, 1);
+
+  // Same class, ranges npm cannot parse at all: FAIL with the syntax message, never
+  // "unverified" treated as fine.
   const bad = declared('not-a-valid-range');
   assert.equal(bad.entry.status, 'FAIL');
   assert.match(bad.entry.detail, /declared range "not-a-valid-range" is not a valid semver range/);
   assert.equal(bad.result.status, 1);
 
-  // Same class, other shapes: npm's own parser rejects all three.
   for (const range of ['latest', '1.2.3.4', '>=x.y.z']) {
     const entry = declared(range).entry;
     assert.equal(entry.status, 'FAIL', JSON.stringify(range) + ' is not a semver range');
     assert.match(entry.detail, /not a valid semver range|is empty/);
   }
 
-  // Control 1: the range recorded in the lock file still passes.
-  const ok = declared('^0.49.12');
-  assert.equal(ok.entry.status, 'PASS');
-  assert.match(ok.entry.detail, /pi-magic-context@0\.49\.12/);
-
-  // Control 2: a valid range this checker cannot compare is reported as uncompared, not as a
-  // failure and not silently as a comparison. `0.49` is valid semver (>=0.49.0 <0.50.0).
-  for (const range of ['>=0.49.0 <0.50.0', '0.49']) {
-    const unsupported = declared(range);
-    assert.equal(unsupported.entry.status, 'PASS', JSON.stringify(range) + ' is valid semver');
-    assert.match(unsupported.entry.detail, /comparison not supported/);
+  // Control: the range in the lock file, and two range shapes 0.49.12 really is inside, still
+  // PASS - the FAIL above comes from the version, not from the range being unusual.
+  for (const range of ['^0.49.12', '>=0.49.0 <0.50.0', '0.49']) {
+    const ok = declared(range);
+    assert.equal(ok.entry.status, 'PASS', JSON.stringify(range) + ' contains 0.49.12');
+    assert.match(ok.entry.detail, /pi-magic-context@0\.49\.12/);
+    assert.match(ok.entry.detail, /declared range and lock file agree/);
+    assert.doesNotMatch(ok.entry.detail, /comparison not supported/);
   }
 });
 
-test('C7: a role description that is empty or only quotes fails', (t) => {
+test('C6: without the semver package an uncomparable range fails closed', (t) => {
+  // loadSemver() resolves npm/node_modules/semver; without it the checker falls back to its
+  // four supported forms. `>=9.0.0 <10.0.0` is not one of them, and "this checker cannot read
+  // it" must be a FAIL (the operator has to see the mismatch), never a PASS.
+  const dir = fixture(t);
+  fakeVendor(dir, { installed: '0.49.12' });
+  fs.unlinkSync(path.join(dir, 'npm'));
+  fs.writeFileSync(path.join(dir, 'vendor', 'package.json'),
+    JSON.stringify({ dependencies: { '@cortexkit/pi-magic-context': '>=9.0.0 <10.0.0' } }));
+
+  const result = run(['--json', '--agent-dir', dir, '--modules', 'memory']);
+  const entry = result.report.results.find((item) => item.label === 'vendor packages');
+  assert.equal(entry.status, 'FAIL', 'an unreadable range must not be reported as fine');
+  assert.match(entry.detail, /is not a valid semver range/);
+  assert.equal(result.status, 1);
+});
+
+test('C7: the role verdict follows the loader for every description shape', (t) => {
   const dir = fixture(t);
   const file = path.join(dir, 'agents/reviewer.md');
   const original = fs.readFileSync(file, 'utf8');
-  assert.match(original, /^description: .+$/m, 'the fixture role must have a description to replace');
-
-  // fmRaw() returns the text after `description:`; `""` is truthy as a string, so the old
-  // `!description` test passed while pi-subagents saw an empty value and skipped the role.
-  for (const value of ['""', "''", '"   "', ' ']) {
-    fs.writeFileSync(file, original.replace(/^description: .*$/m, 'description: ' + value));
+  const lines = original.split('\n');
+  const descLine = lines.findIndex((line) => line.startsWith('description:'));
+  assert.ok(descLine >= 0, 'the fixture role must have a description to replace');
+  const roleWith = (replacement) => {
+    fs.writeFileSync(file,
+      [...lines.slice(0, descLine), ...replacement, ...lines.slice(descLine + 1)].join('\n'));
     const result = run(['--json', '--agent-dir', dir]);
-    const entry = result.report.results.find((item) => item.label === 'role files');
-    assert.equal(entry.status, 'FAIL', 'description ' + JSON.stringify(value) + ' must not pass');
-    assert.match(entry.detail, /empty after trim/);
+    return { result, entry: result.report.results.find((item) => item.label === 'role files') };
+  };
+
+  // The loader (pi-subagents parseFrontmatter) resolves every one of these to "" and skips the
+  // role, so the doctor must FAIL on them. `description: |` with an empty block was the review's
+  // case: the old raw-line check saw the `|` and called it a description. `""` is two truthy
+  // characters to that check and an empty string to the loader.
+  for (const replacement of [
+    ['description: |'],
+    ['description: |-'],
+    ['description: '],
+    ['description: ""'],
+    ["description: ''"],
+    ['description: |', 'model: magpie/auto/deepseek-v4.1-flash'],
+  ]) {
+    const { result, entry } = roleWith(replacement);
+    assert.equal(entry.status, 'FAIL', JSON.stringify(replacement) + ' is empty to the loader');
+    assert.match(entry.detail, /reads as empty/);
     assert.match(entry.detail, /agents\.js:1915/);
     assert.equal(result.status, 1);
   }
 
+  // The other direction the review found: `description:` plus an indented body IS a real
+  // description to the loader, and the doctor used to report FAIL on it.
+  for (const replacement of [
+    ['description:', '  独立验收：核对声明与真实证据'],
+    ['description: >', '  折行说明'],
+    ['description: |', '  第一行', '  第二行'],
+  ]) {
+    const { entry } = roleWith(replacement);
+    assert.equal(entry.status, 'PASS', JSON.stringify(replacement) + ' is a description to the loader');
+  }
+
+  // Spaces are truthy to the loader, so the role loads - but a description made of spaces
+  // names nothing. WARN, the same line the loader's own truthiness test draws.
+  const spaces = roleWith(['description: "   "']);
+  assert.equal(spaces.entry.status, 'WARN');
+  assert.match(spaces.entry.detail, /whitespace only/);
+
   // Control: the shipped description still passes.
   fs.writeFileSync(file, original);
-  const ok = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(ok.report, 'role files'), 'PASS');
+  assert.equal(statusOf(run(['--json', '--agent-dir', dir]).report, 'role files'), 'PASS');
 });

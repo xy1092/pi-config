@@ -46,6 +46,9 @@ const DEFAULT_TEST_FILES = [
   'scripts/magic-context-home.test.mjs',
   'scripts/magic-context-overflow.test.mjs',
   'extensions/pi-approval/approval.test.mjs',
+  // The docs' own bash fences and the rollback block: a documented command that cannot be
+  // pasted is a bug in the docs, and three reviews in a row found one.
+  'scripts/docs-commands.test.mjs',
 ];
 // Hard stop for the recursion described above: a second nest level is always a bug, never work.
 if (Number(process.env.PI_DOC_NUMBERS_DEPTH || 0) >= 2) {
