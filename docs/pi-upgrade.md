@@ -16,19 +16,31 @@ node scripts/pi-doctor.mjs --modules memory | tail -1
 
 ## 验收：一次跑完全部负例
 
-doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令：
+doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里就这 6 个 `*.test.mjs`）：
 
 ```bash
-cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs extensions/resident-memory.test.mjs
+cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs \
+  extensions/resident-memory.test.mjs scripts/magic-context-home.test.mjs \
+  scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs
 ```
 
-它覆盖的内容：
+文档里“多少项、多少条”这类数字一律不手写：`node scripts/pi-doc-numbers.mjs` 会把 doctor 四种模式的
+检查项数（及 PASS/WARN/FAIL）与每个测试文件的实跑用例数打印出来，下面的表就是它的输出。
+改了检查项或用例就重跑它，而不是改这里的数字。
 
-| 文件 | 覆盖的检查 | 负例来源 |
-|---|---|---|
-| `scripts/pi-doctor.test.mjs` | doctor 全部 24–25 项 | 基线 3 条 + 逐项变异 32 条（含 F4–F10 的 BLOCKER 矩阵） |
-| `extensions/resident-memory.test.mjs` | 常驻记忆的清洗/预算/截断/IO | F2（budget=1/3、emoji 码点）、F3（注释与 frontmatter 交错） |
-| `scripts/compact-tools-config.test.mjs` | `compact-tools.json` 的真实解析 + 真 Pi 加载 | F16（`subagents_enable` 必须在排除名单里） |
+| 文件 | 用例数 | 覆盖的检查 | 负例来源 |
+|---|---|---|---|
+| `scripts/pi-doctor.test.mjs` | 53 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10 与 C2/C4–C7 的 BLOCKER 矩阵 |
+| `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗/预算/截断/IO | F2（budget=1/3、emoji 码点）、F3（注释与 frontmatter 交错）、C1（budget=86/109、空 frontmatter） |
+| `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析 + 真 Pi 加载 | F16（`subagents_enable` 必须在排除名单里） |
+| `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
+| `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
+| `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
+| **合计** | **91** | | |
+
+doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
+`--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
+（同一个脚本的输出，能相互对账）。
 
 退回旧代码时这些用例会红（例如 F7 的 `local embedding` 在旧版只报 WARN，负例会得到 `'WARN' !== 'FAIL'`），所以“绿”不是空转。
 
@@ -112,10 +124,20 @@ node scripts/pi-doctor.mjs          # 期望 0 FAIL
 REPO=/run/media/xy/shandisk/restic-nixos
 ~/.pi/agent/scripts/backup-restic.sh --ready          # 介质与仓库可用才继续
 restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade
-restic -r "$REPO" snapshots --tag pre-upgrade --latest 1   # 备份与查询必须用同一个标签
+# 查询：--latest 是「每个 host+paths 分组各取最新 N 条」，不是全局最新一条
+# （restic 0.18.1 自己的 `snapshots --help`：`--latest n  only show the last n snapshots
+# for each host and path`）。所以必须连 --path 一起用，把分组收敛到这一次备份：
+restic -r "$REPO" snapshots --group-by host,paths --tag pre-upgrade \
+  --path /home/xy/.pi/agent --path /home/xy/.config/cortexkit --latest 1
 ```
 
-标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里，`--latest 1` 取最近一次就够。
+标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
+
+`--latest 1` 单独用会返回**多条**：restic 默认按 host+paths 分组，`/home/xy/.pi/agent` 与
+`~/magic-context-storage`、`~/.pi/knowledge` 这些路径各成一组，每组都给你一条。实测
+（本地临时仓库，两个不同路径各备份一次）：`restic snapshots --latest 1 --json` 返回两
+条，`--group-by host,paths` 则把两组分开打印成 `snapshots for (host [nixos], paths
+[...])`。所以“取最新那条”只能从**筛选后的单组**里取，或者先列表看 ID。
 
 **日常备份不含 Magic Context 回滚所需的两处**：`scripts/backup-restic.sh` 用 `--exclude="$HOME/.pi/agent/vendor"` 把 MC 包本体（含 `pi-magic-context`）排除了，`~/.config/cortexkit` 也不在它列举的备份路径里（只备份了 `.config/{niri,clavis,magpie,fish,kitty,fcitx5,herdr}`）。因此 MC 的回滚是两段：`magic-context-storage/` 从 Restic 恢复；包版本与配置靠 git（`extensions/`、`magic-context-config/cortexkit/magic-context.jsonc`、`settings.json` 的 `packages` 条目）或升级前的手工快照。升级前把线上配置同步回仓库副本，这样 git 里才有可回滚的那份：
 
@@ -127,15 +149,25 @@ git -C ~/.pi/agent status        # 两处副本一致后再升级
 回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
 
 ```bash
+set -euo pipefail                      # 任何一步失败就停，下面的替换不会带着半成品执行
 REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；交互 shell 里没有 $RESTIC_REPOSITORY
-# 快照 id 存进变量：写成 restore <snapshot-id> 会被 shell 当成输入重定向
-SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --latest 1 --json \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["short_id"])')
+# 选 ID：先按标签+路径筛选再取，分组唯一时才允许继续（--latest 1 是每组一条）
+#    注意 --json 与 --group-by 不能同时用：0.18.1 带 --group-by 时输出的是
+#    [{group_key, snapshots:[...]}] 分组结构，不是快照数组。--path 已经把分组收敛到一组了。
+SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade \
+  --path /home/xy/.pi/agent --path /home/xy/.config/cortexkit --latest 1 --json \
+  | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==1, rows; print(rows[0]["short_id"])')
 echo "$SNAP"
+# 复核这条快照自己的 tags 与 paths（不是根据分组名猜的；0.18.1 里查单条是 snapshots ID，
+# 没有 `snapshot` 这个子命令）
+restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-upgrade'
+restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/agent'
 restic -r "$REPO" restore "$SNAP" --target /tmp/restore
 ls /tmp/restore/home/xy/.pi/agent
 cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
 ```
+
+`$SNAP` 是变量，不是占位符：写成 `restore 快照的短 ID` 一类的尖括号占位会被 shell 当成输入重定向。
 
 ## Nix 代际
 
@@ -146,30 +178,55 @@ nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | 
 
 两点前提：`nix-env --list-generations --profile /nix/var/nix/profiles/system` 不加 `sudo` 会因 `system.lock` 权限被拒；本机没有 `home-manager` CLI（HM 只作为 flake 里的 NixOS 模块引入），所以 HM 代际只能读 `~/.local/state/nix/profiles/home-manager-N-link` 这些链接，不要照抄 `home-manager generations`。
 
-系统回滚分两种：回上一代用 `--rollback`；跳到更早的某一代用那一代自己的 `system-<N>-link`。本机的 `nixos-rebuild` 是 **nixos-rebuild-ng 26.05**（`readlink -f "$(command -v nixos-rebuild)"` → `/nix/store/bfmy3lkvwjd00pspa874jn4s7sbizv2d-nixos-rebuild-ng-26.05/bin/nixos-rebuild`），下面的行为都是从它的 help 与 Python 源码核过的，不是按旧版 nixos-rebuild 的印象写的。
+系统回滚分两种：回上一代用 `--rollback`；跳到更早的某一代用那一代自己的 `system-编号-link`（把“编号”换成代际号）。本机的 `nixos-rebuild` 是 **nixos-rebuild-ng 26.05**（`readlink -f "$(command -v nixos-rebuild)"` → `/nix/store/bfmy3lkvwjd00pspa874jn4s7sbizv2d-nixos-rebuild-ng-26.05/bin/nixos-rebuild`），下面的行为都是从它的 help 与 Python 源码核过的，不是按旧版 nixos-rebuild 的印象写的。
 
-**回上一代（只能回一代）**
+**回上一代（`--rollback`）**
 
 ```bash
 sudo nixos-rebuild list-generations | tail -5        # 先看清当前是第几代
+ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3   # 当前是不是最高代
 sudo nixos-rebuild test --rollback      # 第一步只试：切当前系统，不写 boot 默认项
 # 复核：pi --version、node ~/.pi/agent/scripts/pi-doctor.mjs、关键服务
 sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
 ```
 
-`--rollback` 的定义就是“上一代”：help 原文 `roll back to the previous configuration. (The previous configuration is defined as the one before the "current" generation ...)`；实现上 `switch --rollback` 是 `nix-env --rollback -p /nix/var/nix/profiles/system`（`nix.py:603`），`test --rollback` 是直接取上一代的 `/nix/var/nix/profiles/system-<N>-link`（`nix.py:614` 的 `rollback_temporary_profile`，不动 profile）。它不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。
+`--rollback` 不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。但**两条动作选的不是同一代**，
+这一点按已装源码实测过（验证脚本 `/home/xy/tmp/akis-pi-review/exp-nix-rollback.py` 用已装 `nix.py` 的原函数，
+输出存在同目录的 `exp-nix-rollback.log`（不在仓库里，见该文件头部的复跑命令））：
+
+- `switch|boot --rollback` 走 `nix-env --rollback -p /nix/var/nix/profiles/system`
+  （`nix.py:603` 的 `rollback()`），这是 profile 语义下的**上一代**；
+- `test|build --rollback` 走 `rollback_temporary_profile`（`nix.py:614`，`services.py:137`）：
+  它遍历 `get_generations_from_nix_env` 的**升序**列表（`nix.py:487-490` 按 id 排序），
+  把每个非当前代际依次赋给 `previous_gen_id` 且不 break，所以最后选中的是
+  **非当前代际里 id 最大的那一代**（`system-<那个 id>-link`），不动 profile。
+
+由此得到两个实际结论（代际列表用固定数据喂给原函数，不依赖 root）：
+
+| 代际布局（* = 当前） | `test --rollback` 选中 | 是不是“上一代” |
+|---|---|---|
+| 1, 2, 3* | `system-2-link` | 是 |
+| 1, 2*, 3, 4 | `system-4-link` | **不是**：跳到了比当前还新的 4 |
+| 7*（只有一代） | 报 `could not find previous generation` | — |
+
+所以：**回滚前先确认当前就是最高代际**（上一行 `ls -l` 检查）；若之前已经回滚过、
+存在比当前更新的代际，`test --rollback` 会把你送到那一代，而不是 N-1。
+这种情况下不要靠 `--rollback`，直接用下面的 `$GEN` 写法显式指定。
 
 **跳到任意一代（不是上一代）**
 
-`--rollback` 没有“回第 N 代”的参数，也不能写成 `--rollback <N>`；要指定代际就用那一代对应的链接：
+`--rollback` 没有“回第 N 代”的参数，也不能写成 `--rollback 188`；要指定代际就用那一代对应的链接：
 
 ```bash
-ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'   # 代际列表：system-<N>-link → /nix/store/...
+ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'   # 代际列表（每行是 system-编号-link → /nix/store/...）
+GEN=188         # 示例：本机当前是 188（system -> system-188-link），换成你要回到的那一代编号
 # 1. 只试：直接激活那一代自己的 switch-to-configuration，不动 profile（与 test --rollback 同一机制）
-sudo /nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration test
+sudo "/nix/var/nix/profiles/system-$GEN-link/bin/switch-to-configuration" test
 # 2. 验收通过后再把它固定成新的系统代际（新建一代，指向旧系统）
-sudo nixos-rebuild switch --store-path "$(readlink -f /nix/var/nix/profiles/system-<N>-link)"
+sudo nixos-rebuild switch --store-path "$(readlink -f "/nix/var/nix/profiles/system-$GEN-link")"
 ```
+
+`$GEN` 是变量：写成带尖括号的占位符会被 shell 当成输入重定向，命令直接不执行。
 
 第 2 步是 `nixos-rebuild-ng` 支持的路径：`switch --store-path X` 会先 `nix-env -p /nix/var/nix/profiles/system --set X` 再激活（`services.py:230` 的 `nix.set_profile` + `nix.py:634` 的 `set_profile`），所以它会成为一代真正的回退点。注意 `--store-path` 与 `--rollback` 互斥（`__init__.py:303` 直接报 `--store-path and --rollback are mutually exclusive`），不要两个一起写。
 
@@ -178,13 +235,15 @@ sudo nixos-rebuild switch --store-path "$(readlink -f /nix/var/nix/profiles/syst
 home-manager 回滚要切换 profile 再跑该代际的 activate（只切链接不会激活）：
 
 ```bash
-nix-env --switch-generation <N> --profile ~/.local/state/nix/profiles/home-manager
+nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | tail -5  # 先看编号
+GEN=42          # 示例：换成你要回到的 HM 代际编号
+nix-env --switch-generation "$GEN" --profile ~/.local/state/nix/profiles/home-manager
 ~/.local/state/nix/profiles/home-manager/activate
 ```
 
-**`nh clean` 会吃掉回滚余地**：本机用 `nh clean all` 清代际，默认 `-k 1`（每个 profile 只留 1 代）、`-K 0h`，跑完就只剩当前代际，`--rollback` 与 `system-<N>-link` 同时失效（旧代际的 store path 会被 gc）。要给回滚留余地就用 `nh clean all -k 5 -K 30d`，或在升级验收通过前先不清理。
+**`nh clean` 会吃掉回滚余地**：本机用 `nh clean all` 清代际，默认 `-k 1`（每个 profile 只留 1 代）、`-K 0h`，跑完就只剩当前代际，`--rollback` 与那一代的 `system-编号-link` 同时失效（旧代际的 store path 会被 gc）。要给回滚留余地就用 `nh clean all -k 5 -K 30d`，或在升级验收通过前先不清理。
 
-清理前后都看一眼 `ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'`：被清掉的代际，`system-<N>-link` 就不存在了，上面的「跳到任意一代」也没得跳。
+清理前后都看一眼 `ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'`：被清掉的代际，那一代的 `system-编号-link` 就不存在了，上面的「跳到任意一代」也没得跳。
 
 切换后用 `which pi`、`pi --version`、`node ~/.pi/agent/scripts/pi-doctor.mjs` 复核二进制路径和版本，不要只看 `pi --version`：PATH 可能仍指向旧包装器 `~/.local/bin/pi`。
 

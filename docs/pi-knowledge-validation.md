@@ -50,8 +50,12 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 1. 生产库快照：`restic -r "$REPO" backup ~/.pi/knowledge --tag pre-knowledge-upgrade`。
    **注意**：`scripts/backup-restic.sh` 只包含 `~/.pi/agent`（且排除 npm/vendor/tmp），
    不含 `~/.pi/knowledge`，所以不能指望日常备份把它带上。
-   备份完用 `restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --latest 1` 确认真的
-   落了盘（`--tag` 是精确匹配，不要给标签拼日期）。
+   备份完用 `restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --path /home/xy/.pi/knowledge`
+   确认真的落了盘（`--tag` 是精确匹配，不要给标签拼日期）。
+   必须带 `--path`：`--latest 1` 是「每个 host+paths 分组各取最新一条」而不是全局最新
+   （restic 0.18.1 的 `snapshots --help`：`--latest n  only show the last n snapshots for
+   each host and path`），只写 `--latest 1` 会把 `/home/xy/.pi/agent` 等其它路径的最新快照
+   也列出来，看到一条新快照不代表这次的 `~/.pi/knowledge` 被备份了。
 2. Node 版本与 `better-sqlite3` 原生绑定兼容（本机 Node v24.21.0；0.12.0 自带
    `node_modules/better-sqlite3`，新版本要重新编译或换预编译包）
 3. 采样一份"已知答案"的语料：取 3 个真实项目的 README/代码各一份，记录期望命中的
@@ -127,16 +131,35 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 
 ```bash
 cd ~/.pi/agent
+set -euo pipefail        # 任何一步失败就停：下面的替换不会在“半成品”上执行
 REPO=/run/media/xy/shandisk/restic-nixos
-SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --latest 1 --json \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["short_id"])')
-git checkout -- settings.json        # 回到 0.12.0
+# 1. 选 ID：先按标签+路径筛选到唯一一组再取（--latest 1 是每组一条，不是全局最新一条）
+#    这里不能再加 --group-by：0.18.1 的 --json 配 --group-by 输出的是分组结构
+#    [{group_key, snapshots:[…]}]，`--path` 已经把分组收敛到唯一一组了。
+SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade \
+  --path /home/xy/.pi/knowledge --latest 1 --json \
+  | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==1, rows; print(rows[0]["short_id"])')
+echo "$SNAP"
+# 2. 复核这条快照自己的标签与路径（不根据分组名猜；查单条是 `snapshots ID`）
+restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-knowledge-upgrade'
+restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/knowledge'
+# 3. 先还原到临时目录
 restic -r "$REPO" restore "$SNAP" --target /tmp/restore
-rm -rf ~/.pi/knowledge && mv /tmp/restore/home/xy/.pi/knowledge ~/.pi/knowledge
-# 重启 Pi
+# 4. 校验成功才动生产目录：目录非空 + 是一个 SQLite 文件（本机没有 sqlite3 二进制，直接看文件头）
+restored=/tmp/restore/home/xy/.pi/knowledge
+test -d "$restored" && test -s "$restored/knowledge.db"
+head -c 15 "$restored/knowledge.db" | grep -q 'SQLite format 3'
+# 5. 四步校验都过了才替换：旧库先挪开（比直接删多一条退路）
+mv ~/.pi/knowledge ~/.pi/knowledge.pre-restore && mv "$restored" ~/.pi/knowledge
+git checkout -- settings.json        # 回到 0.12.0
+# 重启 Pi；确认新的 ~/.pi/knowledge 能搜到已知关键词后再删 ~/.pi/knowledge.pre-restore
 ```
 
-`$SNAP` 是变量，不是占位符：写成 `restore <snapshot-id>` 会被 shell 当成输入重定向。
+旧版这段是 `rm -rf ~/.pi/knowledge && mv ...`：restore 失败、`$SNAP` 为空或还原出来的是
+空目录时，`rm -rf` 先把生产库删了才轮到 `mv` 失败，旧库同时消失。现在删/移都在
+`set -e` + 四道 `test` 之后，且用 `mv` 把旧库留成 `~/.pi/knowledge.pre-restore`。
+
+`$SNAP` 是变量，不是占位符：写成带尖括号的 `restore` 占位会被 shell 当成输入重定向。
 先 `--target /tmp/restore` 核对，再动 `~/.pi/knowledge`。
 
 ## 闸门

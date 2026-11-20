@@ -38,15 +38,24 @@ serply, valyu, bocha, xcrawl, baizhi, zai, keenable, ceramic, deepseek, linkup�
 `must not contain duplicates`），不是静默忽略。doctor 对未知 provider 直接报 FAIL：
 新版本可能新增名字，但那属于升级后重新取值的事；在**已装**的 0.44.0 上它就是加载即坏。
 
+校验顺序也是源码写定的（`normalizeResolvedProviderList`，`gemini-search.ts:225-241`）：
+每个元素**先看类型**（非字符串归一成 `""`，随后按非法 provider 抛错），**再** `trim().toLowerCase()`
+后比对名单与已见过的名字。所以 `["exa", " ExA "]` 是重复（同一个 provider 写了两遍），
+`[["exa"]]` 是类型错（旧 doctor 用 `String(["exa"]) === "exa"` 把它放过了）。空串与纯空白同理。
+doctor 现在按同一顺序逐项校验，报第一个错而不是笼统地说“名单不对”。
+
 ## `searchProvider` / `useCurrentModel` 不构成旁路
 
-这一点曾被写错（说「设了 `searchProvider` 后 `searchRouting` 变死配置，所以非法值只算 WARN」）。
+这一点曾被写错（说「设了 `searchProvider` 后 `searchRouting` 变成死配置，所以非法值只算 WARN」）。
 0.44.0 的实际代码（`npm/node_modules/pi-web-access/gemini-search.ts`）是：
 
-- `getSearchConfig()`（`gemini-search.ts:135`）读文件后**先** `normalizeSearchRouting(raw.searchRouting)`
-  （`:165`），再决定 `searchProvider` 用哪个值；`normalizeSearchRouting`（`:185`）对
-  `fallbackOn`（`:196-202`）、`providers`（`:190` → `normalizeResolvedProviderList`）与
-  `useCurrentModel`（`:191-193`）的每个非法值**直接 `throw`**；
+- `getSearchConfig()`（`gemini-search.ts:135`）读文件后按源码顺序执行：
+  `:164` 先 `normalizeSearchProviderSelection(raw.searchProvider ?? raw.provider, …)`，
+  `:165` 才做 `normalizeSearchRouting(raw.searchRouting)`。两行互不短路：
+  `searchProvider` 归一化成功不会跳过后面的 `searchRouting` 校验（反过来也一样，
+  `searchRouting` 抛错时 `searchProvider` 那一行已经跑过了，只是不会返回）；
+  `normalizeSearchRouting`（`:185`）对 `fallbackOn`（`:196-202`）、`providers`（`:190` →
+  `normalizeResolvedProviderList`）与 `useCurrentModel`（`:191-193`）的每个非法值**直接 `throw`**；
 - `searchProviderConfigured` 只影响 `getConfiguredSearchRouting()`（`:214`）：它返回
   `undefined` 表示「调用时不要用配置里的 routing」，与「要不要校验」无关；
 - `useCurrentModel` 只在 `provider === "openai"` 时决定走不走 `searchWithCurrentModelOpenAI`

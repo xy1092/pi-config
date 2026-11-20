@@ -67,7 +67,22 @@ doctor 的 `magic context thresholds` 项校验两份一致）：
   **不要写 `"default": 400000`**：`default` 对所有模型生效（`resolveTokensMatchWithKey`
   先按 `modelKeyLookupOrder` 试 `provider/model` → 裸模型名 → 破折号前缀，最后才落到
   `default`，`dist/index.js:22942` 与 `:23047`），直接写到 16K/128K 窗口的模型上会被 clamp 到
-  `90% × context_limit`，实验组与对照组就不再有区别，数据也解释不了。按模型分键才是这个假设的写法。
+  `90% × context_limit`，而 clamp 后的值仍**高于**比例阈值，实验组反而比对照组更晚压缩，
+  方向与假设相反。按模型分键才是这个假设的写法。
+
+  clamp 的具体数值不用手算：`dist/index-53xdqb3d.js:299` 的 `var MAX_EXECUTE_THRESHOLD = 90;`
+  与 `resolveExecuteThresholdDetail` 里的 `Math.min(value, contextLimit × 90/100)`，
+  `node scripts/pi-doc-numbers.mjs` 会把它们连同本机比例阈值（`execute_threshold_percentage: 60`）
+  一起算出来（输出末尾 `== clamp` 一节）：
+
+  | 模型窗口 | 90% 上限（clamp 后） | 本机比例阈值 60% | 谁更早压缩 |
+  |---|---|---|---|
+  | 16,000 | 14,400 | 9,600 | 对照组（9,600 < 14,400） |
+  | 128,000 | 115,200 | 76,800 | 对照组 |
+  | 1,000,000 | 900,000 | 600,000 | 实验组（400,000 不被 clamp） |
+
+  所以“写到小窗口上实验组与对照组没区别”是错的：区别存在，但是**反向**的（实验组更晚压缩）。
+  这份表格只对小窗口模型说明为什么不能写 `default`，不影响 1M 窗口上的 A/B。
 
   注意：不要写成 `"thresholds": { ... }` 这种嵌套形状。schema 里没有这个键，
   且 `MagicContextConfigSchema` 不是 strict object：多写的键会被**静默丢掉**
