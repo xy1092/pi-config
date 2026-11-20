@@ -43,13 +43,14 @@ serply, valyu, bocha, xcrawl, baizhi, zai, keenable, ceramic, deepseek, linkup�
 这一点曾被写错（说「设了 `searchProvider` 后 `searchRouting` 变死配置，所以非法值只算 WARN」）。
 0.44.0 的实际代码（`npm/node_modules/pi-web-access/gemini-search.ts`）是：
 
-- `getSearchConfig()`（:157 起）读文件后先 `normalizeSearchRouting(raw.searchRouting)`（:165），
-  再决定 `searchProvider` 用哪个值；`normalizeSearchRouting`（:185 起）对
-  `fallbackOn`/`providers`/`useCurrentModel` 的每个非法值**直接 `throw`**；
-- `searchProviderConfigured` 只影响 `getConfiguredSearchRouting()`（:215）：它返回
+- `getSearchConfig()`（`gemini-search.ts:135`）读文件后**先** `normalizeSearchRouting(raw.searchRouting)`
+  （`:165`），再决定 `searchProvider` 用哪个值；`normalizeSearchRouting`（`:185`）对
+  `fallbackOn`（`:196-202`）、`providers`（`:190` → `normalizeResolvedProviderList`）与
+  `useCurrentModel`（`:191-193`）的每个非法值**直接 `throw`**；
+- `searchProviderConfigured` 只影响 `getConfiguredSearchRouting()`（`:214`）：它返回
   `undefined` 表示「调用时不要用配置里的 routing」，与「要不要校验」无关；
-- `useCurrentModel` 只在 `openai` 分支里决定走不走 `searchWithCurrentModelOpenAI`
-  （:26043、:26101），同样不跳过校验。
+- `useCurrentModel` 只在 `provider === "openai"` 时决定走不走 `searchWithCurrentModelOpenAI`
+  （`:654`、`:402`），同样不跳过校验。
 
 所以非法 `fallbackOn`、未知 provider、非布尔的 `useCurrentModel`
 无论有没有 `searchProvider` 都是**加载失败**，doctor 一律报 FAIL。

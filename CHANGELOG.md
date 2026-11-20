@@ -2,7 +2,7 @@
 
 ## 2026-11-20 - 修独立复审 F4-F17：doctor 严格化、负例矩阵、文档与实验副本
 
-- 证据：同一份独立复审的其余 12 项（F4-F16）+ 收敛机制 F17；每条都以已装源码或实跑输出为准。关键源码位置：`pi-web-access@0.44.0` 的 `gemini-search.ts:157-208`（`JSON.parse` + 无条件 `normalizeSearchRouting`）、`pi-subagents@0.83.0` 的 `src/agents/agents.js:1915`（缺 name/description 的 yml 会被 `continue` 跳过）与 `src/extension/tool-activation.js:6/117`（`subagents_enable` 加载器）、`pi-compact-tools@0.16.6` 的 `extensions/compact-tools.ts:552`（`exclude.includes(row.toolName)` 精确匹配）、`nixos-rebuild-ng 26.05` 的 `nix.py:603/614` + `services.py:229`
+- 证据：同一份独立复审的其余 12 项（F4-F16）+ 收敛机制 F17；每条都以已装源码或实跑输出为准。关键源码位置：`pi-web-access@0.44.0` 的 `gemini-search.ts:135-209`（`JSON.parse` + 无条件 `normalizeSearchRouting`）、`pi-subagents@0.83.0` 的 `src/agents/agents.js:1915`（缺 name/description 的 yml 会被 `continue` 跳过）与 `src/extension/tool-activation.js:6/117`（`subagents_enable` 加载器）、`pi-compact-tools@0.16.6` 的 `extensions/compact-tools.ts:552`（`exclude.includes(row.toolName)` 精确匹配）、`nixos-rebuild-ng 26.05` 的 `nix.py:603/614` + `services.py:229`
 - 变更（F4）doctor 新增 `tryParseStrict`：`web-search.json` 与 `extensions/pi-approval/config.json` 改用 `JSON.parse`（尾逗号 = FAIL，不再按 JSONC 接受），且根值必须是对象（`[]` = FAIL）。改前两者都走 `parseJsonc` + 不看根类型
 - 变更（F5）`searchRouting` 改为**无条件校验**：非法 `fallbackOn`、未知/重复 provider、非布尔 `useCurrentModel` 一律 FAIL，`searchProvider` 不再降级成 WARN（旧逻辑建立在「设了 searchProvider 就变死配置」的错误假设上；已装源码里 `searchProviderConfigured` 只影响 `getConfiguredSearchRouting()`，不影响加载期校验）。新增 `web-search useCurrentModel` 检查项（24→28 项，只因 `--modules` 组合不同而变）。`docs/web-search-notes.md` 里那段「旁路」说明整段重写
 - 变更（F6）凭据检查删掉 `child.length <= 8` 的捷径：已装配置里只有一个字面 key（`models.json` 的 `providers.magpie`，loopback），所以本机仍 PASS；四字符假 key 配 `localhost.example.invalid` 现在会 FAIL，detail 里写明「length N is not a signal」

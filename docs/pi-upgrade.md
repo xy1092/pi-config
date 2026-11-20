@@ -171,7 +171,7 @@ sudo /nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration test
 sudo nixos-rebuild switch --store-path "$(readlink -f /nix/var/nix/profiles/system-<N>-link)"
 ```
 
-第 2 步是 `nixos-rebuild-ng` 支持的路径：`switch --store-path X` 会先 `nix-env -p /nix/var/nix/profiles/system --set X` 再激活（`services.py:229` 的 `set_profile` + `nix.py:636`），所以它会成为一代真正的回退点。注意 `--store-path` 与 `--rollback` 互斥（`__init__.py:302` 直接报 `--store-path and --rollback are mutually exclusive`），不要两个一起写。
+第 2 步是 `nixos-rebuild-ng` 支持的路径：`switch --store-path X` 会先 `nix-env -p /nix/var/nix/profiles/system --set X` 再激活（`services.py:230` 的 `nix.set_profile` + `nix.py:634` 的 `set_profile`），所以它会成为一代真正的回退点。注意 `--store-path` 与 `--rollback` 互斥（`__init__.py:303` 直接报 `--store-path and --rollback are mutually exclusive`），不要两个一起写。
 
 **不要**先 `nix-env --switch-generation` 再从 `/run/current-system` 执行 `switch-to-configuration`：切换后 profile 已经指向旧代际，而 `/run/current-system` 仍指向正在运行的新系统，那条命令会把新系统再激活一遍。
 
