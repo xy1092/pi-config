@@ -1,0 +1,109 @@
+# Magic Context 参数 A/B 实验设计（草案，未执行）
+
+本文件只写设计与闸门，**不改生产配置**。任何一节要落地，先按「闸门」一节给出实测数据，
+再单独提交；本文件本身不构成改动授权。
+
+## 当前基线（生产值，勿在实验前改）
+
+`magic-context-config/cortexkit/magic-context.jsonc`（`~/.config/cortexkit/` 那份是同值副本，
+doctor 的 `magic context thresholds` 项校验两份一致）：
+
+| 键 | 当前值 | 含义 |
+|---|---|---|
+| `memory.injection_budget_tokens` | 16000 | 每轮注入预算 |
+| `execute_threshold_percentage` | 60 | 压缩触发比例（相对窗口） |
+| `protected_tokens` | 96000 | 近期原文保护下限 |
+| `history_budget_percentage` | 0.25 | 历史摘要预算比例 |
+| `historian_timeout_ms` | 600000 | 摘要超时 |
+| `language` | `zh` | 中文召回 |
+
+内存中的 Magic Context 是 vendor 里的 `@cortexkit/pi-magic-context@0.49.12`；
+`magic-context-storage` 当前约 315 MB。**实验前必须备份该目录**（`scripts/backup-magic-context.py`
+或 `restic backup`），数据库没有降级路径。
+
+## 采集方案（只读，不改配置）
+
+在 3 类会话上各采 10 轮以上的真实数据，全部只记**元数据**（字符数、耗时、次数），
+不把 prompt 原文、记忆正文写进采集文件：
+
+1. **每轮注入量**：在 `magic-context-loader.ts` 里临时给 `before_agent_start` 加一行
+   `console.error("mc-inject " + JSON.stringify(charCounts))`（只记 section 名与字符数），
+   会话结束后从 stderr 汇总。退出前删掉这行，不要提交。
+2. **摘要耗时**：historian 调用前后的时间差（`historian_timeout_ms` 是上限，不是常态）。
+3. **召回质量**：人工标注。会话里出现"上次确认的 X"时，检查 `ctx_search` 是否召回那次对话；
+   记录遗漏案例的间隔、关键词与会话长度。评分口径固定为 5 分制，同一人打分。
+
+采样场景（各 10 个会话，任务类型分布 50% 编码 / 30% 分析 / 20% 规划）：
+
+- 长编码会话（≥30 轮，多文件改动）
+- 长分析会话（读日志/文档，产出报告）
+- 跨天续接会话（`--continue` 或 `--resume`）
+
+## 唯一要 A/B 的假设
+
+**假设**：在 1M 窗口模型上，把比例阈值（60% ≈ 600k token）换成绝对阈值 400000 token，
+压缩更早触发，单轮成本下降而召回质量不降。
+
+不做的事：不动 3k/16k 注入预算、不动 Dreamer 与自动晋升、不动 Git 索引、
+不测多 profile（本机只有一份配置）。
+
+### 实验组 / 对照组
+
+- 对照组：当前生产配置（60% 比例阈值）
+- 实验组：绝对阈值 `execute_threshold_tokens`，仅对 1M 窗口模型的会话生效；
+  其它模型保持比例阈值。键名与形状按已装 0.49.12 的 schema 校验代码
+  （`vendor/node_modules/@cortexkit/pi-magic-context/dist/index-1k729e4f.js:5726`）：
+  它是**顶层键**，接受 `default` 与按模型名（`provider/model`）分键，范围 5000–2000000，
+  超过 `90% × context_limit` 会被 clamp 并打 WARN：
+
+  ```jsonc
+  "execute_threshold_tokens": {
+    "default": 400000
+  }
+  ```
+
+  注意：不要写成 `"thresholds": { ... }` 这种嵌套形状。schema 里没有这个键，
+  且 `MagicContextConfigSchema` 不是 strict object：多写的键会被**静默丢掉**
+  （实测 `parse({ thresholds: { default: { execute_threshold_tokens: 400000 } } })`
+  返回的对象里没有 `thresholds`，也不报错），看起来改了其实没生效。
+  同位置的比例键 `execute_threshold_percentage` 只接受 20–90 的数字或按模型分键的对象；
+  `execute_threshold_tokens` 的值小于 5000 会被 schema 直接拒掉。
+
+- 样本：每组 10 个长会话，任务类型分布一致
+
+### 指标与判据
+
+| 指标 | 采集方式 | 采纳条件 |
+|---|---|---|
+| 平均每轮 token（含缓存命中） | 会话 JSONL 汇总 | 实验组低 15% 以上 |
+| historian 调用次数 / 总耗时 | stderr 时间戳 | 不高于对照组 |
+| 召回质量 | 5 分制人工评分 | ≥ 4.0 且不低于对照组 |
+| 会话完成时间 | 首轮到结束 | 不显著变差（±10%） |
+
+采纳需要 **token 指标与召回质量同时达标**；任一项不达标即保持 baseline。
+单看 token 更省就切阈值，是本机明确避免的做法（省的是预算，丢的是事实）。
+
+### 闸门（执行前必须满足）
+
+1. `magic-context-storage` 有可验证的备份（`restic snapshot` 存在且可读）
+2. 已有至少 10 个会话的 baseline 数据，且采集脚本本身不写生产配置
+3. `node scripts/pi-doctor.mjs` 在实验组配置下仍 0 FAIL（阈值项会 FAIL，那是预期的，
+   实验期间要显式记录"已知 FAIL 原因"，实验结束必须复原）
+4. 有明确回滚人：删掉 `execute_threshold_tokens` 整块、确认 `execute_threshold_percentage: 60`
+   仍在、重启 Pi
+
+## 回滚
+
+```bash
+cd ~/.pi/agent
+git checkout -- magic-context-config/cortexkit/magic-context.jsonc
+cp magic-context-config/cortexkit/magic-context.jsonc ~/.config/cortexkit/magic-context.jsonc
+# 重启 Pi；如果数据库被迁移，用实验前的 snapshot 还原 magic-context-storage
+rm -f ~/.pi/agent/tmp/mc-experiment-*.log
+```
+
+## 与参照实现（akis-pi）的差异
+
+1. **保留中文召回与 Dreamer**：参照实现把两者都关了，本机依赖它们。
+2. **只 A/B 绝对阈值**：不引入参照实现的三阈值组合。
+3. **不改注入预算**：16k 是本机实测够用的值，省 token 不该从这里省。

@@ -1,5 +1,15 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - WAVE2 批次一文档：搜索路由依据、三条实验车道闸门
+
+- 证据：同上一条的缺口分析；本批是批次二的**文档车道**（不改任何生产配置/服务），四份文档均按「本机实测 vs 评审笔记假设」逐条对账，对不上的以本机为准并写明出外
+- 新增 `docs/web-search-notes.md`：`fallbackOn` 在 `pi-web-access@0.44.0` 只接受 `transient`/`quota`/`network`/`invalid-response`/`unsupported`（`gemini-search.ts:123`），非法值直接抛错且报错原文引用；`providers` 未知名与重复名在 0.44.0 也抛错（doctor 只报 WARN 是为新版本留余地）；写清 `searchProvider` 一设、`searchRouting` 就是死配置（`getConfiguredSearchRouting()` 返回 `undefined`）；改完重启 Pi（模块级 `cachedSearchConfig` + README 的 "Reload Pi after changing configuration"）；0.47.0 的 `empty`/`domain-miss` 标注为**本机无法离线核实**，给的是升级前从新版本源码重抽 `VALID_ROUTING_KINDS` 的步骤
+- 新增 `docs/mc-experiment-design.md`：只 A/B 一个假设（1M 窗口上绝对阈值 400k vs 60% 比例）；纠正 PLAN2 的配置形状 —— `execute_threshold_tokens` 是**顶层键**，不是 `thresholds.default`（实测 `MagicContextConfigSchema.parse({thresholds:{…}})` 静默丢掉该键、不报错，等于白改）；值范围 5000–2000000，超 90%×context 会被 clamp 并 WARN；闸门写了备份可读、baseline 先行、回滚人三项
+- 新增 `docs/pi-knowledge-validation.md`：6 项验证（锚点行号/并发锁/短读与向量错配/缺 QML 降级/旧库可读/回滚可用）+ 升级与回滚步骤；纠正 PLAN2 三处 —— 存储是 `~/.pi/knowledge/`（不是 `~/.pi/agent/knowledge-storage`）、0.12.0 没有 CLI（`bin` 为空，只能走 `knowledge_*` 工具）、隔离用 `PI_KNOWLEDGE_DIR`；升级唯一已核实的理由是行号 bug（`exp-pi-knowledge-spans.json`：0.12.0 两段都是 `start_line: 7`，补丁版是 4 与 6）；另记下 `scripts/backup-restic.sh` **不包含** `~/.pi/knowledge`，不能指望日常备份
+- 新增 `docs/magpie-integration-conditions.md`：Hub/生图/Classifier 三块各自的接入条件、前置验证与回滚；以实测为准 —— Hub `tools/list` 返回 `{"tools":[]}`（`exp-magpie-fetch.json`），生图 stdio 能列出 `generate_image`/`generate_video`/`generation_result` 但未配置默认模型且从未 `tools/call`（`exp-magpie-stdio.json`），协议版本服务端回 `2025-06-18` 与请求不一致；Classifier 的 `/v1/classify` 端点本机无证据，先探测再谈；决策表三项均为「暂不接入」
+- 验证：`test -f` 四份均在；PLAN2 的关键词检索 —— `web-search-notes.md` 匹配 17 行（阈值 5）、`mc-experiment-design.md` 6 行（阈值 3）、`pi-knowledge-validation.md` 10 行（阈值 6）、`magpie-integration-conditions.md` 33 行（阈值 6）；`docs/` 未进入 `CORE_FILES`/doctor 检查范围，doctor 计数不变（仍 23 PASS / 4 WARN / 0 FAIL）
+- 未做：不改 `magic-context.jsonc`、`web-search.json`、`mcp.json`（不新建）、不改 `settings.json` 的 `packages`；三份实验车道文档均写明「本文件不构成改动授权」
+
 ## 2026-11-20 - WAVE2 批次一：常驻记忆改造、工具折叠、doctor 扩展
 
 - 证据：对照 `/home/xy/tmp/akis-pi` 的缺口分析（`eval-overlap.md` 10 条判定 + `PLAN2.md`）；本轮做了缺口 1（常驻记忆）、缺口 2（搜索路由依据）、缺口 3（工具折叠）、缺口 10（doctor 扩展）。改前先核了三处 PLAN2 与实际不符的地方：`pi-compact-tools` 的配置形状是 `tools: []` + `auto_compact{}` + `custom_tools.exclude`（不是 `tools: {edit:false}` 和 `customTools`），Pi 1.5.2 的扩展 API 是 `pi.registerCommand(name, {handler})`（不是 `register_commands` 事件里 push），Magic Context 的 `execute_threshold_tokens` 是**顶层键**（不是 `thresholds` 嵌套）
