@@ -16,12 +16,13 @@ node scripts/pi-doctor.mjs --modules memory | tail -1
 
 ## 验收：一次跑完全部负例
 
-doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里就这 6 个 `*.test.mjs`）：
+doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里就这 7 个 `*.test.mjs`）：
 
 ```bash
 cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs \
   extensions/resident-memory.test.mjs scripts/magic-context-home.test.mjs \
-  scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs
+  scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs \
+  scripts/docs-commands.test.mjs
 ```
 
 文档里“多少项、多少条”这类数字一律不手写：`node scripts/pi-doc-numbers.mjs` 会把 doctor 四种模式的
@@ -30,13 +31,14 @@ cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-c
 
 | 文件 | 用例数 | 覆盖的检查 | 负例来源 |
 |---|---|---|---|
-| `scripts/pi-doctor.test.mjs` | 53 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10 与 C2/C4–C7 的 BLOCKER 矩阵 |
+| `scripts/pi-doctor.test.mjs` | 55 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10 与 C2/C4–C7 的 BLOCKER 矩阵 |
 | `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗/预算/截断/IO | F2（budget=1/3、emoji 码点）、F3（注释与 frontmatter 交错）、C1（budget=86/109、空 frontmatter） |
 | `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析 + 真 Pi 加载 | F16（`subagents_enable` 必须在排除名单里） |
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
-| **合计** | **91** | | |
+| `scripts/docs-commands.test.mjs` | 5 | 文档里全部 bash 围栏的语法 + 知识库回滚块的执行 + 选快照逻辑 | C3/C8/C9（不可粘贴命令、`--latest 1` 分组、回滚丢旧库） |
+| **合计** | **98** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -114,7 +116,20 @@ node scripts/pi-doctor.mjs          # 期望 0 FAIL
 
 判据：doctor 的 `judge config vs AGENTS.md`（AGENTS.md 描述的 judge 必须等于 `extensions/pi-approval/config.json`）、`APPEND_SYSTEM.md budget`（≤800 字符，约 200 token/轮）、`subagent roles`（每个角色都有 `model:` 且能在 `models.json` 解析）、`subagent config`（`extensions/subagent/config.json` 的数值键合法，非法值会让 pi-subagents 加载失败而不是回退默认）、`placeholders resolved` 全部 PASS。
 
-**回滚**：`git checkout -- <file>` 或 `git revert <SHA>`；已提交的改动以 commit 为回滚单位，不在会话里手改回来。
+**回滚**：用变量指文件，不要写尖括号占位（`<file>` 会被 shell 当成输入重定向，命令根本跑不起来）：
+
+```bash
+cd ~/.pi/agent
+git diff --stat                          # 先看改了哪些
+FILE=AGENTS.md                           # 换成要回滚的那个文件
+SHA=HEAD                                 # 换成要回退的那次提交
+git status --short -- "$FILE"
+git restore -- "$FILE"                   # 未提交的改动：丢回索引里的版本
+git revert --no-edit "$SHA"              # 已提交的改动：以 commit 为回滚单位
+```
+
+已提交的改动以 commit 为回滚单位（`git revert`），不在会话里手改回来；`git checkout -- <path>`
+的写法同样会因尖括号失效，用 `git restore -- "$FILE"`。
 
 ## Restic 快照
 
@@ -124,20 +139,30 @@ node scripts/pi-doctor.mjs          # 期望 0 FAIL
 REPO=/run/media/xy/shandisk/restic-nixos
 ~/.pi/agent/scripts/backup-restic.sh --ready          # 介质与仓库可用才继续
 restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade
-# 查询：--latest 是「每个 host+paths 分组各取最新 N 条」，不是全局最新一条
-# （restic 0.18.1 自己的 `snapshots --help`：`--latest n  only show the last n snapshots
-# for each host and path`）。所以必须连 --path 一起用，把分组收敛到这一次备份：
-restic -r "$REPO" snapshots --group-by host,paths --tag pre-upgrade \
-  --path /home/xy/.pi/agent --path /home/xy/.config/cortexkit --latest 1
+# 查询：`--latest 1` 是「每个 host+paths 分组各取最新一条」，不是全局最新一条
+# （restic 0.18.1 的 `snapshots --help`：`--latest n  only show the last n snapshots
+# for each host and path`）。只加 `--path` 不够：它只筛掉不含该路径的快照，分组还是按
+# host+paths，同一对路径被另一台机器用同标签备份过就会给出两条（实测：两份快照、不同
+# host、同路径对 → `--latest 1 --json` 返回 2 条）。`--group-by ''` 也关不掉分组（实测同样 2 条）。
+# 所以取「路径集合完全相等、time 最新」的那一条：
+restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
+import json, sys
+want = sorted(["/home/xy/.pi/agent", "/home/xy/.config/cortexkit"])
+rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
+rows.sort(key=lambda row: row["time"])
+assert rows, "no snapshot with exactly " + str(want)
+print(rows[-1]["short_id"])'
 ```
 
 标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
 
 `--latest 1` 单独用会返回**多条**：restic 默认按 host+paths 分组，`/home/xy/.pi/agent` 与
-`~/magic-context-storage`、`~/.pi/knowledge` 这些路径各成一组，每组都给你一条。实测
+`~/.pi/agent/magic-context-storage`、`~/.pi/knowledge` 这些路径各成一组，每组都给你一条。实测
 （本地临时仓库，两个不同路径各备份一次）：`restic snapshots --latest 1 --json` 返回两
 条，`--group-by host,paths` 则把两组分开打印成 `snapshots for (host [nixos], paths
-[...])`。所以“取最新那条”只能从**筛选后的单组**里取，或者先列表看 ID。
+[...])`（带 `--json` 时是 `[{group_key, snapshots:[…]}]`，不是快照数组）。
+所以“取最新那条”不能交给 `--latest`：按下面的写法在**筛选后的快照集合**里按 `time` 取，
+或者先把列表打出来看 ID。
 
 **日常备份不含 Magic Context 回滚所需的两处**：`scripts/backup-restic.sh` 用 `--exclude="$HOME/.pi/agent/vendor"` 把 MC 包本体（含 `pi-magic-context`）排除了，`~/.config/cortexkit` 也不在它列举的备份路径里（只备份了 `.config/{niri,clavis,magpie,fish,kitty,fcitx5,herdr}`）。因此 MC 的回滚是两段：`magic-context-storage/` 从 Restic 恢复；包版本与配置靠 git（`extensions/`、`magic-context-config/cortexkit/magic-context.jsonc`、`settings.json` 的 `packages` 条目）或升级前的手工快照。升级前把线上配置同步回仓库副本，这样 git 里才有可回滚的那份：
 
@@ -151,12 +176,16 @@ git -C ~/.pi/agent status        # 两处副本一致后再升级
 ```bash
 set -euo pipefail                      # 任何一步失败就停，下面的替换不会带着半成品执行
 REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；交互 shell 里没有 $RESTIC_REPOSITORY
-# 选 ID：先按标签+路径筛选再取，分组唯一时才允许继续（--latest 1 是每组一条）
-#    注意 --json 与 --group-by 不能同时用：0.18.1 带 --group-by 时输出的是
-#    [{group_key, snapshots:[...]}] 分组结构，不是快照数组。--path 已经把分组收敛到一组了。
-SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade \
-  --path /home/xy/.pi/agent --path /home/xy/.config/cortexkit --latest 1 --json \
-  | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==1, rows; print(rows[0]["short_id"])')
+# 选 ID：按标签筛出候选，再要求路径集合**完全等于这次备份的那一对**，取 time 最新的一条。
+#    不靠 `--latest 1`：它按 host+paths 分组，同一对路径被别的机器备份过就会给两条（实测 2 条）；
+#    也不加 `--group-by`：0.18.1 带它时 `--json` 输出的是 [{group_key, snapshots:[…]}] 分组结构。
+SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
+import json, sys
+want = sorted(["/home/xy/.pi/agent", "/home/xy/.config/cortexkit"])
+rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
+rows.sort(key=lambda row: row["time"])
+assert rows, "no snapshot with exactly " + str(want)
+print(rows[-1]["short_id"])')
 echo "$SNAP"
 # 复核这条快照自己的 tags 与 paths（不是根据分组名猜的；0.18.1 里查单条是 snapshots ID，
 # 没有 `snapshot` 这个子命令）
@@ -184,14 +213,21 @@ nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | 
 
 ```bash
 sudo nixos-rebuild list-generations | tail -5        # 先看清当前是第几代
-ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3   # 当前是不是最高代
+readlink /nix/var/nix/profiles/system                # 当前代际，例如 system-189-link
+ls -d /nix/var/nix/profiles/system-[0-9]*-link | sort -V | tail -1   # 最高代的链接
 sudo nixos-rebuild test --rollback      # 第一步只试：切当前系统，不写 boot 默认项
 # 复核：pi --version、node ~/.pi/agent/scripts/pi-doctor.mjs、关键服务
 sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
 ```
 
-`--rollback` 不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。但**两条动作选的不是同一代**，
-这一点按已装源码实测过（验证脚本 `/home/xy/tmp/akis-pi-review/exp-nix-rollback.py` 用已装 `nix.py` 的原函数，
+两行 `readlink` 与 `ls -d | sort -V | tail -1` 要指向同一个编号，否则当前不是最高代；
+不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：
+`system -> …` 这一行排在名称序第一位，`tail -3` 会把它截掉（实测只输出
+`system-187-link`、`system-188-link`、`system-189-link`，看不到指向当前代际的链接）。
+
+`--rollback` 不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。但**两条动作不一定选同一代**：
+只有当前代际就是最高代时两者才对得上（都是 N-1）；一旦存在比当前更新的代际，
+`test --rollback` 会跳到那一代去。这一点按已装源码实测过（验证脚本 `/home/xy/tmp/akis-pi-review/exp-nix-rollback.py` 用已装 `nix.py` 的原函数，
 输出存在同目录的 `exp-nix-rollback.log`（不在仓库里，见该文件头部的复跑命令））：
 
 - `switch|boot --rollback` 走 `nix-env --rollback -p /nix/var/nix/profiles/system`

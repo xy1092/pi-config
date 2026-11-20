@@ -50,12 +50,23 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 1. 生产库快照：`restic -r "$REPO" backup ~/.pi/knowledge --tag pre-knowledge-upgrade`。
    **注意**：`scripts/backup-restic.sh` 只包含 `~/.pi/agent`（且排除 npm/vendor/tmp），
    不含 `~/.pi/knowledge`，所以不能指望日常备份把它带上。
-   备份完用 `restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --path /home/xy/.pi/knowledge`
-   确认真的落了盘（`--tag` 是精确匹配，不要给标签拼日期）。
-   必须带 `--path`：`--latest 1` 是「每个 host+paths 分组各取最新一条」而不是全局最新
-   （restic 0.18.1 的 `snapshots --help`：`--latest n  only show the last n snapshots for
-   each host and path`），只写 `--latest 1` 会把 `/home/xy/.pi/agent` 等其它路径的最新快照
-   也列出来，看到一条新快照不代表这次的 `~/.pi/knowledge` 被备份了。
+   备份完用下面的查询确认真的落了盘（`--tag` 是精确匹配，不要给标签拼日期）：
+
+   ```bash
+   # 不靠 `--latest 1`：它按 host+paths 分组（`snapshots --help`：`--latest n  only show the
+   # last n snapshots for each host and path`）。只写 `--latest 1` 会把别的路径的最新快照也
+   # 列出来；只加 `--path ~/.pi/knowledge` 也不行——后面「升级步骤」还会把知识库与
+   # settings.json 一起备一次，那是另一个路径对，同标签下就是第二组（实测 2 条）。
+   restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --json | python3 -c '
+import json, sys
+want = ["/home/xy/.pi/knowledge"]
+rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
+rows.sort(key=lambda row: row["time"])
+assert rows, "no snapshot with exactly " + str(want)
+print(rows[-1]["short_id"], rows[-1]["time"])'
+   ```
+
+   看到一条 ID 与时间才说明这次的 `~/.pi/knowledge` 被备份了。
 2. Node 版本与 `better-sqlite3` 原生绑定兼容（本机 Node v24.21.0；0.12.0 自带
    `node_modules/better-sqlite3`，新版本要重新编译或换预编译包）
 3. 采样一份"已知答案"的语料：取 3 个真实项目的 README/代码各一份，记录期望命中的
@@ -86,7 +97,16 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 ### 3. 短读 / 向量错配必须 fail-closed
 
 1. 建一个正常 KB，确认能搜到
-2. 把 `vectors/` 里对应的向量文件截断（`truncate -s 50% <file>`）
+2. 把 `vectors/` 里对应的向量文件截断一半（`truncate` 不接受百分比：
+   `truncate -s 50% "$VEC"` 会报 `truncate: 无效的数字: ‘50%’` 并退出 1；
+   `truncate -s 50% <file>` 这种尖括号写法连 `bash -n` 都过不了，尖括号是输入重定向）
+
+   ```bash
+   VEC=~/.pi/knowledge/vectors/00000000-0000-0000-0000-000000000000.bin   # 换成实际向量文件
+   test -f "$VEC"
+   truncate -s $(( $(stat -c %s "$VEC") / 2 )) "$VEC" && stat -c %s "$VEC"
+   ```
+
 3. 再搜
 
 - 判据：搜索**不崩溃**、不返回错配向量，日志有明确 warning（0.12.0 有
@@ -121,6 +141,8 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 
 1. 退出所有 Pi 会话（索引进程持有 SQLite）
 2. 快照：`restic -r "$REPO" backup ~/.pi/knowledge ~/.pi/agent/settings.json --tag pre-knowledge-upgrade`
+   （这一对路径就是上面选 ID 里的 `want`；再单独备一次知识库会多出第二组，所以回滚块按
+   路径集合完全相等来筛，而不是按 `--latest 1`）
 3. 隔离构建新版本（`ONNXRUNTIME_NODE_INSTALL=skip npm ci && npm run build`，不要在
    `~/.pi/agent/npm` 里原地构建）
 4. 先只改 `PI_KNOWLEDGE_DIR` 指向的隔离库做一次全流程（add/update/search/status/doctor）
@@ -133,34 +155,53 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 cd ~/.pi/agent
 set -euo pipefail        # 任何一步失败就停：下面的替换不会在“半成品”上执行
 REPO=/run/media/xy/shandisk/restic-nixos
-# 1. 选 ID：先按标签+路径筛选到唯一一组再取（--latest 1 是每组一条，不是全局最新一条）
-#    这里不能再加 --group-by：0.18.1 的 --json 配 --group-by 输出的是分组结构
-#    [{group_key, snapshots:[…]}]，`--path` 已经把分组收敛到唯一一组了。
-SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade \
-  --path /home/xy/.pi/knowledge --latest 1 --json \
-  | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==1, rows; print(rows[0]["short_id"])')
+# 1. 选 ID：按标签筛出候选，再要求路径集合**完全等于这次备份的那一对**（知识库 + settings.json），
+#    取 time 最新的一条。不靠 `--latest 1`：它按 host+paths 分组，先单独备一次知识库、
+#    再备知识库+settings.json，同标签下就是两组，`assert len(rows)==1` 会直接失败（实测 2 条）。
+#    也不加 `--group-by`：0.18.1 带它时 `--json` 输出的是 [{group_key, snapshots:[…]}]。
+SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --json | python3 -c '
+import json, sys
+want = sorted(["/home/xy/.pi/knowledge", "/home/xy/.pi/agent/settings.json"])
+rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
+rows.sort(key=lambda row: row["time"])
+assert rows, "no snapshot with exactly " + str(want)
+print(rows[-1]["short_id"])')
 echo "$SNAP"
 # 2. 复核这条快照自己的标签与路径（不根据分组名猜；查单条是 `snapshots ID`）
 restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-knowledge-upgrade'
 restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/knowledge'
-# 3. 先还原到临时目录
-restic -r "$REPO" restore "$SNAP" --target /tmp/restore
+# 3. 还原到**一个全新的空目录**：restic restore 不删除目标里快照没有的文件，
+#    复用 /tmp/restore 时上一次的 knowledge.db 会留着，下面第 4 步的 test -s 就被旧文件骗过。
+TMPROOT=$(mktemp -d)
+restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
+restored="$TMPROOT/home/xy/.pi/knowledge"
 # 4. 校验成功才动生产目录：目录非空 + 是一个 SQLite 文件（本机没有 sqlite3 二进制，直接看文件头）
-restored=/tmp/restore/home/xy/.pi/knowledge
-test -d "$restored" && test -s "$restored/knowledge.db"
+test -d "$restored"
+test -s "$restored/knowledge.db"
 head -c 15 "$restored/knowledge.db" | grep -q 'SQLite format 3'
-# 5. 四步校验都过了才替换：旧库先挪开（比直接删多一条退路）
-mv ~/.pi/knowledge ~/.pi/knowledge.pre-restore && mv "$restored" ~/.pi/knowledge
-git checkout -- settings.json        # 回到 0.12.0
-# 重启 Pi；确认新的 ~/.pi/knowledge 能搜到已知关键词后再删 ~/.pi/knowledge.pre-restore
+# 5. 旧库先挪到一个**本次新建**的备份名：固定的 .pre-restore 若已存在，mv 会按目录语义
+#    把旧库塞到它里面（实测 .pre-restore/knowledge/knowledge.db），回滚点就不是你以为的那个路径。
+#    第二步失败时把旧库搬回去，不留“库已经不在了”的中间态。
+OLD=~/.pi/knowledge.pre-restore.$(date +%Y%m%dT%H%M%S)
+test ! -e "$OLD"
+mv ~/.pi/knowledge "$OLD"
+if ! mv "$restored" ~/.pi/knowledge; then mv "$OLD" ~/.pi/knowledge; exit 1; fi
+# 6. settings.json 也从**同一条快照**里恢复，不用 git：升级版本可能已经提交或暂存，
+#    `git checkout -- settings.json` 会成功退出却把升级版留在工作树里。
+cp -a "$TMPROOT/home/xy/.pi/agent/settings.json" ~/.pi/agent/settings.json
+grep -F 'npm:pi-knowledge@0.12.0' ~/.pi/agent/settings.json   # 确认回到 0.12.0
+# 重启 Pi；确认新的 ~/.pi/knowledge 能搜到已知关键词后再删 "$OLD"
 ```
 
 旧版这段是 `rm -rf ~/.pi/knowledge && mv ...`：restore 失败、`$SNAP` 为空或还原出来的是
 空目录时，`rm -rf` 先把生产库删了才轮到 `mv` 失败，旧库同时消失。现在删/移都在
-`set -e` + 四道 `test` 之后，且用 `mv` 把旧库留成 `~/.pi/knowledge.pre-restore`。
+`set -e` + 四道 `test` 之后，旧库留成一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；
+第二步 `mv` 失败会把旧库搬回去再 `exit 1`。`settings.json` 与知识库来自同一条快照，
+所以“回到 0.12.0”不再依赖 git 索引当时的状态。
 
-`$SNAP` 是变量，不是占位符：写成带尖括号的 `restore` 占位会被 shell 当成输入重定向。
-先 `--target /tmp/restore` 核对，再动 `~/.pi/knowledge`。
+`$SNAP`、`$TMPROOT`、`$OLD`、`$restored` 都是变量，不是占位符：写成 `restore <快照 ID>` 这类尖括号
+形式会被 shell 当成输入重定向。先还原到 `$TMPROOT` 核对，再动 `~/.pi/knowledge`。
+`$TMPROOT` 确认没用后才 `rm -rf "$TMPROOT"`；`$OLD` 要等新库搜得到已知关键词后再删。
 
 ## 闸门
 

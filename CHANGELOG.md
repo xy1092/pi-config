@@ -1,5 +1,15 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - 第五轮复审文档项：校验顺序、restic 选快照、知识库回滚、可复制命令
+
+- 变更（C3）`docs/web-search-notes.md`：原文写 `:164`/`:165` “两行互不短路”，实测不成立——`searchProvider` 写成 `["exa","ExA"]` 时 `:164` 自己抛 `must not contain duplicates: exa`，`:165` 的 routing 校验根本不会执行。改成“顺序执行、互不跳过，但前一行抛错会短路后一行”，并给出可复跑块（先把包拷到 `node_modules` 之外再 `import gemini-search.ts`，因为 Node 24 拒绝对 `node_modules` 下的 `.ts` 做类型剥离），附两种输入各自的实测报错。
+- 变更（C8）`docs/pi-upgrade.md` Nix 节：`ls -l … | grep -E 'system(-[0-9]+)?-link' | tail -3` 看不到 `system -> system-189-link`（该行排在名称序第一位，被 `tail -3` 截掉，实测只输出 `system-187-link`、`system-188-link`、`system-189-link`）。换成 `readlink /nix/var/nix/profiles/system` + `ls -d … | sort -V | tail -1` 两条对比；并把无条件的“两条动作选的不是同一代”改成“只有当前代际是最高代时才一致（都是 N-1）”。
+- 变更（C9，`docs/pi-upgrade.md` + `docs/pi-knowledge-validation.md`）：`--latest 1` 按 host+paths 分组，`--path` 只过滤不合并分组，`--group-by ''` 也关不掉（实测仍 2 条）——两台机器用同一对路径 + 同一标签备份过时，原来的 `assert len(rows)==1` 在健康仓库上就会退出 1（实测 2 条）。两处选快照都改成用 `snapshots --tag … --json` 取全部候选、按“路径集合完全相等 + time 最新”在 python 里选，缺候选就 assert 失败。顺带把 `~/magic-context-storage` 修正为 `~/.pi/agent/magic-context-storage`。
+- 变更（C9，知识库回滚）：三处会丢数据的地方都改了——(1) 还原目标从固定 `/tmp/restore` 换成 `mktemp -d`（restic restore 不删除目标里快照没有的文件，实测旧 `knowledge.db` 留下来会把 `test -s` 骗过）；(2) 旧库不再挪到固定的 `~/.pi/knowledge.pre-restore`（该名已存在时 `mv` 按目录语义嵌套，实测变成 `.pre-restore/knowledge/knowledge.db`），改成带时间戳的新名字，且第二次 `mv` 失败时把旧库搬回去再 `exit 1`（旧写法实测：`~/.pi/knowledge` 已空、库停在 `.pre-restore`）；(3) `settings.json` 从同一条快照恢复，不再 `git checkout -- settings.json`（升级版已提交或暂存时该命令会成功退出却留下升级版）。
+- 变更（可复制命令）：`docs/pi-upgrade.md` 的 `git checkout -- <file>` / `git revert <SHA>`、`docs/pi-knowledge-validation.md` 的 `truncate -s 50% <file>` 全部换成变量（`FILE`/`SHA`/`VEC`，截断用 `stat -c %s` 算一半），`docs/insights-policy.md` 里另外两条尖括号命令（`git add <文件>`、`git revert <commit>`）一并改掉；`docs/*.md` + `AGENTS.md` 的 bash 围栏现在全部 `bash -n` 通过（由 `scripts/docs-commands.test.mjs` 守住）。
+- 变更（C14 NIT）`docs/magpie-integration-conditions.md`：`exp-*` 证据文件在上面的证据表里，把“下表”改成“上表‘证据’列引的 …”。
+- 数字（`node scripts/pi-doc-numbers.mjs`，本轮运行）：doctor default 28 项（24 PASS / 4 WARN / 0 FAIL，退出 0）、core 22、memory 5、magpie 1；测试 7 个文件 98 条全过（`pi-doctor` 55、`compact-tools-config` 4、`resident-memory` 8、`magic-context-home` 4、`magic-context-overflow` 3、`pi-approval` 19、`docs-commands` 5）。`docs/pi-upgrade.md` 的用例表按这次输出重排（55 + 8 + 4 + 4 + 3 + 19 + 5 = 98）。
+
 ## 2026-11-20 - 第五轮复审代码项：doc 命令测试、doctor 用例补齐；恢复被截断的 CHANGELOG
 
 - 证据（先修仓库本身）：`89e6e59` 把 `CHANGELOG.md` 尾部 231 行历史（`2026-10-23` 起的全部条目）删掉了，并把工具输出 `[Showing lines 1-243 of 476 (50.0KB limit). Use offset=244 to continue.]` 当成正文写了进去。本轮用 `git show 89e6e59^:CHANGELOG.md` 恢复全文、删掉那行，既有条目一条不少。

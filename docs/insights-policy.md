@@ -45,8 +45,11 @@
 ## Commit 规范
 
 ```bash
-git add <本次改动文件>
-git commit -m "[auto-insight] <触发数据> → <改动>"
+# 尖括号是 shell 的重定向符：占位符一律写成变量（`git add <本次改动文件>` 连 `bash -n` 都过不了）
+FILES="AGENTS.md"                     # 换成本次改动的文件，多个用空格分隔
+MESSAGE="[auto-insight] 触发数据 → 改动"
+git add -- $FILES
+git commit -m "$MESSAGE"
 ```
 
 示例：
@@ -83,10 +86,11 @@ git log --oneline -S "本次新增的字符串" -- AGENTS.md
 撤销（默认方式，保留历史，可在已共享的提交上安全使用）：
 
 ```bash
-git revert <commit>
+COMMIT=HEAD            # 换成要撤销的那个提交
+git revert --no-edit "$COMMIT"
 ```
 
-只有在提交从未离开本机、且确认无其他分支/工作区依赖时，才可以用 `git reset --hard <commit>`。
+只有在提交从未离开本机、且确认无其他分支/工作区依赖时，才可以用 `git reset --hard "$COMMIT"`。
 
 回滚同样要在 `CHANGELOG.md` 记一行（回滚了哪条自动改动、原因）。回滚后如果同一信号再次出现，先说明为何上次的规则不成立，再重新提案。
 

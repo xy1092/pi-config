@@ -51,9 +51,13 @@ doctor 现在按同一顺序逐项校验，报第一个错而不是笼统地说�
 
 - `getSearchConfig()`（`gemini-search.ts:135`）读文件后按源码顺序执行：
   `:164` 先 `normalizeSearchProviderSelection(raw.searchProvider ?? raw.provider, …)`，
-  `:165` 才做 `normalizeSearchRouting(raw.searchRouting)`。两行互不短路：
+  `:165` 才做 `normalizeSearchRouting(raw.searchRouting)`。两行是**顺序执行、互不跳过**：
   `searchProvider` 归一化成功不会跳过后面的 `searchRouting` 校验（反过来也一样，
-  `searchRouting` 抛错时 `searchProvider` 那一行已经跑过了，只是不会返回）；
+  `searchRouting` 抛错时 `searchProvider` 那一行已经跑过了）。
+  但不是“两行互不短路”：`:164` 自己抛错时 `:165` 根本不会执行，报错里就只有第一处。
+  实测（把 `searchProvider` 写成 `["exa", "ExA"]`，同时把 `searchRouting.providers`
+  写成未知名字）：只得到 `provider in … must not contain duplicates: exa`，
+  `searchRouting` 那处不被报到。所以顺序也是排错顺序：先修 `searchProvider`，再看 `searchRouting`。
   `normalizeSearchRouting`（`:185`）对 `fallbackOn`（`:196-202`）、`providers`（`:190` →
   `normalizeResolvedProviderList`）与 `useCurrentModel`（`:191-193`）的每个非法值**直接 `throw`**；
 - `searchProviderConfigured` 只影响 `getConfiguredSearchRouting()`（`:214`）：它返回
@@ -63,6 +67,28 @@ doctor 现在按同一顺序逐项校验，报第一个错而不是笼统地说�
 
 所以非法 `fallbackOn`、未知 provider、非布尔的 `useCurrentModel`
 无论有没有 `searchProvider` 都是**加载失败**，doctor 一律报 FAIL。
+
+下面这些结论可以用已装包复跑（`node` 24 的 type stripping 不处理 `node_modules` 下的 `.ts`，
+所以先把包整体拷到 `node_modules` 之外再 `import`；导出函数的入口是 `getConfiguredSearchRouting()`，
+它内部就会跑完整段 `getSearchConfig()`）：
+
+```bash
+TMP=$(mktemp -d "$HOME/tmp/web-search-probe.XXXXXX")
+cp -a ~/.pi/agent/npm/node_modules/pi-web-access "$TMP/pkg"
+mkdir -p "$TMP/agent"
+printf '%s\n' '{"searchProvider": ["exa", "ExA"], "searchRouting": {"providers": ["nope"], "fallbackOn": ["transient"]}}' > "$TMP/agent/web-search.json"
+PI_CODING_AGENT_DIR="$TMP/agent" node --input-type=module -e "
+  const mod = await import('$TMP/pkg/gemini-search.ts');
+  try { console.log('no throw:', JSON.stringify(mod.getConfiguredSearchRouting())); }
+  catch (e) { console.log('threw:', e.message); }
+"
+# threw: provider in …/web-search.json must not contain duplicates: exa
+rm -rf "$TMP"
+```
+
+换成 `"searchProvider": "exa"` 再跑同一条命令，报错就变成
+`searchRouting.providers in … contains an invalid provider: nope`，
+这就是“`searchProvider` 合法不跳过后面的 routing 校验”的那半句。
 
 ## 当前配置
 
