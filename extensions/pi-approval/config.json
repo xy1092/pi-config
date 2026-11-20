@@ -16,10 +16,10 @@
   "allowNetworkReads": true,
   "judge": {
     "enabled": true,
-    "provider": "deepseek",
-    "model": "deepseek-v4-flash",
+    "provider": "magpie",
+    "model": "auto/deepseek-v4.1-flash",
     "reasoning": "off",
-    "timeoutMs": 12000,
+    "timeoutMs": 20000,
     "maxInputChars": 24000,
     "maxContextChars": 64000,
     "maxPerMinute": 120,

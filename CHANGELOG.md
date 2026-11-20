@@ -1,5 +1,12 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - 审批 judge 切换到 magpie/auto/deepseek-v4.1-flash
+
+- 证据：提交树里 `extensions/pi-approval/config.json` 仍是 `deepseek/deepseek-v4-flash`、`timeoutMs` 仍是 12000，而 `AGENTS.md` 已按实测写成 `judge.provider=magpie` / `judge.model=auto/deepseek-v4.1-flash`；此前 doctor 的 `judge config vs AGENTS.md` 只因这份改动没提交才 PASS，任何一次干净检出都会 FAIL
+- 变更：`judge.provider` `deepseek` → `magpie`、`judge.model` `deepseek-v4-flash` → `auto/deepseek-v4.1-flash`、`judge.timeoutMs` 12000 → 20000（magpie 路由排队比直连慢，12s 会误判超时失败关闭）；`judge.reasoning` 仍为 `off`、`judge.headless` 仍为 `true`
+- 未动：同一文件的 `mode`、`allowNetworkReads`、`alwaysAskNetwork`、`allowedWriteRoots`、`maxInputChars`、`maxContextChars`、`maxPerMinute` 全部保持原值；`git diff` 只有 judge 段的三个字段
+- 验证：`git stash` 式的干净状态复核见下一条 CHANGELOG 的验证行；`node scripts/pi-doctor.mjs` 的 `judge config vs AGENTS.md` 现在按提交内容 PASS
+
 ## 2026-11-20 - 统一体检、升级手册与子代理派发规则
 
 - 证据：对照 `/home/xy/tmp/akis-pi` 的缺口分析（`compare.md` 的 C 段 8 项）；本机此前没有统一验收命令，`AGENTS.md` 与 `extensions/pi-approval/config.json` 的 judge 曾出现漂移（`deepseek/deepseek-v4-flash` vs `magpie/auto/deepseek-v4.1-flash`）；另外本轮踩到过「只读角色写不了报告文件」与「子代理任务包漏项」；`pi-web-access@0.44.0` 的 `gemini-search.ts` 在加载配置时校验 `searchRouting.fallbackOn`，只接受 transient/quota/network/invalid-response/unsupported，写 empty 或 domain-miss 会直接抛错
