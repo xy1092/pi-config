@@ -43,7 +43,15 @@ Magic Context 使用完整功能配置：本地中英多语向量检索、自动
 
 ## 权限
 
-默认 `/permission smart`：策略边界内的普通 Shell、写入和子代理调用由审核模型（judge，`deepseek/deepseek-v4-flash`）结合最近最多 8 条完整用户消息逐次判断，近似 approve-for-me。allow 执行、ask 询问、deny 阻断；敏感路径、提权、高影响命令、策略要求确认的网络操作和项目外写入仍需人工确认，审核模型不能绕过。普通只读工具及明确列出的 MC 记忆工具直接放行；smart/auto 下已启用 `allowNetworkReads`，明确列出的网页查询工具参数不涉及凭据时直接放行，Shell 网络读取候选命令交审核模型判断，上传发布仍需人工确认；subagent/sweep 仍需审核。审核参数上限 24000 字符，用户上下文上限 64000 字符，每分钟最多审核 120 次；不截断操作参数或最新用户消息，超时、错误、非法 JSON、超限或缺少完整用户请求均失败关闭。当前允许 `pi -p` 使用审核模型（`judge.headless: true`），但需要人工确认时无 UI 会阻断；不复用历史批准缓存。
+默认 `/permission smart`：策略边界内的普通 Shell、写入和子代理调用由审核模型（judge，`magpie/auto/deepseek-v4.1-flash`）结合最近最多 8 条完整用户消息逐次判断，近似 approve-for-me。allow 执行、ask 询问、deny 阻断；敏感路径、提权、高影响命令、策略要求确认的网络操作和项目外写入仍需人工确认，审核模型不能绕过。普通只读工具及明确列出的 MC 记忆工具直接放行；smart/auto 下已启用 `allowNetworkReads`，明确列出的网页查询工具参数不涉及凭据时直接放行，Shell 网络读取候选命令交审核模型判断，上传发布仍需人工确认；subagent/sweep 仍需审核。审核参数上限 24000 字符，用户上下文上限 64000 字符，每分钟最多审核 120 次；不截断操作参数或最新用户消息，超时、错误、非法 JSON、超限或缺少完整用户请求均失败关闭。当前允许 `pi -p` 使用审核模型（`judge.headless: true`），但需要人工确认时无 UI 会阻断；不复用历史批准缓存。
+
+审批扩展的 judge 配置（`extensions/pi-approval/config.json`）：
+- `judge.provider`: `magpie`
+- `judge.model`: `auto/deepseek-v4.1-flash`
+- `judge.reasoning`: `off`（关闭推理模式，降低延迟）
+- `judge.headless`: `true`（允许 `pi -p` 非交互使用，需要人工确认时会阻断）
+
+`reasoning=off` 意味着审核决策不请求显式推理，依赖快速分类判断。`headless=true` 允许无 UI 场景（如 `pi -p`、后台脚本）使用审批，但遇到必须人工确认的操作时会失败关闭而非弹窗。
 
 `/permission auto` 是按策略放行（常规操作直接过，高影响才问）；`manual` 每次询问；`locked` 拒绝需询问的操作；`full` 本会话不拦截。该扩展是工具调用前的策略确认，不是操作系统沙箱。
 
@@ -65,3 +73,15 @@ home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项�
 
 每周用 `/weekly-review` 读 `insights/latest.md`、`--diff` 结果与 `insights/signals/`，产出优化提案；insights 数据含 prompt 原文与私人历史，不入库。
 低风险改动（AGENTS.md 追加规则 ≤15 行且附证据、明显参数误用修正、insights 脚本）可直接实施，但必须 git commit 并在 CHANGELOG.md 顶部记一行；其余只提案。边界、commit 格式与回滚见 docs/insights-policy.md。
+
+## 子代理派发
+
+- **主会话只管**目标、决策、任务状态、路由与验收；具体实现和取证交给子代理。
+- **按工具面选角色，不按模型**：`explorer-fast` 侦察只报事实；`analyst-deep` 找证据与方案；`implementer` 写；`reviewer` 验收；`planner` 定计划；`lead` 只在确实需要两层委派时带队。角色文件里的 `model` 是默认档不是绑定，换档在调用上写 `model:`。
+- **只有 `implementer` 与 `lead` 能改文件**：`explorer-fast`/`analyst-deep`/`reviewer` 只读（后两者有 `bash`，只读靠纪律）。
+- **每次委派写清六项**：目标、精确路径与所有权、已知证据、约束与禁区、必跑检查、验收标准。只读角色无法写报告文件，需要落盘报告时改用 `implementer` 或由主会话落盘。
+- **不接受自称完成**：查 diff/build/test/runtime 证据；报告里的数字用脚本从原始日志复算并附命令输出，不心算。
+- **写者唯一**：只并行只读任务，同一 worktree 只允许一个写者；评估/实验任务限只读，产物写到 `~/tmp`。
+- **两轮熔断**：同一验收范围连续两次 FAIL，改派最强档 `implementer` 一次修完，再由 `reviewer` 独立复核。
+- **默认 fresh context**：不假设子代理继承了主会话结论；单个有界任务直接 `subagent`，需要顺序/并行/汇总/重试才写 workflow；长任务 `async` 并显式给 `options.timeoutMs`，完成自动唤醒，不轮询。
+

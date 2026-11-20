@@ -1,4 +1,5 @@
 {
   "globalConcurrencyLimit": 4,
-  "maxActiveAsyncRunsPerSession": 2
+  "maxActiveAsyncRunsPerSession": 2,
+  "checkpointBeforeDeadlineMs": 300000
 }

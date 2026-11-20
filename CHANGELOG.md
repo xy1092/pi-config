@@ -1,5 +1,21 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - 统一体检、升级手册与子代理派发规则
+
+- 证据：对照 `/home/xy/tmp/akis-pi` 的缺口分析（`compare.md` 的 C 段 8 项）；本机此前没有统一验收命令，`AGENTS.md` 与 `extensions/pi-approval/config.json` 的 judge 曾出现漂移（`deepseek/deepseek-v4-flash` vs `magpie/auto/deepseek-v4.1-flash`）；另外本轮踩到过「只读角色写不了报告文件」与「子代理任务包漏项」；`pi-web-access@0.44.0` 的 `gemini-search.ts` 在加载配置时校验 `searchRouting.fallbackOn`，只接受 transient/quota/network/invalid-response/unsupported，写 empty 或 domain-miss 会直接抛错
+- 新增 `scripts/pi-doctor.mjs`：只读体检 23 项（平台、Pi 版本、settings 解析、包版本、默认模型与思考档、核心文件、占位符、角色 model/思考档/toolBudget、judge 与 AGENTS.md 一致性、APPEND_SYSTEM 字符预算 ≤800、extensions 路径、MC 5 个钉住阈值、MC vendor 版本、RESIDENT.md、web-search 的 fallbackOn 与 providers、subagent 运行时配置、凭据引用、codemode、rtk、mcp.json）；web-search 两项的允许值从已装 pi-web-access 源码提取（`VALID_ROUTING_KINDS` / `RESOLVED_SEARCH_PROVIDERS`），未知 fallbackOn 值 FAIL、未知 provider WARN；**不调用 `pi list`**（Pi 1.5.2 上它会补装缺失包）；用法 `node scripts/pi-doctor.mjs [--json] [--modules core,memory,magpie] [--agent-dir DIR]`
+- 新增 `scripts/pi-doctor.test.mjs`：12 条用例（正常部署、judge 漂移、MC 阈值漂移、模型缺失、占位符残留、toolBudget 非法、subagent 配置非法、search fallbackOn 非法、未知 provider 只 WARN、APPEND_SYSTEM 超预算只 WARN、参数错误、源码不得出现 `pi list`）
+- 新增 `docs/pi-upgrade.md`：单组件升级顺序（Pi → 插件 → MC → Magpie → 配置）、各自判据与回滚、Restic 快照、Nix 代际、暂缓升级情形
+- 新增 `APPEND_SYSTEM.md`：665 字符（预算 800，约 200 token/轮），只保留五条：`searchTools`/`describeTool` 查签名、`bash` 返回 `{output, exit_code}` 且非零不抛错、图片必须 `image()` 包一层、有副作用的调用重跑前先确认、委派规则见 AGENTS.md 的「子代理派发」一节；示例与沙箱细节只给 docs 指针，其余不写
+- 新增 `prompts/delegate.md`：任务包六项 + 返回格式、按工具面选角色、fresh context、`runId` 管理与止损、只读角色不落盘
+- 新增 `agents/lead.md`：两层委派角色（`allowedAgents: implementer, explorer-fast`、`maxSubagentDepth: 2`、`advertise: true`，model 按本机约定显式写死）
+- 变更 `agents/reviewer.md`、`agents/analyst-deep.md`：加 `bash` 与联网工具（**只读靠纪律，非强制**），加 `toolBudget` 软 200 / 硬 300（超硬上限后阻断读类工具）；reviewer 输出契约固定为唯一一行 `VERDICT:` + `EVIDENCE`（BLOCKER/NIT）+ `UNCHECKED`；analyst-deep 补「输出是证据不是验收结论」
+- 变更 `agents/explorer-fast.md`：补工具面纪律（只报事实与「没查什么」，设计意见与验收分别交 analyst-deep / reviewer）
+- 变更 `AGENTS.md`：新增独立一节「子代理派发」11 行（主会话只管目标与验收、按工具面选角色且 model 是默认档、只有 implementer/lead 能改文件、委派六项、不接受自称、单写者与只读并行、两轮熔断、fresh context 与 async/timeoutMs）
+- 变更 `extensions/subagent/config.json`：加 `checkpointBeforeDeadlineMs: 300000`（pi-subagents 0.83.0 支持，`docs/configuration.md` 有独立小节）；`toolActivation` 保持默认 `auto`
+- 验证：`node scripts/pi-doctor.mjs` → 19 PASS / 4 WARN / 0 FAIL（退出码 0）；`--json` 可解析且 counts 与 results 一致；`node --test scripts/pi-doctor.test.mjs` 12/12；`APPEND_SYSTEM.md` 665 字符（`wc -m`，预算 800）；doctor 运行前后对 10202 个文件的尺寸/mtime 快照 diff 为空（只读成立）
+- 未改：`ecosystem-researcher.md` 的 `thinking: medium` 在 `magpie/auto/deepseek-v4.1-flash` 上是 null 映射（无效档），doctor 报 WARN，留待决定改档；`extensions/pi-approval/config.json` 的既有未提交改动不纳入本次提交；`settings.json` 的 packages、MC 阈值、magpie 与系统服务均未动
+
 ## 2026-11-19 - 普通 Pi 接入日常资源隔离
 
 - 普通 Pi 保留日常参数和配置，复用 `agent-lab.slice`。子代理默认每 run 并行 4 个，每会话最多 2 个活动的顶层异步 run。考研调研工作流可显式设为 7。
