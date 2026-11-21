@@ -5,17 +5,20 @@
 体检入口只有一条命令，升级前后各跑一次并保存输出：
 
 ```bash
+set -euo pipefail
 cd ~/.pi/agent
 node scripts/pi-doctor.mjs                                     # 人读
 mkdir -p "$HOME/tmp"
 REPORT=$(mktemp "$HOME/tmp/doctor-$(date +%Y%m%dT%H%M%S)-XXXXXX.json")
-node scripts/pi-doctor.mjs --json > "$REPORT"                  # 每次独立存档，保留升级前后报告
+node scripts/pi-doctor.mjs --json > "$REPORT" || exit "$?"     # 每次独立存档，保留升级前后报告
+test -s "$REPORT" || { echo "体检存档为空：$REPORT" >&2; exit 1; }
 printf '体检报告：%s\n' "$REPORT"
 node scripts/pi-doctor.mjs --modules core | tail -1             # 分组复核
 node scripts/pi-doctor.mjs --modules memory | tail -1
 ```
 
-`pi-doctor` 只读：不安装、不下载、不写配置，也**不调用 `pi list`**（Pi 1.5.2 上该命令会按 `settings.json` 补装缺失包，属于写操作）。包状态直接读 `npm/node_modules/<pkg>/package.json`。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
+`pi-doctor` 只读：存档块开启 `set -euo pipefail`，Node 失败或报告为空都会立即非零退出，
+只有成功生成非空报告才打印存档位置。它不安装、不下载、不写配置，也**不调用 `pi list`**（Pi 1.5.2 上该命令会按 `settings.json` 补装缺失包，属于写操作）。包状态直接读 `npm/node_modules/<pkg>/package.json`。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
 
 ## 验收：一次跑完全部负例
 
@@ -78,9 +81,9 @@ worker 的标记，继承它会打印 `skipping running files` 并退出 0。最
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
-| `scripts/docs-commands.test.mjs` | 33 | 文档源码及渲染后的 Bash 语法、粘贴规则、真实 Git HEAD/索引恢复、Node 环境与过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS/向量与三处包 pin 闸门、配置原子替换、向量隔离、报告独立存档与生产目录清理 | review-3 原负例；review-sol-2：NODE_TEST_CONTEXT、零汇总、PYTHONOPTIMIZE、部分路径、缺失/短读/错配向量、同秒报告与隔离变量遗留 |
+| `scripts/docs-commands.test.mjs` | 34 | 文档源码及渲染后的 Bash 语法、粘贴规则、真实 Git HEAD/索引恢复、Node 环境与过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS/向量与三处包 pin 闸门、配置原子替换、向量隔离、报告独立存档与生产目录清理 | review-3 原负例；review-sol-2：NODE_TEST_CONTEXT、零汇总、PYTHONOPTIMIZE、部分路径、缺失/短读/错配向量、同秒报告与隔离变量遗留；review-sol-3：快照向量成员、链接配置捕获与篡改、缺 MC 文件和报告生成失败 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
-| **合计** | **150** | | |
+| **合计** | **151** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -202,6 +205,7 @@ GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
 for source in "$HOME/.pi/agent" "$HOME/.config/cortexkit"; do
   test -d "$source" || { echo "缺少备份源：$source" >&2; exit 1; }
 done
+test -s "$HOME/.config/cortexkit/magic-context.jsonc" || { echo "缺少非空 Magic Context 配置" >&2; exit 1; }
 BACKUP_SNAP=$(restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade --json | python3 "$GATES" summary)
 # backup 退出 3（源文件读取不全）仍可能生成不完整快照和 summary；pipefail 使赋值失败并停止。
 # 退出 11 表示仓库被锁，同样停止；不能只靠“出现 summary”判定成功。
@@ -218,7 +222,8 @@ echo "$SNAP"
 
 标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
 
-备份前要求两处源目录都存在，备份后用 JSON 校验本次 ID 的完整路径集、host 和 tag，
+备份前要求两处源目录都存在，且 `~/.config/cortexkit/magic-context.jsonc` 是非空文件；
+还原后也逐文件核对这份配置，目录名存在不能证明配置已保存。备份后用 JSON 校验本次 ID 的完整路径集、host 和 tag，
 全部通过后才发布 `$SNAP`。Restic 对部分缺失路径可能只打印 `does not exist, skipping`
 却退出成功，单靠退出码和 agent 路径命中不足以证明双路径备份完整。
 共享闸门源码是 `scripts/pi-upgrade-gates.py`，所有判断都用显式 `if` 与 `sys.exit`，
@@ -274,6 +279,7 @@ restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
 # 逐个**文件**证明产物存在，不看 `ls` 的目录列表：
 test -s "$TMPROOT/home/xy/.pi/agent/AGENTS.md"
 test -s "$TMPROOT/home/xy/.pi/agent/settings.json"
+test -s "$TMPROOT/home/xy/.config/cortexkit/magic-context.jsonc"
 test -d "$TMPROOT/home/xy/.pi/agent/magic-context-storage"
 echo "还原到 $TMPROOT，核对完再覆盖原位；$TMPROOT 用完确认后再删"
 cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖

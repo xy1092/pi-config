@@ -1,5 +1,9 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-sol-3 文档修复：扫描后缺向量、链接配置、MC 文件与体检失败
+
+- 知识库备份在公布 ID 前通过 `restic ls --json` 逐项核对预检向量；链接配置随快照额外捕获常规副本及 readlink/SHA256，回滚只读还原副本并以 `cp -aL` 暂存。通用备份/还原逐文件检查非空 MC 配置，体检存档失败与空报告立即非零退出，移除失效 `want` 引用。`~/tmp/akis-pi-review/exp-sol3/reproduce.mjs before/after` 用旧提交与当前源码、新初始化真 Restic 仓复现全部对照：向量 race 从退出 0 且“已落盘”变为退出 1 且 stdout 为空；配置从链接的 AFTER SNAPSHOT 变为常规文件的 snapshot；缺 MC 文件备份/还原从 0/0 变为 1/1；无效 NODE_OPTIONS 从 0 与空报告变为 9 且不打印报告。runner、裸 Node 与 numbers 均为 151/151，docs 定向 34/34；doctor 四模式分别 24/4/0、19/3/0、4/1/0、1/0/0，全部退出 0。实验产物不提交，生产备份盘与 Nix/HM 激活、在线模型探针仍未实跑。
+
 ## 2026-11-21 - review-sol-3 代码修复：快照成员与链接配置捕获闸门
 
 - 固定预检向量清单并核对 Restic 文件成员；配置 pin 拒绝符号链接，新增常规配置捕获、readlink 目标与 SHA256 记录、还原副本核对和捕获路径验证。扩展文档命令回归，覆盖扫描前丢向量、链接产物、捕获篡改、缺 MC 配置、doctor 失败与空报告；实验对照在 `~/tmp/akis-pi-review/exp-sol3/`。`TMPDIR=/home/xy/tmp timeout 600 bash scripts/run-tests.sh` 与裸 `node --test` 均为 151/151、退出 0；文档接线在后续独立提交。

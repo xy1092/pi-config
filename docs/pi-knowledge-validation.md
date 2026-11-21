@@ -74,27 +74,47 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    for source in "$KB" "$SETTINGS"; do
      test -e "$source" || { echo "缺少备份源：$source" >&2; exit 1; }
    done
-   # 已有条目的向量必须在快照前齐全；还原后再查一次，防止残缺快照替换当前库。
-   python3 "$GATES" vectors "$KB"
-   BACKUP_SNAP=$(restic -r "$REPO" backup "$KB" "$SETTINGS" --tag "$TAG" --json | python3 "$GATES" summary)
+   # 固定预检时的向量清单，扫描后逐文件核对；不能重读已变化的源目录来推导清单。
+   VECTOR_PLAN=$(python3 "$GATES" vector-plan "$KB")
+   CAPTURE_SOURCES=()
+   if [ -L "$SETTINGS" ]; then
+     mkdir -p "$HOME/tmp"
+     CAPTURE=$(mktemp -d "$HOME/tmp/knowledge-settings.XXXXXX")
+     python3 "$GATES" capture "$SETTINGS" "$CAPTURE" >/dev/null
+     CAPTURE_SOURCES=("$CAPTURE")
+   fi
+   BACKUP_SNAP=$(restic -r "$REPO" backup "$KB" "$SETTINGS" "${CAPTURE_SOURCES[@]}" --tag "$TAG" --json | python3 "$GATES" summary)
    : "${BACKUP_SNAP:?没有拿到本次备份的快照 ID}"
    # 后置核对成功后才公布 SNAP；回滚只使用这次成功备份的 ID，不重新选择最新快照。
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$TAG" >/dev/null
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$HOST" >/dev/null
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$KB" >/dev/null
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$SETTINGS" >/dev/null
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$HOST" "$TAG" "$BACKUP_SNAP" "$KB" "$SETTINGS" >/dev/null
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$HOST" "$TAG" "$BACKUP_SNAP" "$KB" "$SETTINGS" "${CAPTURE_SOURCES[@]}" >/dev/null
+   restic -r "$REPO" ls "$BACKUP_SNAP" --json | python3 "$GATES" members "$VECTOR_PLAN"
+   if [ "${#CAPTURE_SOURCES[@]}" -ne 0 ]; then
+     for file in settings.json manifest.json; do
+       restic -r "$REPO" dump "$BACKUP_SNAP" "$CAPTURE/$file" | cmp - "$CAPTURE/$file"
+     done
+   fi
    SNAP=$BACKUP_SNAP
    : "${SNAP:?没有完成双路径备份}"
    echo "$SNAP 已落盘（tag=$TAG host=$HOST paths=$KB,$SETTINGS）"
    ```
 
-   打印出一条 ID、并且精确路径集、tag 与 host 的 JSON 核对全部通过，才说明本次双路径备份成功。
+   打印出一条 ID，且精确路径集、tag、host 与 `restic ls ID --json` 里的计划向量文件均通过核对，
+   才说明本次备份成功。向量清单固定在预检时；预检后文件消失也会被后置闸门拒绝。
    所有 Pi 进程必须已退出，防止备份期间 SQLite/WAL 与向量并发变化。
    `scripts/pi-upgrade-gates.py vectors` 按已装 0.12.0 的 `engine.js:vectorPathFor` 和
    `embedding/vectors.js` 校验每个非空 KB 的 `<id>.bin`：chunk_count、数据库条目数、
    向量头的 count/dimension 和实际文件长度必须一致。缺失/短读/错配都在备份前停止；
    回滚的 `knowledge` 闸门还会对还原产物重做同一检查，失败时不执行任何生产目录移动。
+   若 `settings.json` 是符号链接，额外把内容捕获到 `~/tmp/knowledge-settings.*` 的常规文件，
+   manifest 记录原始 `readlink` 目标与内容 SHA256；这个目录作为同一次备份的额外源，
+   并用 `restic dump` 逐字节核对快照内的配置和 manifest，全部通过才公布 ID。
+   回滚从已验证快照的 paths 定位捕获目录，只校验还原出的常规副本与 SHA256，
+   不读取原链接的当前目标。旧的双路径快照若只存了配置链接，会在移动当前库前拒绝。
+   捕获目录在确认备份块成功后可删除；回滚按快照中的路径还原，不依赖源目录仍存在。
    Python 判断均为显式 `if` + `sys.exit`，不会被 `PYTHONOPTIMIZE=1` 关闭。
    Bash 围栏调用独立脚本，渲染页面整块复制后可执行。
    保存该成功 ID；同标签可能还有 exit 3 留下的不完整快照，不能据标签或时间推断完整性。
@@ -210,7 +230,7 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
 
 1. 退出所有 Pi 会话（索引进程持有 SQLite）
 2. 快照：在退出 Pi 后重新完整执行前置步骤 1 的**双路径备份块**（知识库 + settings.json），
-   必须确认整块退出 0 并保存它公布的 `$SNAP`。下方回滚块的 `want` 是这同一对路径。
+   必须确认整块退出 0 并保存它公布的 `$SNAP`。回滚会复核同一知识库、配置与可选配置捕获路径。
    禁止用裸 `restic backup` 代替：exit 3 也会留下同标签快照，但可能缺向量文件。
    回滚复用这个成功 ID；换 shell 时只填入保存的成功 ID，不能从同标签里自动挑最新。
 3. 隔离构建新版本（`ONNXRUNTIME_NODE_INSTALL=skip npm ci && npm run build`，不要在
@@ -238,7 +258,10 @@ HOST=$(hostname)         # 外机用同路径同标签备份过，host 是唯一
 # 1. 只复用完整备份块成功公布的 ID；缺失时停止，禁止按标签/时间回退到不完整快照。
 : "${SNAP:?先执行双路径备份块；换 shell 时填入该块退出 0 后保存的成功 ID}"
 GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
-restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" snapshot "$HOST" pre-knowledge-upgrade "$SNAP" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json
+CAPTURE=$(restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" capture-path "$HOME" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json)
+CAPTURE_SOURCES=()
+if [ -n "$CAPTURE" ]; then CAPTURE_SOURCES=("$CAPTURE"); fi
+restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" snapshot "$HOST" pre-knowledge-upgrade "$SNAP" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json "${CAPTURE_SOURCES[@]}"
 : "${SNAP:?没有本次成功 ID}"
 echo "$SNAP"
 # 2. 复核这条快照自己的标签、路径与 host（不根据分组名猜；0.18.1 查单条是 `snapshots ID`，
@@ -253,6 +276,10 @@ TMPROOT=$(mktemp -d "$HOME/tmp/knowledge-restore.XXXXXX")
 restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
 restored="$TMPROOT/home/xy/.pi/knowledge"
 restored_settings="$TMPROOT/home/xy/.pi/agent/settings.json"
+if [ -n "$CAPTURE" ]; then
+  python3 "$GATES" captured "$TMPROOT$CAPTURE"
+  restored_settings="$TMPROOT$CAPTURE/settings.json"
+fi
 # 4. 所有闸门都在**动生产目录之前**跑：目录存在、库能被 SQLite 真正打开且是知识库、settings.json
 #    存在且 packages 里恰好钉着 0.12.0。旧写法只查 16 字节头 + 512 字节，一个 512 字节的伪库
 #    （头正确、内容是垃圾）能过闸门，SQLite 打开时才报 file is not a database；settings.json
@@ -294,7 +321,7 @@ settings_bail() {
   exit 1
 }
 cp -a "$SETTINGS" "$SETTINGS_OLD" || settings_bail "settings.json 备份失败"
-cp -a "$restored_settings" "$NEW" || settings_bail "settings.json 临时副本写入失败"
+cp -aL "$restored_settings" "$NEW" || settings_bail "settings.json 临时副本写入失败"
 if ! python3 "$GATES" pin "$NEW"; then
   settings_bail "settings.json 临时文件校验失败"
 fi
@@ -316,7 +343,8 @@ python3 "$GATES" pin "$SETTINGS"
 库搬回了、配置却留在 truncated 状态（半生效）。现在库换完之后的任何一步失败（备份/临时副本/
 校验/`mv`）都走 `settings_bail`：新库退到 `~/.pi/knowledge.failed-restore.<时间>`、旧库搬回、
 `settings.json` 保持旧内容。`settings.json` 与知识库来自同一条快照，所以“回到 0.12.0”
-不再依赖 git 索引当时的状态。
+不再依赖 git 索引当时的状态。配置闸门要求常规文件；链接配置通过同快照捕获副本恢复为
+常规文件，并核对 manifest 的 SHA256。仅含符号链接而无捕获副本的旧快照会被拒绝。
 
 `$SNAP`、`$TMPROOT`、`$OLD`、`$restored`、`$SETTINGS_OLD` 都是变量，不是占位符：写成
 `restore <快照 ID>` 这类尖括号形式会被 shell 当成输入重定向。先还原到 `$TMPROOT` 核对，再动
