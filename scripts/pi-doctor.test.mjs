@@ -1127,6 +1127,9 @@ test('C4: a malformed percent escape does not disarm the path redaction', (t) =>
 
   for (const path of [
     '/' + encoded + '/%ZZ/v1',
+    '/' + encoded.replace(fake, fake + '%20with%20spaces'),
+    '/' + encodeURIComponent(user + ': ' + fake + '\t tail@remote.example'),
+    '/' + encodeURIComponent(user + ' :' + fake + '@remote.example').replace(/%/g, '%25'),
     '/' + encoded.replace(/%/g, '%252525'), // four encoding layers
     '/' + encodeURIComponent(user + ':' + fake + '%2Ftail@remote.example'),
     '/' + encoded + '/%G1',
@@ -1296,6 +1299,11 @@ test('C6: without semver the version grammar is npm\'s, leading zeros and build 
     ['0.9007199254740992.0', '>=0.49.12', 'FAIL'],
     ['0.49.9007199254740992', '>=0.49.12', 'FAIL'],
     ['9007199254740991.0.0', '>=0.49.12', 'PASS'],
+    ['0.49.12', '>=9007199254740992.0.0', 'FAIL'],
+    ['9007199254740991.0.0', '^9007199254740991.0.0', 'FAIL'],
+    ['0.49.12', '~0.9007199254740991.0', 'FAIL'],
+    ['0.49.12', '^0.0.9007199254740991', 'FAIL'],
+    ['9007199254740990.0.0', '^9007199254740990.0.0', 'PASS'],
     // A valid range with build metadata, and a prerelease that really is inside it.
     ['0.49.12-rc.1', '^0.49.12-rc.1+build', 'PASS'],
     ['0.49.12-rc.4', '^0.49.12-rc.1+build', 'PASS'],

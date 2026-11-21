@@ -23,7 +23,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Match the flag spelling independently of shell/Node quoting. NODE_OPTIONS has its own
 # double-quote grammar; a whitespace-only shell match missed quoted options entirely.
-for hidden in --test-name-pattern --test-skip-pattern --test-only --test-shard --test-rerun-failures; do
+for hidden in --test-name-pattern --test-skip-pattern --test-only --test-shard --test-rerun-failures --experimental-test-tag-filter --help --version; do
   for source in "NODE_OPTIONS=${NODE_OPTIONS:-}" "arguments=$*"; do
     # Node joins quoted option fragments; strip quoting before checking the spelling.
     normalised=${source#*=}
@@ -37,6 +37,19 @@ for hidden in --test-name-pattern --test-skip-pattern --test-only --test-shard -
         ;;
     esac
   done
+done
+
+# Fail closed for new Node modes too: an unknown flag may exit before tests execute.
+# Keep the acceptance entry point small; use node directly for other diagnostic options.
+case "${NODE_OPTIONS:-}" in
+  ''|--no-experimental-strip-types) ;;
+  *) echo 'run-tests: unsupported NODE_OPTIONS may hide tests (hides test cases); refusing to run.' >&2; exit 2 ;;
+esac
+for option in "$@"; do
+  case "$option" in
+    --test-reporter=tap|--test-reporter=spec|--no-experimental-strip-types) ;;
+    *) echo "run-tests: unsupported argument $option may hide tests (hides test cases); refusing to run." >&2; exit 2 ;;
+  esac
 done
 
 mapfile -t files < <(git ls-files -- '*.test.mjs' | sort)

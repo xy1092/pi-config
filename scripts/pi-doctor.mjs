@@ -391,7 +391,9 @@ function decodeRepeatedly(value) {
 }
 
 /** Does this text contain the userinfo shape once percent-encoding is undone? */
-const USERINFO_IN_TEXT = /\/\/[^\s@]*@|[A-Za-z0-9._~%+-]+:[^\s@]*@/;
+// Whitespace is legal inside percent-encoded credentials. The decoded path is never printed,
+// so conservatively treat every colon-to-@ run (including spaces and slashes) as userinfo.
+const USERINFO_IN_TEXT = /\/\/[^@]*@|[^/:@]+:[^@]*@/;
 
 /**
  * Decode every VALID percent escape and leave the rest literal - the decoder that cannot be
@@ -535,6 +537,13 @@ function parseVersionParts(value) {
   return { core, pre: match[4] };
 }
 
+function rangeUpperBound(start, kind) {
+  if (kind === '~') return [start[0], start[1] + 1, 0];
+  if (start[0] > 0) return [start[0] + 1, 0, 0];
+  if (start[1] > 0) return [0, start[1] + 1, 0];
+  return [0, 0, start[2] + 1];
+}
+
 function parseVersion(value) {
   const parts = parseVersionParts(value);
   return parts ? parts.core : undefined;
@@ -644,26 +653,20 @@ function satisfiesRange(version, range, semver) {
     }
   }
   const base = (text) => parseVersion(text);
-  const upperOf = (start, kind) => {
-    if (kind === 'tilde') return [start[0], start[1] + 1, 0];
-    if (start[0] > 0) return [start[0] + 1, 0, 0];
-    if (start[1] > 0) return [0, start[1] + 1, 0];
-    return [0, 0, start[2] + 1];
-  };
   const caret = /^\^\s*(.+)$/.exec(spec);
   const tilde = /^~\s*(.+)$/.exec(spec);
   const gte = /^>=\s*(.+)$/.exec(spec);
   if (caret) {
     const start = base(caret[1]);
     if (!start) return { checked: false };
-    const upper = upperOf(start, 'caret');
+    const upper = rangeUpperBound(start, '^');
     const ok = compareVersions(v, start) >= 0 && compareVersions(v, upper) < 0;
     return { checked: true, ok, why: ok ? '' : 'not in ^' + caret[1] + ' (<' + upper.join('.') + ')' };
   }
   if (tilde) {
     const start = base(tilde[1]);
     if (!start) return { checked: false };
-    const upper = upperOf(start, 'tilde');
+    const upper = rangeUpperBound(start, '~');
     const ok = compareVersions(v, start) >= 0 && compareVersions(v, upper) < 0;
     return { checked: true, ok, why: ok ? '' : 'not in ~' + tilde[1] + ' (<' + upper.join('.') + ')' };
   }
@@ -740,7 +743,13 @@ function rangeSyntaxProblem(range, semver) {
   // No semver package: accept exactly the four forms satisfiesRange can compare, and call
   // anything else invalid rather than "unverified" (that is how the bug above got through).
   // The version part is the full semver grammar, so `^0.49.12-rc.1+build` is valid here too.
-  if (SEMVER_STRICT.test(spec.replace(/^(?:\^|~|>=)\s*/, ''))) return '';
+  const parts = parseVersionParts(spec.replace(/^(?:\^|~|>=)\s*/, ''));
+  if (parts) {
+    // semver expands ^ and ~ into an exclusive upper comparator. That generated version
+    // must be valid too: ^MAX_SAFE_INTEGER.0.0 overflows even with a valid lower bound.
+    const upper = /^[~^]/.test(spec) ? rangeUpperBound(parts.core, spec[0]) : [];
+    if (upper.every(Number.isSafeInteger)) return '';
+  }
   return 'is not a valid semver range (without the semver package only x.y.z, ^x.y.z, ~x.y.z and >=x.y.z are accepted)';
 }
 

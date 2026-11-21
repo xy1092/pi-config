@@ -144,6 +144,15 @@ test('the acceptance entry point refuses a flag that hides test cases', () => {
     ['arguments', ['--test-name-pattern=review-probe-no-match'], {}],
     ['arguments', ['--test-only'], {}],
     ['arguments', ['--test-skip-pattern=review'], {}],
+    ['arguments', ['--experimental-test-tag-filter=independent-tag-matches-nothing'], {}],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '"--experimental-test-tag-filter=independent-tag-matches-nothing"' }],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '--experimental-test-tag"-filter=independent-tag-matches-nothing"' }],
+    ['arguments', ['--help'], {}],
+    ['arguments', ['--version'], {}],
+    ['arguments', ['-h'], {}],
+    ['arguments', ['-v'], {}],
+    ['arguments', ['--eval=process.exit(0)'], {}],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '--require=./unknown.js' }],
   ]) {
     const result = spawnSync('bash', [runner, ...args], {
       encoding: 'utf8', timeout: 60000, env: { ...process.env, ...env },

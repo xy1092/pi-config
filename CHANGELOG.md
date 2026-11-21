@@ -32,6 +32,13 @@
 - 变更：`docs/pi-upgrade.md` 的发现规则段落补上扩展名集合（`js/cjs/mjs/ts/mts/cts`，`.jsx/.tsx` 不在）与“入口拒绝过滤参数”，用例表按本轮 `node scripts/pi-doc-numbers.mjs` 重排（`pi-doctor` 62、`docs-commands` 20、`pi-doc-numbers` 17，合计 **137**）。
 - 数字（`node scripts/pi-doc-numbers.mjs`，本轮最终运行）：doctor default 28 项（24 PASS / 4 WARN / 0 FAIL，退出 0）、core 22（19/3/0）、memory 5（4/1/0）、magpie 1（1/0/0）；测试 8 个文件 **137/137**（`pi-doctor` 62、`docs-commands` 20、`pi-doc-numbers` 17、`pi-approval` 19、`resident-memory` 8、`compact-tools-config` 4、`magic-context-home` 4、`magic-context-overflow` 3）；`bash -n` 围栏：`docs/pi-upgrade.md` 22/22、`docs/pi-knowledge-validation.md` 5/5、`docs/mc-experiment-design.md` 1/1、`docs/*.md` + `AGENTS.md` 共 44 块全过；`== discovery` 8/8。
 
+## 2026-11-21 - 熔断复审代码修复：验收参数白名单、编码空白凭据、安全整数范围
+
+- 修前独立 CLI：`--experimental-test-tag-filter=independent-tag-matches-nothing` 报文件级 `tests 8 / pass 8`、退出 0；`--help` 与 `--version` 也退出 0。修后全部在启动测试前退出 2；入口只允许已核实的 reporter 与 TS 开关，其余参数及 NODE_OPTIONS 失败关闭，负例含引号、拼接引号、分片与短参数。
+- C4：路径中的合成 `user:synthetic%20password@host` 修前 PASS/0 且 detail 泄露，修后仍正确识别回环 host，但路径为 `/%3Credacted%3E`；负例覆盖空格、制表符与重复编码，普通 UTF-8 路径保持可读。
+- C6：安装 `0.49.12` 对 `>=9007199254740992.0.0`、安装 `9007199254740991.0.0` 对 `^9007199254740991.0.0`，修前 fallback PASS/0、已装 semver FAIL/1；修后两路均 FAIL/1。fallback 同时检查下界和 caret/tilde 生成上界的安全整数范围；矩阵含 major/minor/patch 溢出与合法边界控制。
+- `TMPDIR=$HOME/tmp timeout 180 node scripts/pi-doc-numbers.mjs`：测试 145/145，分项 62/4/8/4/3/19/28/17，discovery 8/8；doctor default/core/memory/magpie 分别 24/4/0、19/3/0、4/1/0、1/0/0，全部退出 0；独立 pgrep 为 0。文档闸门修复与负例随下一提交。
+
 ## 2026-11-21 - 第九轮复审代码项：C4 畸形百分号转义、C6 版本语法、验收入口拒绝藏用例的过滤参数、Node 发现规则的扩展名与 `test-*`
 
 - 基线（复审原文第一项）：本轮起点是 `78370fc`（`git rev-parse HEAD`），复审原文标称的 `b074f5e` 是它之前 **6 个提交**（`git log --oneline b074f5e..78370fc | wc -l` = 6）。那条“基线条目里把 `98/98` 算作 `b074f5e` 的脚本实跑结果”已在上一轮条目里改正（`run-tests.sh` 由 `ee06df5` 引入，那个提交不存在这个文件）。本轮所有数字都在 `78370fc` + 本提交上重跑。
