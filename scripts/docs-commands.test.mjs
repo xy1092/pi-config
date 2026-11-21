@@ -6,20 +6,27 @@
 //
 //   1. every ```bash fence in docs/ and AGENTS.md parses (`bash -n`) - including the fences
 //      indented inside numbered lists, which a `^```` scanner silently skipped;
-//   2. the pi-knowledge rollback block, run against a sandboxed $HOME and stub `restic`/`mv`,
-//      never touches the live database when the restore is bad, and puts the old one back when
-//      the swap fails halfway;
-//   3. the snapshot selection in both rollback blocks picks by exact path set AND by instant
+//   2. the pi-knowledge backup block proves THIS run wrote a snapshot (the ID comes from the
+//      backup's own `--json` summary; a failed backup printed a stale `preexisting` ID and exited
+//      0), and the pi-knowledge rollback block, run against a sandboxed $HOME and stub
+//      `restic`/`mv`/`cp`, never touches the live database when the restore is bad, puts the old
+//      one back when the swap fails halfway, and never leaves a half-written settings.json;
+//   3. the snapshot selection in both documents picks by exact path set AND by host AND by instant
 //      (restic writes RFC3339 with offsets, so `17:00:00+09:00` - which is 08:00Z - sorts after
-//      `16:00:00Z` as a string while being eight hours older);
+//      `16:00:00Z` as a string while being eight hours older; and a snapshot of the same paths and
+//      tag written by another machine - a later `time` - used to win, the review's `foreign`);
 //   4. rules about pasted commands that a syntax check cannot see: one block never runs two
 //      rollback mechanisms, a restore target is always a fresh `mktemp -d`, `--ready`'s exit
 //      code is checked instead of ignored, a backup block never swallows its own failures, and
-//      the vector-truncation gate canonicalises the path before matching it;
-//   5. the rollback block's own gates: the restored database must be one SQLite opens (a file
-//      with a correct 16-byte header and garbage after it is not), the snapshot's settings.json
-//      must really pin 0.12.0 in `packages` (not in a `note`, not `0.12.0-beta.1`), and a failed
-//      `cp` must not leave a swapped-in database behind.
+//      the vector-truncation gate canonicalises the library root AND the vector file;
+//   5. the rollback block's own gates: the restored database must be one SQLite opens and that
+//      has the three pi-knowledge tables (a plain library with one `documents` table is not a
+//      rollback point), the snapshot's settings.json must pin pi-knowledge EXACTLY once at 0.12.0
+//      in `packages` (not in a `note`, not `0.12.0-beta.1`, not alongside 0.15.0), and a failed
+//      `cp` must not leave a swapped-in database or a truncated config behind;
+//   6. the acceptance entry point refuses `--test-name-pattern`/`--test-skip-pattern`/`--test-only`:
+//      with a pattern that matches nothing Node reports each FILE as one passing case, so
+//      `bash scripts/run-tests.sh` printed `8/8` and exited 0 after running zero cases.
 //
 // Inventory - `node --test scripts/docs-commands.test.mjs` prints the count; the number is not
 // written here (a hand-maintained total claimed 8 while 9 cases existed).
@@ -116,6 +123,35 @@ function trackedTestFiles() {
   assert.equal(result.status, 0, 'git ls-files failed: ' + result.stderr);
   return result.stdout.split('\n').map((line) => line.trim()).filter(Boolean).sort();
 }
+
+test('the acceptance entry point refuses a flag that hides test cases', () => {
+  // The eighth review's C13: `NODE_OPTIONS=--test-name-pattern=review-probe-no-match bash
+  // scripts/run-tests.sh` printed `8/8` and exited 0. Those eight were FILE-level results - with a
+  // pattern that matches nothing Node reports each file as one passing case - so the run reported
+  // a green suite that had executed none of the declared cases. The runner now rejects the filter
+  // flags (from the environment or from its own arguments) before starting node.
+  const runner = path.join(AGENT, 'scripts', 'run-tests.sh');
+  for (const [where, args, env] of [
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '--test-name-pattern=review-probe-no-match' }],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '--test-only' }],
+    ['arguments', ['--test-name-pattern=review-probe-no-match'], {}],
+    ['arguments', ['--test-only'], {}],
+    ['arguments', ['--test-skip-pattern=review'], {}],
+  ]) {
+    const result = spawnSync('bash', [runner, ...args], {
+      encoding: 'utf8', timeout: 60000, env: { ...process.env, ...env },
+    });
+    assert.equal(result.status, 2,
+      'a filter from ' + where + ' must be refused: ' + result.stdout + result.stderr);
+    assert.match(result.stderr, /hides test cases/, where + ' ' + result.stderr);
+    assert.doesNotMatch(result.stdout, /tracked test file/, 'no test file may be started');
+  }
+
+  // Control: without a filter the script still hands the tracked list to node --test, so the
+  // refusal above is not a script that refuses everything.
+  const text = fs.readFileSync(runner, 'utf8');
+  assert.match(text, /exec node --test "\$@" "\$\{files\[@\]\}"/);
+});
 
 test('the test-file list in docs/pi-upgrade.md matches the repository', () => {
   // The doc said "these 7 *.test.mjs" while the repository tracked 8; the missing one carried 9
@@ -237,102 +273,201 @@ function configSyncProblem(text) {
   return 'copies magic-context.jsonc without a `test -ef` check (the two paths can be one inode, and cp then exits 1)';
 }
 
-/** The python program a rollback block pipes stdin into. */
+/** Every `python3 -c '…'` program in a fence, in order. Heredocs are not `-c` programs. */
+function pythonPrograms(text) {
+  const programs = [];
+  const marker = "python3 -c '";
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(marker, from);
+    if (at < 0) return programs;
+    const start = at + marker.length;
+    const end = text.indexOf("'", start);
+    assert.ok(end > 0, 'unterminated python program');
+    programs.push(text.slice(start, end));
+    from = end + 1;
+  }
+}
+
+/**
+ * The rollback selector: the `python3 -c` program of the fence that restores from a snapshot.
+ *
+ * It takes `host` and the expected paths as argv. That is the eighth review's point - the filter
+ * used to be "tag + path set", and a snapshot of the same paths and tag written by another machine
+ * (a later `time`) won the sort, so the rollback restored someone else's data (`foreign`).
+ */
 function selectionProgram(file) {
-  // `restore` too: docs/pi-knowledge-validation.md also has an indented selector after the
-  // backup step (it prints `short_id time` for a single path), and that one is not a rollback.
   const fence = bashFences(file).find((entry) => entry.text.includes('snapshots --tag')
     && entry.text.includes('python3 -c') && entry.text.includes('restore'));
   assert.ok(fence, 'no snapshot-selection fence in ' + file);
-  // The python program uses only double quotes, so the first `'` after the marker closes it.
-  const marker = "python3 -c '";
-  const at = fence.text.indexOf(marker);
-  assert.ok(at >= 0, 'cannot locate python3 -c in ' + file + ':' + fence.start);
-  const rest = fence.text.slice(at + marker.length);
-  const end = rest.indexOf("'");
-  assert.ok(end > 0, 'unterminated python program in ' + file + ':' + fence.start);
-  return rest.slice(0, end);
+  const program = pythonPrograms(fence.text).find((text) => text.includes('rows[-1]["short_id"]'));
+  assert.ok(program, 'no selector program in ' + file + ':' + fence.start);
+  return program;
 }
 
-const runSelection = (program, rows) => spawnSync('python3', ['-c', program], {
+const runSelection = (program, rows, args = []) => spawnSync('python3', ['-c', program, ...args], {
   input: JSON.stringify(rows), encoding: 'utf8',
 });
 
-test('the single-path backup query in the knowledge doc also sorts by instant', () => {
-  // The seventh review's input: `18:30+09:00` is 09:30Z and `13:40Z` is later, but as strings
-  // `13:40Z` sorts first, so `rows[-1]` printed the OLDER snapshot (`old-zone`). The query is the
-  // one after the backup step: it prints `short_id time` and has no `restore` in the fence.
+const HOST = os.hostname();
+const PAIR = ['/home/xy/.pi/knowledge', '/home/xy/.pi/agent/settings.json'];
+const UPGRADE_PAIR = ['/home/xy/.pi/agent', '/home/xy/.config/cortexkit'];
+
+/**
+ * Run the knowledge doc's backup fence against a stub `restic`.
+ *
+ * The fence is the one that backs up with `--json` and reads `message_type == "summary"`; each
+ * scenario steers whether the backup reports a summary, whether it fails, and what the
+ * single-snapshot verification prints. `HOME` is a sandbox, so `~/.pi/knowledge` resolves there.
+ */
+function backupSandbox(t, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-backup-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(path.join(home, '.pi', 'knowledge'), { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  const summary = options.summary === undefined
+    ? JSON.stringify({ message_type: 'summary', files_new: 1, snapshot_id: 'a1b2c3d4e5f60718' })
+    : options.summary;
+  const row = options.snapshotHost
+    ? options.snapshotHost + '  pre-knowledge-upgrade  ' + path.join(home, '.pi', 'knowledge')
+    : HOST + '  pre-knowledge-upgrade  ' + path.join(home, '.pi', 'knowledge');
+
+  fs.writeFileSync(path.join(bin, 'restic'), [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    'case "$*" in',
+    '  *backup*)',
+    options.backupExit
+      ? '    echo "stub restic: cannot read some files" >&2\n    exit ' + options.backupExit
+      : '    :',
+    summary === null ? '' : "    printf '%s\\n' " + shQuote(summary),
+    '    ;;',
+    '  *snapshots*)',
+    '    printf "%s\\n" ' + shQuote(row),
+    '    ;;',
+    '  *) exit 2 ;;',
+    'esac',
+  ].filter(Boolean).join('\n'));
+  fs.chmodSync(path.join(bin, 'restic'), 0o755);
+
   const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
-    .find((entry) => entry.text.includes('snapshots --tag') && entry.text.includes('python3 -c')
-      && !entry.text.includes('restore'));
-  assert.ok(fence, 'no single-path snapshot query in docs/pi-knowledge-validation.md');
-  const marker = "python3 -c '";
-  const at = fence.text.indexOf(marker);
-  const program = fence.text.slice(at + marker.length, at + marker.length + fence.text.slice(at + marker.length).indexOf("'"));
+    .find((entry) => entry.text.includes('backup') && entry.text.includes('message_type'));
+  assert.ok(fence, 'no backup fence in docs/pi-knowledge-validation.md');
+  const script = path.join(root, 'backup.sh');
+  fs.writeFileSync(script, fence.text + '\n');
+  const result = spawnSync('bash', [script], {
+    encoding: 'utf8', env: { ...process.env, PATH: bin + ':' + process.env.PATH, HOME: home },
+  });
+  return { root, home, result, fence };
+}
 
-  const rows = [
-    { short_id: '11111111', time: '2026-11-20T18:30:00+09:00', paths: ['/home/xy/.pi/knowledge'] },
-    { short_id: '22222222', time: '2026-11-20T13:40:00Z', paths: ['/home/xy/.pi/knowledge'] },
-  ];
-  const picked = runSelection(program, rows);
-  assert.equal(picked.status, 0, picked.stderr);
-  assert.match(picked.stdout, /^22222222 2026-11-20T13:40:00Z$/m,
-    'the later instant (13:40Z) must win, not the string-later 18:30+09:00');
+test('the backup block proves THIS run wrote a snapshot, not that one exists', (t) => {
+  // The eighth review's false positive: `restic backup` exited 11, the block still asked "is there
+  // a snapshot with this tag?" and printed the ID of the snapshot the previous round had written
+  // (`preexisting`), exiting 0. The ID now comes from the backup's own `--json` summary.
+  const happy = backupSandbox(t);
+  assert.equal(happy.result.status, 0, happy.result.stderr);
+  assert.match(happy.result.stdout, /a1b2c3d4e5f60718/, 'the ID of this backup is printed');
+  assert.match(happy.result.stdout, /已落盘/);
 
-  // Still fail-closed when no snapshot has that exact path.
-  const missing = runSelection(program, [{ ...rows[0], paths: ['/elsewhere'] }]);
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /no snapshot with exactly/);
+  // 1) the backup fails: nothing is printed as if it had worked.
+  const failed = backupSandbox(t, { backupExit: 11 });
+  assert.notEqual(failed.result.status, 0, 'a failed backup must stop the block');
+  assert.doesNotMatch(failed.result.stdout, /已落盘|a1b2c3d4e5f60718/,
+    'the block must not print an ID after a failed backup');
+
+  // 2) the backup exits 0 but reports no summary/snapshot_id: still not a success.
+  const noSummary = backupSandbox(t, { summary: null });
+  assert.notEqual(noSummary.result.status, 0);
+  assert.match(noSummary.result.stderr + noSummary.result.stdout, /summary|snapshot_id/);
+
+  // 3) the ID exists, but the snapshot it names belongs to another host: the post-check refuses
+  //    it (the selectors filter by hostname for the same reason).
+  const foreign = backupSandbox(t, { snapshotHost: 'other-machine' });
+  assert.notEqual(foreign.result.status, 0, 'a foreign snapshot must not be accepted as this run');
+  assert.doesNotMatch(foreign.result.stdout, /已落盘/);
+
+  // The rules the block needs, checked on the fence itself so a rewrite cannot drop them.
+  assert.match(happy.fence.text, /set -euo pipefail/, 'a failing command must stop the block');
+  assert.match(happy.fence.text, /: "\$\{SNAP:\?/, 'an empty ID must not be printed like a good one');
+  assert.match(happy.fence.text, /grep -F "\$HOST"/, 'the post-check must verify the host');
 });
 
-test('snapshot selection takes the newest exact path set, never --latest 1', () => {
+test('snapshot selection takes the newest exact path set from THIS host, never --latest 1', () => {
   const program = selectionProgram(path.join(DOCS, 'pi-knowledge-validation.md'));
-  // Shape taken from a real restic 0.18.1 `snapshots --json`: the same pair of paths, backed up
-  // by two hosts with the same tag. `--latest 1` (grouped by host+paths) returns both rows, so
-  // the old `assert len(rows)==1` exited 1 on a healthy repository.
-  const pair = ['/home/xy/.pi/knowledge', '/home/xy/.pi/agent/settings.json'];
+  // Shape taken from a real restic 0.18.1 `snapshots --json` (see the temp repository in the
+  // CHANGELOG evidence): the same pair of paths and the same tag, backed up by two hosts.
+  // `--latest 1` (grouped by host+paths) returns both rows, so `assert len(rows)==1` exited 1 on a
+  // healthy repository; and a selector that ignores `hostname` takes the foreign, newer one.
   const rows = [
-    { short_id: 'aaaaaaaa', time: '2026-11-20T10:00:00Z', hostname: 'nixos', paths: pair },
-    { short_id: 'bbbbbbbb', time: '2026-11-20T12:00:00Z', hostname: 'other', paths: pair },
-    { short_id: 'cccccccc', time: '2026-11-20T13:00:00Z', hostname: 'nixos', paths: ['/home/xy/.pi/knowledge'] },
+    { short_id: 'aaaaaaaa', time: '2026-11-20T10:00:00Z', hostname: HOST, paths: PAIR },
+    { short_id: 'bbbbbbbb', time: '2026-11-20T12:00:00Z', hostname: 'other', paths: PAIR },
+    { short_id: 'cccccccc', time: '2026-11-20T13:00:00Z', hostname: HOST, paths: ['/home/xy/.pi/knowledge'] },
   ];
-  const picked = runSelection(program, rows);
+  const picked = runSelection(program, rows, [HOST, ...PAIR]);
   assert.equal(picked.status, 0, picked.stderr);
-  assert.equal(picked.stdout.trim(), 'bbbbbbbb', 'the newest snapshot with the exact pair wins');
+  assert.equal(picked.stdout.trim(), 'aaaaaaaa',
+    'the newest snapshot of this host with the exact pair wins; bbbbbbbb is another machine');
 
   // Fail closed: no snapshot with that exact path set is an error, not an empty ID that the
   // following `restore` would run with.
-  const missing = runSelection(program, rows.slice(2));
+  const missing = runSelection(program, rows.slice(2), [HOST, ...PAIR]);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /no snapshot with exactly/);
+
+  // A repository that only holds the foreign snapshot is a refusal, not a rollback from it.
+  const onlyForeign = runSelection(program, rows.slice(1, 2), [HOST, ...PAIR]);
+  assert.equal(onlyForeign.status, 1, 'a foreign-host snapshot is not a rollback point');
+  assert.match(onlyForeign.stderr, /no snapshot with exactly/);
 
   // The upgrade doc selects the other pair (agent dir + cortexkit config) the same way.
   const upgrade = selectionProgram(path.join(DOCS, 'pi-upgrade.md'));
   const upgradeRows = [
-    { short_id: 'dddddddd', time: '2026-11-20T09:00:00Z', hostname: 'nixos',
-      paths: ['/home/xy/.pi/agent', '/home/xy/.config/cortexkit', '/home/xy/.pi/knowledge'] },
-    { short_id: 'eeeeeeee', time: '2026-11-20T09:30:00Z', hostname: 'nixos',
-      paths: ['/home/xy/.pi/agent', '/home/xy/.config/cortexkit'] },
+    { short_id: 'dddddddd', time: '2026-11-20T09:00:00Z', hostname: HOST,
+      paths: [...UPGRADE_PAIR, '/home/xy/.pi/knowledge'] },
+    { short_id: 'eeeeeeee', time: '2026-11-20T09:30:00Z', hostname: HOST, paths: UPGRADE_PAIR },
+    { short_id: 'ffffffff', time: '2026-11-20T10:30:00Z', hostname: 'other', paths: UPGRADE_PAIR },
   ];
-  const upgradePick = runSelection(upgrade, upgradeRows);
+  const upgradePick = runSelection(upgrade, upgradeRows, [HOST, ...UPGRADE_PAIR]);
   assert.equal(upgradePick.status, 0, upgradePick.stderr);
-  assert.equal(upgradePick.stdout.trim(), 'eeeeeeee', 'a superset path set is a different group');
+  assert.equal(upgradePick.stdout.trim(), 'eeeeeeee',
+    'a superset path set is a different group, and ffffffff is another machine');
 
   // restic writes RFC3339 with an offset. String order put `17:00:00+09:00` after `16:00:00Z`
   // even though it happened an hour earlier, so the selectors rolled back to the older data.
   const offsets = [
-    { short_id: '11111111', time: '2026-11-20T17:00:00+09:00', hostname: 'nixos', paths: pair },
-    { short_id: '22222222', time: '2026-11-20T16:00:00Z', hostname: 'nixos', paths: pair },
+    { short_id: '11111111', time: '2026-11-20T17:00:00+09:00', hostname: HOST, paths: PAIR },
+    { short_id: '22222222', time: '2026-11-20T16:00:00Z', hostname: HOST, paths: PAIR },
   ];
   for (const file of ['pi-knowledge-validation.md', 'pi-upgrade.md']) {
-    const program = selectionProgram(path.join(DOCS, file));
-    const picked = runSelection(program, file === 'pi-upgrade.md'
-      ? offsets.map((row) => ({ ...row, paths: ['/home/xy/.pi/agent', '/home/xy/.config/cortexkit'] }))
-      : offsets);
+    const selector = selectionProgram(path.join(DOCS, file));
+    const args = file === 'pi-upgrade.md' ? [HOST, ...UPGRADE_PAIR] : [HOST, ...PAIR];
+    const picked = runSelection(selector, file === 'pi-upgrade.md'
+      ? offsets.map((row) => ({ ...row, paths: UPGRADE_PAIR }))
+      : offsets, args);
     assert.equal(picked.status, 0, file + ': ' + picked.stderr);
     assert.equal(picked.stdout.trim(), '22222222',
       file + ' must pick 16:00Z (the later instant), not 17:00+09:00');
   }
+});
+
+/** The same selector without the host filter, to prove the filter is what decides. */
+const withoutHostFilter = (program) => program.replace(/row\["hostname"\] == host and /, '');
+
+test('a selector without the host filter really picks the foreign snapshot', () => {
+  // Negative control for the test above: if the `hostname` condition were dropped (the eighth
+  // review's version), the newer foreign snapshot wins. Without this, a green run above could
+  // merely mean the fixture never contained a competing row.
+  const program = selectionProgram(path.join(DOCS, 'pi-knowledge-validation.md'));
+  const rows = [
+    { short_id: 'aaaaaaaa', time: '2026-11-20T10:00:00Z', hostname: HOST, paths: PAIR },
+    { short_id: 'bbbbbbbb', time: '2026-11-20T12:00:00Z', hostname: 'other', paths: PAIR },
+  ];
+  const broken = runSelection(withoutHostFilter(program), rows, [HOST, ...PAIR]);
+  assert.equal(broken.status, 0, broken.stderr);
+  assert.equal(broken.stdout.trim(), 'bbbbbbbb', 'the unfiltered selector takes the foreign row');
 });
 
 /** Resolve a command on the real PATH, so a stub can delegate to it without hard-coding /bin. */
@@ -353,17 +488,28 @@ function realCommand(name) {
 const SQLITE_HEADER = 'SQLite format 3\u0000';
 
 /**
- * A real, openable SQLite database with one table - what a restic snapshot of a live library
- * contains. The gates now ask SQLite, so a header-shaped fake cannot stand in for it.
+ * A real, openable SQLite database that looks like a pi-knowledge library.
+ *
+ * The three tables are the ones 0.12.0's own `SCHEMA_SQL` creates
+ * (`npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js:8-46`): `schema_version`,
+ * `knowledge_bases` and `chunks`. The gate now requires them, because a plain SQLite file with a
+ * single `documents` table also passed the old "at least one table" check while the real library
+ * had more - and a library without those tables is not a rollback point.
  */
-function realSqliteDb() {
+function realSqliteDb(statements) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-rollback-db-'));
   const file = path.join(dir, 'knowledge.db');
+  const program = statements || [
+    'con.execute("create table schema_version(version integer not null)")',
+    'con.execute("insert into schema_version(version) values (5)")',
+    'con.execute("create table knowledge_bases(id text primary key, name text not null)")',
+    'con.execute("create table chunks(id integer primary key, body text)")',
+    'con.execute("insert into chunks(body) values (\'known answer\')")',
+  ];
   const created = spawnSync('python3', ['-c', [
     'import sqlite3, sys',
     'con = sqlite3.connect(sys.argv[1])',
-    "con.execute('create table chunks(id integer primary key, body text)')",
-    "con.execute(\"insert into chunks(body) values ('known answer')\")",
+    ...program,
     'con.commit(); con.close()',
   ].join('\n'), file], { encoding: 'utf8' });
   if (created.status !== 0) {
@@ -419,18 +565,22 @@ function rollbackSandbox(options) {
     : options.snapshotSettings;
 
   // Stub restic: `snapshots --tag … --json` lists one snapshot of the pair; `snapshots ID`
-  // prints its metadata; `restore` writes the tree the snapshot would restore - or, when the
-  // scenario says the snapshot has no database/settings file, only the other half.
+  // prints its metadata (with a Host column, like restic 0.18.1); `restore` writes the tree the
+  // snapshot would restore - or, when the scenario says the snapshot has no database/settings
+  // file, only the other half. The hostname is the real one: the fence compares it against
+  // `$(hostname)`, and a scenario can ask for a snapshot recorded on another machine instead.
+  const snapshotHost = options.snapshotHost === undefined ? HOST : options.snapshotHost;
   fs.writeFileSync(path.join(bin, 'restic'), [
     '#!/usr/bin/env bash',
     'set -euo pipefail',
     'case "$*" in',
     '  *snapshots*--json*)',
-    "    printf '%s' '[{\"short_id\":\"abc12345\",\"time\":\"2026-11-20T10:00:00Z\",\"hostname\":\"nixos\","
-      + "\"paths\":[\"/home/xy/.pi/knowledge\",\"/home/xy/.pi/agent/settings.json\"]}]'",
+    "    printf '%s' '" + JSON.stringify([{ short_id: 'abc12345', time: '2026-11-20T10:00:00Z',
+      hostname: snapshotHost, paths: PAIR }]) + "'",
     '    ;;',
     '  *snapshots*)',
-    "    printf '%s\\n' 'abc12345  nixos  pre-knowledge-upgrade  /home/xy/.pi/knowledge  /home/xy/.pi/agent/settings.json'",
+    '    printf "%s\\n" ' + shQuote('abc12345  ' + snapshotHost
+      + '  pre-knowledge-upgrade  /home/xy/.pi/knowledge  /home/xy/.pi/agent/settings.json'),
     '    ;;',
     '  *restore*)',
     '    target="${@: -1}"',
@@ -460,23 +610,29 @@ function rollbackSandbox(options) {
     'fi',
     'exec "' + realCommand('mv') + '" "$@"',
   ].join('\n'));
-  // Stub cp: the scenario can make the settings.json restore fail. The review's case: `cp -a`
-  // returned 1 after both library moves, so the rollback exited 1 with the new library in place.
+  // Stub cp: the scenario can make the settings.json restore fail, or the way the review's stub
+  // did - corrupt the target, then exit 11. The eighth review's case: the target was the LIVE
+  // settings.json, so the block exited 1 with the library swapped back and the config left
+  // ``truncated''. With a temp file + rename the only file that can be damaged is a temporary.
   fs.writeFileSync(path.join(bin, 'cp'), [
     '#!/usr/bin/env bash',
     'printf "%s\\n" "$*" >> "' + path.join(root, 'cp-log') + '"',
-    'if [ "' + (options.failCp ? '1' : '0') + '" = "1" ]; then',
-    '  echo "stub cp: refusing to write settings.json" >&2',
-    '  exit 1',
-    'fi',
+    options.corruptCp
+      ? '    printf "%s" "truncated" > "${@: -1}"\n    echo "stub cp: wrote half a file" >&2\n    exit 11'
+      : '    :',
+    options.failCp
+      ? '    echo "stub cp: refusing to write settings.json" >&2\n    exit 1'
+      : '    :',
     'exec "' + realCommand('cp') + '" "$@"',
   ].join('\n'));
   fs.chmodSync(path.join(bin, 'restic'), 0o755);
   fs.chmodSync(path.join(bin, 'mv'), 0o755);
   fs.chmodSync(path.join(bin, 'cp'), 0o755);
 
+  // The backup fence also opens with `set -euo pipefail` and calls restic, so the rollback block
+  // is picked out by something only it has: the settings bail-out.
   const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
-    .find((entry) => entry.text.includes('set -euo pipefail') && entry.text.includes('restic'));
+    .find((entry) => entry.text.includes('set -euo pipefail') && entry.text.includes('settings_bail'));
   assert.ok(fence, 'no rollback fence found in docs/pi-knowledge-validation.md');
   const script = path.join(root, 'rollback.sh');
   fs.writeFileSync(script, fence.text + '\n');
@@ -540,12 +696,12 @@ test('the nix generation guard fails when both generation queries return nothing
  * point: an acceptance step that reads the system profile cannot tell whether the rollback
  * happened at all.
  */
-function nixAcceptanceSandbox({ current, active }) {
+function nixAcceptanceSandbox({ current, active, generations = [1, 2, 3, 4] }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nix-accept-'));
   const profile = path.join(root, 'profiles');
   const store = path.join(root, 'store');
   fs.mkdirSync(profile, { recursive: true });
-  for (const generation of [1, 2, 3, 4]) {
+  for (const generation of generations) {
     // Real directories: `readlink -f` has to resolve them, unlike the guard's name-only links.
     fs.mkdirSync(path.join(store, 'generation-' + generation), { recursive: true });
     fs.symlinkSync(path.join(store, 'generation-' + generation),
@@ -553,7 +709,11 @@ function nixAcceptanceSandbox({ current, active }) {
   }
   fs.symlinkSync(path.join(profile, 'system-' + current + '-link'), path.join(profile, 'system'));
   fs.mkdirSync(path.join(root, 'run'), { recursive: true });
-  fs.symlinkSync(path.join(store, 'generation-' + active), path.join(root, 'run', 'current-system'));
+  // `active: null` is the eighth review's other case: `/run/current-system` cannot be read at all
+  // (no link). Both `readlink`s then answer the empty string, and `'' != ''` is false.
+  if (active !== null) {
+    fs.symlinkSync(path.join(store, 'generation-' + active), path.join(root, 'run', 'current-system'));
+  }
 
   const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))
     .find((entry) => entry.text.includes('/run/current-system'));
@@ -584,6 +744,44 @@ test('the acceptance step reads the running system, not the system profile', () 
     assert.match(stale.result.stdout + stale.result.stderr, /激活的不是上一代/);
   } finally {
     fs.rmSync(stale.root, { recursive: true, force: true });
+  }
+});
+
+test('the acceptance step accepts the generation nixos-rebuild-ng actually activates', () => {
+  // The eighth review's layout: generations `18, 22*`. `rollback_temporary_profile` picks the
+  // largest NON-current generation (18), not `CUR-1` (21, which does not exist). The old check
+  // computed `22-1` and rejected a correct activation.
+  const gaps = nixAcceptanceSandbox({ current: 22, active: 18, generations: [18, 22] });
+  try {
+    assert.equal(gaps.result.status, 0, 'system-18-link is what the installed code rolls back to: '
+      + gaps.result.stderr);
+    assert.match(gaps.result.stdout, /active=.*generation-18/, gaps.result.stdout);
+  } finally {
+    fs.rmSync(gaps.root, { recursive: true, force: true });
+  }
+
+  // Control: activated generation 22 (i.e. nothing happened) must still fail in that layout, so
+  // the pass above is about generation 18 and not about accepting anything.
+  const noop = nixAcceptanceSandbox({ current: 22, active: 22, generations: [18, 22] });
+  try {
+    assert.notEqual(noop.result.status, 0);
+    assert.match(noop.result.stdout + noop.result.stderr, /激活的不是上一代/);
+  } finally {
+    fs.rmSync(noop.root, { recursive: true, force: true });
+  }
+});
+
+test('the acceptance step fails when the running system cannot be read at all', () => {
+  // Both `readlink`s returning the empty string used to satisfy `[ "$ACTIVE" != "$WANT" ]`, so the
+  // block printed `active= want=` and exited 0 without having verified anything.
+  const blind = nixAcceptanceSandbox({ current: 4, active: null });
+  try {
+    assert.notEqual(blind.result.status, 0, 'an unreadable /run/current-system must stop the block');
+    assert.doesNotMatch(blind.result.stdout, /active= want=/,
+      'an empty comparison must not be printed as if it compared something');
+    assert.match(blind.result.stdout + blind.result.stderr, /读不到 .*current-system/);
+  } finally {
+    fs.rmSync(blind.root, { recursive: true, force: true });
   }
 });
 
@@ -659,6 +857,17 @@ test('an unverifiable snapshot aborts before the live database is moved', () => 
     }],
     ['a snapshot whose settings.json is another version',
       { dbBytes: realSqliteDb(), snapshotSettings: JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }) }],
+    // The eighth review's two cases. `want in packages` is true when BOTH versions are listed, so
+    // the old gate printed "pinned to 0.12.0" for a config Pi could start at either version.
+    ['settings.json listing 0.12.0 and 0.15.0', {
+      dbBytes: realSqliteDb(),
+      snapshotSettings: JSON.stringify({ packages: ['npm:pi-knowledge@0.12.0', 'npm:pi-knowledge@0.15.0'] }),
+    }],
+    // And "at least one table" accepted any database: this one is openable, quick_check is ok, and
+    // it has a table - just not a pi-knowledge one.
+    ['a plain SQLite database with only a documents table', {
+      dbBytes: realSqliteDb(['con.execute("create table documents(id integer primary key, body text)")']),
+    }],
   ];
   for (const [name, options] of scenarios) {
     const { root, home, result } = rollbackSandbox(options);
@@ -714,6 +923,31 @@ test('a failed settings restore puts the old database back too', () => {
     assert.deepEqual(backupsAt(home), [], 'no half-swap may be left in the backup name');
     const parked = fs.readdirSync(path.join(home, '.pi')).filter((name) => name.startsWith('knowledge.failed-restore.'));
     assert.equal(parked.length, 1, 'the restored library is kept for inspection, not deleted');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a half-written settings.json is never left in place', () => {
+  // The eighth review's stub wrote garbage into the target and returned 11. With `cp -a` straight
+  // onto `~/.pi/agent/settings.json`, the block exited 1 with the library swapped back and the
+  // config left as `truncated`: a half-applied state nothing repaired. The block now copies to a
+  // temporary file in the same directory, verifies it, and renames it into place.
+  const { root, home, result } = rollbackSandbox({ dbBytes: realSqliteDb(), corruptCp: true });
+  try {
+    assert.notEqual(result.status, 0, 'a corrupt copy is an error');
+    assert.equal(fs.readFileSync(path.join(home, '.pi', 'agent', 'settings.json'), 'utf8'),
+      JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }),
+      'the live settings.json must keep its full content');
+    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n',
+      'and the old database must be back');
+    assert.deepEqual(backupsAt(home), []);
+    const agentDir = path.join(home, '.pi', 'agent');
+    assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes('.new.')), [],
+      'no temporary settings file may be left behind');
+    // The copy that failed was a temporary, never the live file: the cp log proves where it wrote.
+    const log = fs.readFileSync(path.join(root, 'cp-log'), 'utf8');
+    assert.doesNotMatch(log, /settings\.json\n/, 'cp must not write the live settings.json directly');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -794,13 +1028,13 @@ test('the vector-truncation gate resolves the path before it matches /tmp/kb-pro
   fs.mkdirSync(path.join(isolated, 'vectors'), { recursive: true });
   fs.writeFileSync(path.join(isolated, 'vectors', 'x.bin'), Buffer.alloc(64));
 
-  const runFence = (dir) => {
+  const runFence = (dir, binDir = bin) => {
     if (fs.existsSync(log)) fs.rmSync(log);
     const script = path.join(root, 'truncate.sh');
     fs.writeFileSync(script, fence.text + '\n');
     const result = spawnSync('bash', [script], {
       encoding: 'utf8',
-      env: { PATH: bin + ':' + process.env.PATH, HOME: root, PI_KNOWLEDGE_DIR: dir },
+      env: { PATH: binDir + ':' + process.env.PATH, HOME: root, PI_KNOWLEDGE_DIR: dir },
     });
     return {
       status: result.status,
@@ -825,4 +1059,112 @@ test('the vector-truncation gate resolves the path before it matches /tmp/kb-pro
   const allowed = runFence(isolated);
   assert.equal(allowed.status, 0, allowed.stderr);
   assert.match(allowed.calls, /-s 32 .*vectors\/x\.bin$/);
+
+  // The eighth review's remaining hole: the LIBRARY is inside /tmp/kb-probe-* but the file is a
+  // symlink to somewhere else. `ls` names it and `test -f` follows the link, so the old block
+  // handed an outside file to `truncate`. Canonicalising the file too closes it.
+  const linkedLib = path.join(probeRoot, 'linked', 'knowledge');
+  fs.mkdirSync(path.join(linkedLib, 'vectors'), { recursive: true });
+  fs.symlinkSync(path.join(outside, 'vectors', 'prod.bin'), path.join(linkedLib, 'vectors', 'linked.bin'));
+  assert.equal(fs.realpathSync(path.join(linkedLib, 'vectors', 'linked.bin')),
+    path.join(outside, 'vectors', 'prod.bin'), 'the fixture link really leaves the library');
+  const viaLink = runFence(linkedLib);
+  assert.notEqual(viaLink.status, 0, 'a vector that links out of the library must be refused');
+  assert.match(viaLink.stderr, /refusing/);
+  assert.equal(viaLink.calls, '', 'nothing outside vectors/ may be truncated');
+
+  // And the file enumeration itself may be wrong (the review replaced it with a recording stub
+  // that returned an ordinary file outside the library): the path is checked after resolution,
+  // so where it came from does not matter.
+  const binLs = path.join(root, 'bin-ls');
+  fs.mkdirSync(binLs, { recursive: true });
+  fs.writeFileSync(path.join(binLs, 'ls'),
+    '#!/usr/bin/env bash\nprintf "%s\\n" ' + shQuote(path.join(outside, 'vectors', 'prod.bin')) + '\n');
+  fs.chmodSync(path.join(binLs, 'ls'), 0o755);
+  const viaLs = runFence(isolated, binLs);
+  assert.notEqual(viaLs.status, 0, 'a bogus enumeration result must be refused');
+  assert.equal(viaLs.calls, '');
+});
+
+/**
+ * Run the mc-experiment rollback block against a sandbox whose `git` and `cp` can fail on demand.
+ *
+ * The eighth review's case: `git checkout` returning 8 (or `cp` returning 9) was followed by the
+ * log cleanup and `exit 0`, so a rollback that did nothing looked successful. The block now opens
+ * with `set -euo pipefail` (and uses `git restore --`, the form the other doc uses).
+ */
+function mcRollbackSandbox(t, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-mc-rollback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  const bin = path.join(root, 'bin');
+  const repoCopy = path.join(home, '.pi', 'agent', 'magic-context-config', 'cortexkit', 'magic-context.jsonc');
+  const live = path.join(home, '.config', 'cortexkit', 'magic-context.jsonc');
+  fs.mkdirSync(path.dirname(repoCopy), { recursive: true });
+  fs.mkdirSync(path.dirname(live), { recursive: true });
+  fs.mkdirSync(path.join(home, '.pi', 'agent', 'tmp'), { recursive: true });
+  fs.writeFileSync(repoCopy, '{ "repo": "rollback target" }\n');
+  fs.writeFileSync(path.join(home, '.pi', 'agent', 'tmp', 'mc-experiment-20261121.log'), 'log\n');
+  if (options.sameInode) fs.linkSync(repoCopy, live);
+  else fs.writeFileSync(live, '{ "live": "upgraded" }\n');
+  fs.mkdirSync(bin, { recursive: true });
+
+  fs.writeFileSync(path.join(bin, 'git'), [
+    '#!/usr/bin/env bash',
+    'printf "%s\\n" "$*" >> "' + path.join(root, 'git-log') + '"',
+    options.gitExit ? 'echo "stub git: restore failed" >&2\nexit ' + options.gitExit : 'exit 0',
+  ].join('\n'));
+  fs.writeFileSync(path.join(bin, 'cp'), [
+    '#!/usr/bin/env bash',
+    options.cpExit ? 'echo "stub cp: cannot copy" >&2\nexit ' + options.cpExit : 'exec "'
+      + realCommand('cp') + '" "$@"',
+  ].join('\n'));
+  fs.chmodSync(path.join(bin, 'git'), 0o755);
+  fs.chmodSync(path.join(bin, 'cp'), 0o755);
+
+  const fence = bashFences(path.join(DOCS, 'mc-experiment-design.md'))
+    .find((entry) => entry.text.includes('mc-experiment-') && /^\s*git (restore|checkout)/m.test(entry.text));
+  assert.ok(fence, 'no mc-experiment rollback block in docs/mc-experiment-design.md');
+  assert.doesNotMatch(fence.text, /^\s*git checkout --/m,
+    'the block must use `git restore --` like the other doc (the `checkout --` form is the one that was reviewed)');
+  const script = path.join(root, 'rollback.sh');
+  fs.writeFileSync(script, fence.text + '\n');
+  const result = spawnSync('bash', [script], {
+    encoding: 'utf8', env: { ...process.env, PATH: bin + ':' + process.env.PATH, HOME: home },
+  });
+  const logLeft = fs.readdirSync(path.join(home, '.pi', 'agent', 'tmp'))
+    .filter((name) => name.startsWith('mc-experiment-'));
+  return { result, home, repoCopy, live, logLeft };
+}
+
+test('the mc-experiment rollback stops when git restore or cp fails', (t) => {
+  // 1) `git restore` fails: the block must stop. The old one went on to `rm -f` the logs and
+  //    exited 0, so "the rollback ran" was a claim about nothing.
+  const gitFailed = mcRollbackSandbox(t, { gitExit: 8 });
+  assert.equal(gitFailed.result.status, 8, 'git\'s exit code must be the block\'s');
+  assert.equal(fs.readFileSync(gitFailed.live, 'utf8'), '{ "live": "upgraded" }\n',
+    'the live config must not be touched when git fails');
+  assert.deepEqual(gitFailed.logLeft, ['mc-experiment-20261121.log'],
+    'a failed rollback must not reach the log cleanup and still look finished');
+  assert.match(fs.readFileSync(path.join(gitFailed.home, '.pi', 'agent', 'magic-context-config',
+    'cortexkit', 'magic-context.jsonc'), 'utf8'), /rollback target/);
+
+  // 2) `cp` fails after git succeeded: same conclusion, and the live file keeps its content.
+  const cpFailed = mcRollbackSandbox(t, { cpExit: 9 });
+  assert.equal(cpFailed.result.status, 9, 'cp\'s exit code must reach the caller');
+  assert.equal(fs.readFileSync(cpFailed.live, 'utf8'), '{ "live": "upgraded" }\n');
+  assert.deepEqual(cpFailed.logLeft, ['mc-experiment-20261121.log']);
+
+  // 3) Control: both succeed, so the failures above are not "the block always fails".
+  const ok = mcRollbackSandbox(t);
+  assert.equal(ok.result.status, 0, ok.result.stderr);
+  assert.equal(fs.readFileSync(ok.live, 'utf8'), '{ "repo": "rollback target" }\n',
+    'the repository copy is copied over the live config');
+  assert.deepEqual(ok.logLeft, [], 'the log cleanup runs only after a successful rollback');
+
+  // 4) Same inode (this machine's real layout): the copy is skipped instead of failing, so the
+  //    documented block still exits 0 there.
+  const same = mcRollbackSandbox(t, { sameInode: true });
+  assert.equal(same.result.status, 0, same.result.stderr);
+  assert.match(same.result.stdout, /是同一个文件/);
 });

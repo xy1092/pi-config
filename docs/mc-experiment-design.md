@@ -138,12 +138,16 @@ bundle 算出，不要手算。旧文把这两个模型按 `1,000,000 × 60% ≈
 
 ```bash
 cd ~/.pi/agent
-git checkout -- magic-context-config/cortexkit/magic-context.jsonc
+# 任何一步失败就停：旧版没有 set -e，`git checkout` 返回 8 或 `cp` 返回 9 之后整块仍会继续清理日志
+# 并退出 0——回滚实际上没做成，但看起来是成功的。
+set -euo pipefail
+# 不用 `git checkout --`：与 docs/pi-upgrade.md 同一条规则，用 `git restore --` 加显式路径。
+git restore -- magic-context-config/cortexkit/magic-context.jsonc
 SRC=magic-context-config/cortexkit/magic-context.jsonc
 DST=~/.config/cortexkit/magic-context.jsonc
 # 本机两处是同一个 inode（`stat -L -c '%d:%i'` 同为 `66309:28578829`）：直接 `cp SRC DST` 会得到
-# `cp: '…' 与 '…' 为同一文件` 并退出 1。先判同文件，是就不用拷（上面 git checkout 会重建文件、断开硬链，
-# 但 checkout 没实际改动时两处仍是同一个 inode）。
+# `cp: '…' 与 '…' 为同一文件` 并退出 1。先判同文件，是就不用拷（上面 git restore 会重建文件、断开硬链，
+# 但 restore 没实际改动时两处仍是同一个 inode）。
 if [ "$SRC" -ef "$DST" ]; then
   echo "$SRC 与 $DST 是同一个文件，无需复制"
 else

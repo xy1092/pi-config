@@ -47,21 +47,30 @@ done
 ```
 
 现在裸 `node --test` 与 `run-tests.sh` 跑的是同一批文件、同一份总数；`node scripts/pi-doc-numbers.mjs`
-的 `== discovery` 一节按 Node 自己的发现规则（`*.test`/`*-test`/`*_test`/`test-*`/`test`
-加 `test/**`，含 `tmp/`，只跳 `node_modules` 与点目录）把这件事变成一条闸门：出现多余文件、
-或清单里的文件不在这些规则里，脚本就退出 1，而不是只在报告里列一行。
+的 `== discovery` 一节按 Node 自己的发现规则把这件事变成一条闸门：出现多余文件、
+或清单里的文件不在这些规则里，脚本就退出 1，而不是只在报告里列一行。规则是 Node v24.21.0
+逐文件实测的：文件名形状 `*.test`/`*-test`/`*_test`/`test-*`/`test` 加 `test/**`（含 `tmp/`），
+**扩展名是 `js/cjs/mjs/ts/mts/cts`**（默认开类型剥离时 `.ts/.mts/.cts` 也在发现范围内，`.jsx/.tsx` 不在），
+只跳 `node_modules` 与点目录；`test-*` 是通配而不是 `test-?`，`test-.mjs` 也算。
+`scripts/pi-doc-numbers.test.mjs` 里有一条用例把同一组文件名交给真正的 `node --test`，
+再用 walker 的结果与之逐项对齐——两侧同时写错扩展名的情况，只有让 Node 自己回答才能发现。
+
+**跑测试的唯一入口是 `bash scripts/run-tests.sh`，它会拒绝会隐藏用例的过滤参数**：
+`NODE_OPTIONS=--test-name-pattern=…`（匹配不到任何用例时 Node 把**文件**当一条通过用例，
+于是打印 `8/8` 并退出 0）、`--test-only`（没有 `only` 标记时就什么都不跑）与
+`--test-skip-pattern` 都会被拒（退出 2）。要跑子集就点名文件，不要拿它的数字当整个套件。
 
 | 文件 | 用例数 | 覆盖的检查 | 负例来源 |
 |---|---|---|---|
-| `scripts/pi-doctor.test.mjs` | 60 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10、C2/C4–C7、第六轮四项与第七轮 C4/C6 的矩阵 |
+| `scripts/pi-doctor.test.mjs` | 62 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10、C2/C4–C7、第六轮四项、第七轮 C4/C6 与第八轮 C4/C6 的形状（百分号编码 + 畸形转义、前导零与 build metadata） |
 | `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗/预算/截断/IO | F2（budget=1/3、emoji 码点）、F3（注释与 frontmatter 交错）、C1（budget=86/109、空 frontmatter） |
 | `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析 + 真 Pi 加载 | F16（`subagents_enable` 必须在排除名单里） |
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
-| `scripts/docs-commands.test.mjs` | 14 | 文档里全部 bash 围栏（含缩进在列表里的）的语法 + 测试清单与入口对账 + 粘贴规则（单一回滚机制、`mktemp -d` 还原目标、`--ready` 退出码、备份块 `set -euo pipefail`、`$SNAP` 非空）+ Nix 代际闸门与 `test` 后的运行时验收 + 知识库回滚块的执行（真 SQLite 库、`packages` 精确匹配、`cp` 失败回退）+ 向量截断闸门规范化 + 选快照逻辑 | C3/C8/C9 与第七轮 BLOCKER（时间戳按字符串排、空代际退 0、伪库/错误配置、`cp` 失败半生效、`../..` 绕过前缀闸门） |
-| `scripts/pi-doc-numbers.test.mjs` | 16 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0） |
-| **合计** | **128** | | |
+| `scripts/docs-commands.test.mjs` | 20 | 文档里全部 bash 围栏（含缩进在列表里的）的语法 + 测试清单与入口对账 + 粘贴规则（单一回滚机制、`mktemp -d` 还原目标、`--ready` 退出码、备份块 `set -euo pipefail`、`$SNAP` 非空）+ 入口拒绝会隐藏用例的过滤参数 + Nix 代际闸门与 `test` 后的运行时验收（含 `18,22*` 与非空检查）+ 知识库备份块（ID 取自本次 backup 的 summary）+ 知识库回滚块的执行（真 SQLite 库且含知识库表、`packages` 恰好一条、`cp` 写坏目标后回退）+ 向量截断闸门（库根与文件两级规范化）+ 选快照逻辑（host 过滤） | C3/C8/C9 与第七/八轮 BLOCKER（时间戳按字符串排、空代际退 0、伪库/错误配置、`cp` 失败半生效、`../..` 与符号链接绕过闸门、外机快照、`--test-name-pattern` 验收入口仍给绿灯） |
+| `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
+| **合计** | **137** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -183,20 +192,24 @@ restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade
 # for each host and path`）。只加 `--path` 不够：它只筛掉不含该路径的快照，分组还是按
 # host+paths，同一对路径被另一台机器用同标签备份过就会给出两条（实测：两份快照、不同
 # host、同路径对 → `--latest 1 --json` 返回 2 条）。`--group-by ''` 也关不掉分组（实测同样 2 条）。
-# 所以取「路径集合完全相等、time 最新」的那一条；time 是带时区的 RFC3339，**必须按时刻比**，
+# 所以筛三个条件：**host 是本机** + 路径集合完全相等 + time 最新。host 不能省：本机临时仓库
+# 实测用 `--host other-machine` 把同一对路径同一标签再备一次，只按路径+标签筛会选中外机那条
+# 更新的快照（`foreign`），还原出来是别人的数据。time 是带时区的 RFC3339，**必须按时刻比**，
 # 不能按字符串：`17:00:00+09:00`（= 08:00Z）排在 `16:00:00Z` 后面，但它实际早 8 小时。
 SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
 import json, sys
 from datetime import datetime, timezone
 
+host, want = sys.argv[1], sorted(sys.argv[2:])
+
 def at(row):
     return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
 
-want = sorted(["/home/xy/.pi/agent", "/home/xy/.config/cortexkit"])
-rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
+rows = [row for row in json.load(sys.stdin)
+        if row["hostname"] == host and sorted(row["paths"]) == want]
 rows.sort(key=at)
-assert rows, "no snapshot with exactly " + str(want)
-print(rows[-1]["short_id"])')
+assert rows, "no snapshot with exactly " + str(want) + " from host " + host
+print(rows[-1]["short_id"])' "$(hostname)" /home/xy/.pi/agent /home/xy/.config/cortexkit)
 # 空 ID 会让后面的 restore 用错快照（python 已经 assert 过，这里再防一次变量为空）
 : "${SNAP:?没有选中快照：先确认 backup 真的落了盘}"
 echo "$SNAP"
@@ -215,6 +228,7 @@ echo "$SNAP"
 **日常备份不含 Magic Context 回滚所需的两处**：`scripts/backup-restic.sh` 用 `--exclude="$HOME/.pi/agent/vendor"` 把 MC 包本体（含 `pi-magic-context`）排除了，`~/.config/cortexkit` 也不在它列举的备份路径里（只备份了 `.config/{niri,clavis,magpie,fish,kitty,fcitx5,herdr}`）。因此 MC 的回滚是两段：`magic-context-storage/` 从 Restic 恢复；包版本与配置靠 git（`extensions/`、`magic-context-config/cortexkit/magic-context.jsonc`、`settings.json` 的 `packages` 条目）或升级前的手工快照。升级前把线上配置同步回仓库副本，这样 git 里才有可回滚的那份：
 
 ```bash
+set -euo pipefail                # `cp` 失败（返回 9）就停：旧版下一行 `git status` 成功，整块退出 0
 SRC=~/.config/cortexkit/magic-context.jsonc
 DST=~/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc
 # 本机这两处是**同一个文件**（`stat -L -c '%d:%i'` 两行同为 `66309:28578829`，`test -ef` 成立，
@@ -225,7 +239,7 @@ if [ "$SRC" -ef "$DST" ]; then
 else
   cp -- "$SRC" "$DST"
 fi
-git -C ~/.pi/agent status        # 两处副本一致后再升级
+git -C ~/.pi/agent status        # 两处副本一致后再升级（上一行成功才算数）
 ```
 
 回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
@@ -233,7 +247,9 @@ git -C ~/.pi/agent status        # 两处副本一致后再升级
 ```bash
 set -euo pipefail                      # 任何一步失败就停，下面的替换不会带着半成品执行
 REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；交互 shell 里没有 $RESTIC_REPOSITORY
-# 选 ID：按标签筛出候选，再要求路径集合**完全等于这次备份的那一对**，取 time 最新的一条。
+# 选 ID：按标签筛出候选，再要求 **host 是本机** 且路径集合**完全等于这次备份的那一对**，
+#    取 time 最新的一条。host 不能省：同一对路径、同一标签被别的机器备过时，只按路径+标签筛
+#    会选中外机那条更新的快照（本机临时仓库实测：`--host other-machine` 再备一次 → `foreign`）。
 #    不靠 `--latest 1`：它按 host+paths 分组，同一对路径被别的机器备份过就会给两条（实测 2 条）；
 #    也不加 `--group-by`：0.18.1 带它时 `--json` 输出的是 [{group_key, snapshots:[…]}] 分组结构。
 #    time 是带时区的 RFC3339，按**时刻**排，不按字符串：`17:00:00+09:00` 在字符串序上排在
@@ -242,19 +258,23 @@ SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
 import json, sys
 from datetime import datetime, timezone
 
+host, want = sys.argv[1], sorted(sys.argv[2:])
+
 def at(row):
     return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
 
-want = sorted(["/home/xy/.pi/agent", "/home/xy/.config/cortexkit"])
-rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
+rows = [row for row in json.load(sys.stdin)
+        if row["hostname"] == host and sorted(row["paths"]) == want]
 rows.sort(key=at)
-assert rows, "no snapshot with exactly " + str(want)
-print(rows[-1]["short_id"])')
+assert rows, "no snapshot with exactly " + str(want) + " from host " + host
+print(rows[-1]["short_id"])' "$(hostname)" /home/xy/.pi/agent /home/xy/.config/cortexkit)
+: "${SNAP:?没有选中快照：先确认 backup 真的落了盘}"
 echo "$SNAP"
-# 复核这条快照自己的 tags 与 paths（不是根据分组名猜的；0.18.1 里查单条是 snapshots ID，
-# 没有 `snapshot` 这个子命令）
+# 复核这条快照自己的 tags、paths 与 host（不是根据分组名猜的；0.18.1 里查单条是 snapshots ID，
+# 没有 `snapshot` 这个子命令，输出带 Host 列）
 restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-upgrade'
 restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/agent'
+restic -r "$REPO" snapshots "$SNAP" | grep -F "$(hostname)"
 # 还原到一个**本次新建的空目录**：restic restore 不删除目标里快照没有的文件，固定用
 # /tmp/restore 时上一次还原留下的文件会冒充这一次的产物，再用 `ls` 看目录名就更容易被骗。
 TMPROOT=$(mktemp -d)
@@ -329,12 +349,33 @@ if [ -z "$CUR" ] || [ "$CUR" -lt 2 ] 2>/dev/null; then
   echo "无法解析当前代际（CUR='$CUR'），无法确认激活的是哪一代" >&2
   exit 1
 fi
+# 期望的那一代**不是** `CUR-1`：已装的 nixos-rebuild-ng 26.05 里 `test --rollback` 走
+# `rollback_temporary_profile`（nix.py:614），它遍历 `get_generations_from_nix_env` 的**升序**代际
+# 列表（nix.py:487-490 按 id 排序），把每个非当前代际依次赋给 previous_gen_id 且不 break，所以
+# 选中的是**非当前代际里 id 最大的那一代**。代际是 `18,22*` 时它选 18，而不是 22-1=21（21 不存在）
+# ——按 `CUR-1` 检查会把一次正确的激活判成“不是上一代”。
+PREV=$(ls -d /nix/var/nix/profiles/system-[0-9]*-link 2>/dev/null \
+  | sed 's|.*system-\([0-9]\{1,\}\)-link|\1|' | grep -vx "$CUR" | sort -n | tail -1)
+if [ -z "$PREV" ]; then
+  echo "找不到非当前的代际（CUR=$CUR）：没有可回退的目标，激活结果无法核对" >&2
+  exit 1
+fi
 ACTIVE=$(readlink /run/current-system)                                   # 实际运行的 store path
-WANT=$(readlink -f "/nix/var/nix/profiles/system-$((CUR - 1))-link")      # 期望回到的上一代
+# 两个 `readlink` 都失败时旧写法打印 `active= want=` 并退出 0（空串等于空串），
+# 也就是“什么都没读到”被当成了“激活正确”。
+if [ -z "$ACTIVE" ]; then
+  echo "读不到 /run/current-system：无法确认实际激活的是哪一代" >&2
+  exit 1
+fi
+WANT=$(readlink -f "/nix/var/nix/profiles/system-$PREV-link")            # 期望激活的那一代
+if [ -z "$WANT" ]; then
+  echo "解析不到 system-$PREV-link 的 store path：无法核对激活结果" >&2
+  exit 1
+fi
 readlink /nix/var/nix/profiles/system    # 仍是 $CUR：test 不动 profile，这是正常的
 echo "active=$ACTIVE want=$WANT"
 if [ "$ACTIVE" != "$WANT" ]; then
-  echo "激活的不是上一代：active=$ACTIVE want=$WANT" >&2
+  echo "激活的不是上一代（非当前代际里 id 最大的那一代 system-$PREV-link）：active=$ACTIVE want=$WANT" >&2
   exit 1
 fi
 ```
@@ -343,7 +384,13 @@ fi
 sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
 ```
 
-两行 `readlink` 与 `ls -d | sort -V | tail -1` 要指向同一个编号，否则当前不是最高代（上面那段
+上面验收块里的 `PREV` 就是这套规则的产物：**非当前代际里 id 最大的那一代**（`grep -vx "$CUR"`
+再用 `sort -n | tail -1`），而不是想当然的 `CUR-1`。代际是 `18,22*` 时 `test --rollback` 会去
+`system-18-link`，按 `22-1=21` 检查会把一次正确的激活判成失败（21 根本不存在）；反过来，两个
+`readlink` 都失败时 `ACTIVE` 与 `WANT` 都是空串，旧写法 `[ "$ACTIVE" != "$WANT" ]` 为假、
+打印 `active= want=` 并退出 0，所以这两处现在都先判空再比。
+
+`CUR` 与 `ls -d | sort -V | tail -1` 要指向同一个编号，否则当前不是最高代（上面那段
 `test "$CUR" != "$TOP"` 就是这个闸门）。不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：
 `system -> …` 这一行排在名称序第一位，`tail -3` 会把它截掉（实测只输出
 `system-187-link`、`system-188-link`、`system-189-link`，看不到指向当前代际的链接）。
