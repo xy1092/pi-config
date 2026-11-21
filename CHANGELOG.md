@@ -7,6 +7,10 @@
 - 知识库回滚要求先退出升级后启动的 Pi，使用 `BEGIN EXCLUSIVE` 拒绝活跃写事务；交换前同步旧配置和事务日志，提交/回退期间推迟 SIGINT/SIGTERM，SIGKILL 后重跑先恢复两者并非零退出。日志失败时的人工恢复步骤写入知识库文档。
 - 归档改为全量预检后再重命名，普通失败撤销已完成操作；将配置同步、Nix 比较/运行时校验与生产知识库路径核对从文档移入集中脚本。两份文档的闸门调用保持单行，移除长 Bash 判断。
 - 修前证据使用只读 `git show 08472ce:scripts/pi-upgrade-gates.py` 加 `python3 -c`，由 `PI_UPGRADE_GATES_REF=08472ce` 驱动同一回归集，不创建基线脚本；实验夹具均在 `~/tmp`，真 Restic 每次先 init。既有 `backups/`、生产配置与服务均未改动。
+- 修前命令：`TMPDIR=$HOME/tmp PI_UPGRADE_GATES_REF=08472ce timeout 300 node --test --test-name-pattern='review-sol-5|archive-check' scripts/pi-upgrade-gates.test.mjs` → 7 tests / 0 pass / 7 fail，旧实现分别接受 WAL schema=6、删除状态成员、ACL 与活跃写锁，拒绝通用空 packages 配置，SIGINT 留下混合版本，后置归档冲突改变第一个文件。日志 `~/tmp/pi-upgrade-sol5-before.log`。
+- 最终数字归属已接线提交 `887cbe5`：`TMPDIR=$HOME/tmp timeout 600 bash scripts/run-tests.sh`、`TMPDIR=$HOME/tmp timeout 600 node --test`、`TMPDIR=$HOME/tmp timeout 600 node scripts/pi-doc-numbers.mjs` 均退出 0，173 tests / 173 pass / 0 fail；分项 62/4/8/4/3/19/34/17/22，discovery 正好 9 个文件。日志与退出码在 `~/tmp/pi-upgrade-sol5-{runner,bare,numbers}.{log,status}`；本条仅追加证据，不把数字回填到接线前提交。
+- 同提交 doctor 四模式由 `timeout 30 node scripts/pi-doctor.mjs --json [--modules core|memory|magpie]` 实跑为 24 PASS / 4 WARN / 0 FAIL、19/3/0、4/1/0、1/0/0，全部退出 0；两份文档 `timeout 10 bash -n` 分别 23/6 个围栏、失败均 0。原始核对在 `~/tmp/pi-upgrade-sol5-checks.json`；收尾 `pgrep -c -f '[n]ode --test'` 为 0，工作树仅有既有 observer 链接变化。
+- 过滤示例用 `NODE_OPTIONS=--test-name-pattern=THIS_NEVER_MATCHES_INDEPENDENT_REVIEW timeout 60 node --test` 实跑：9 tests / 9 pass / 0 fail、退出 0，说明过滤仍可能给出文件级假绿，正式验收入口继续拒绝过滤。生产 Restic 盘、真实 Nix/HM 激活与在线 Pi 模型调用未执行；WAL 空闲连接无法靠独占写事务识别，必须先退出全部 Pi。
 
 ## 2026-11-21 - review-sol-4：集中升级闸门与回滚资产验证
 
