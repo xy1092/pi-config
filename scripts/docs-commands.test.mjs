@@ -178,7 +178,7 @@ function backupFailureProblem(text) {
   return '';
 }
 
-test('a pasted block never mixes rollback mechanisms or ignores a preflight exit code', () => {
+test('a pasted block follows the safety rules: one rollback mechanism, checked exits, no self-copy', (t) => {
   // Negative cases first: each rule must flag the shape the review found.
   assert.equal(rollbackMechanisms('git restore -- AGENTS.md\ngit revert --no-edit HEAD'), true);
   assert.equal(rollbackMechanisms('git restore -- AGENTS.md'), false);
@@ -195,6 +195,10 @@ test('a pasted block never mixes rollback mechanisms or ignores a preflight exit
     /non-empty check/);
   assert.equal(backupFailureProblem('set -euo pipefail\nrestic -r "$R" backup ~/.pi --tag t\n'
     + 'SNAP=$(x)\n: "${SNAP:?none}"\necho "$SNAP"'), '');
+  assert.match(configSyncProblem('SRC=~/.config/cortexkit/magic-context.jsonc\n'
+    + 'cp -- "$SRC" ~/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc'),
+  /test -ef/);
+  assert.equal(configSyncProblem('if [ "$SRC" -ef "$DST" ]; then :; else cp -- "$SRC" "$DST"; fi'), '');
 
   // And the shipped docs must pass every rule.
   const problems = [];
@@ -208,10 +212,30 @@ test('a pasted block never mixes rollback mechanisms or ignores a preflight exit
       if (ready) problems.push(where + ' ' + ready);
       const backup = backupFailureProblem(fence.text);
       if (backup) problems.push(where + ' ' + backup);
+      const sync = configSyncProblem(fence.text);
+      if (sync) problems.push(where + ' ' + sync);
     }
   }
   assert.deepEqual(problems, []);
+
+  // The `-ef` rule is not cosmetic: on this machine the two magic-context.jsonc paths are one
+  // inode, and the documented `cp` answered `为同一文件` and exited 1. The scenario runs the real
+  // block against a sandbox $HOME where they are hardlinks, then against two distinct files.
+  mcConfigSyncChecks(t);
 });
+
+/**
+ * A block that copies one of the two live config files over a path that may be the same file.
+ *
+ * On this machine `~/.config/cortexkit/magic-context.jsonc` and the repo copy share one inode
+ * (`stat -L -c '%d:%i'` prints `66309:28578829` twice, `test -ef` is true), so the documented
+ * `cp A B` answered `cp: '…' 与 '…' 为同一文件` and exited 1. The block has to compare first.
+ */
+function configSyncProblem(text) {
+  if (!/magic-context\.jsonc/.test(text) || !/^\s*cp\b/m.test(text)) return '';
+  if (/\[.*-ef.*\]/.test(text)) return '';
+  return 'copies magic-context.jsonc without a `test -ef` check (the two paths can be one inode, and cp then exits 1)';
+}
 
 /** The python program a rollback block pipes stdin into. */
 function selectionProgram(file) {
@@ -694,6 +718,50 @@ test('a failed settings restore puts the old database back too', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+/**
+ * The `-ef` rule as an executable check.
+ *
+ * On this machine `~/.config/cortexkit/magic-context.jsonc` and the repo copy are the same inode
+ * (`stat -L -c '%d:%i'` prints `66309:28578829` twice, `test -ef` is true), so the documented
+ * `cp A B` answered `cp: '…' 与 '…' 为同一文件` and exited 1. This runs the real block in a
+ * sandbox $HOME where the two paths are hardlinks, then with two distinct files so the guard is
+ * not simply skipping the copy. Called from the paste-rule test above.
+ */
+function mcConfigSyncChecks(t) {
+  const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))
+    .find((entry) => entry.text.includes('SRC=~/.config/cortexkit/magic-context.jsonc'));
+  assert.ok(fence, 'no magic-context config sync block in docs/pi-upgrade.md');
+  assert.match(fence.text, /-ef/, 'the block must compare the two paths before copying');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-mc-sync-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  const src = path.join(home, '.config', 'cortexkit', 'magic-context.jsonc');
+  const dst = path.join(home, '.pi', 'agent', 'magic-context-config', 'cortexkit', 'magic-context.jsonc');
+  fs.mkdirSync(path.dirname(src), { recursive: true });
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.writeFileSync(src, '{ "live": true }\n');
+  fs.linkSync(src, dst);            // the real layout: one inode, two names
+  spawnSync('git', ['init', '-q', path.join(home, '.pi', 'agent')], { encoding: 'utf8' });
+
+  const script = path.join(root, 'sync.sh');
+  fs.writeFileSync(script, fence.text + '\n');
+  const run = () => spawnSync('bash', [script], { encoding: 'utf8', env: { ...process.env, HOME: home } });
+
+  const same = run();
+  assert.equal(same.status, 0, same.stderr + same.stdout);
+  assert.match(same.stdout, /是同一个文件/);
+  assert.doesNotMatch(same.stderr, /same file|为同一文件/);
+  assert.equal(fs.readFileSync(dst, 'utf8'), '{ "live": true }\n');
+
+  // Control: two distinct files are really synced, so the guard is not just skipping the copy.
+  fs.unlinkSync(dst);
+  fs.writeFileSync(dst, '{ "stale": true }\n');
+  const synced = run();
+  assert.equal(synced.status, 0, synced.stderr + synced.stdout);
+  assert.equal(fs.readFileSync(dst, 'utf8'), '{ "live": true }\n');
+}
 
 test('the vector-truncation gate resolves the path before it matches /tmp/kb-probe-*', (t) => {
   // The review's bypass: `/tmp/kb-probe-x/../../home/xy/.pi/knowledge` passes a textual prefix

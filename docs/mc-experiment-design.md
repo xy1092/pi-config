@@ -139,7 +139,16 @@ bundle 算出，不要手算。旧文把这两个模型按 `1,000,000 × 60% ≈
 ```bash
 cd ~/.pi/agent
 git checkout -- magic-context-config/cortexkit/magic-context.jsonc
-cp magic-context-config/cortexkit/magic-context.jsonc ~/.config/cortexkit/magic-context.jsonc
+SRC=magic-context-config/cortexkit/magic-context.jsonc
+DST=~/.config/cortexkit/magic-context.jsonc
+# 本机两处是同一个 inode（`stat -L -c '%d:%i'` 同为 `66309:28578829`）：直接 `cp SRC DST` 会得到
+# `cp: '…' 与 '…' 为同一文件` 并退出 1。先判同文件，是就不用拷（上面 git checkout 会重建文件、断开硬链，
+# 但 checkout 没实际改动时两处仍是同一个 inode）。
+if [ "$SRC" -ef "$DST" ]; then
+  echo "$SRC 与 $DST 是同一个文件，无需复制"
+else
+  cp -- "$SRC" "$DST"
+fi
 # 重启 Pi；如果数据库被迁移，用实验前的 snapshot 还原 magic-context-storage
 rm -f ~/.pi/agent/tmp/mc-experiment-*.log
 ```
