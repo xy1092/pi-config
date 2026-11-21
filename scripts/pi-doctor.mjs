@@ -352,10 +352,8 @@ const REDACTED_URL = '<url withheld: not an absolute http(s) URL>';
  * scheme and leaves `pw@host` in the path), and a string that does not parse at all (no host,
  * relative query, a space inside the userinfo) hides the secret from every regex that expects
  * the URL grammar. So: what parses is printed in the parser's own shape; what does not parse is
- * not printed at all.
+ * not printed at all. The query string and fragment are never printed either - see `redactUrl`.
  */
-/** Query keys whose value is a credential by name, in any casing. */
-const SECRET_PARAM = /key|token|secret|password|passwd|credential|auth|sig|session|code/i;
 
 /**
  * Remove `user:password@` wherever it ended up in a printed string.
@@ -369,6 +367,45 @@ function scrubUserinfo(text) {
   return String(text)
     .replace(/\/\/[^/?#\s]*@/g, '//<redacted>@')
     .replace(/[A-Za-z0-9._~%+-]+:[^\s/?#@]*@/g, '<redacted>@');
+}
+
+/**
+ * Undo percent-encoding until the text stops changing.
+ *
+ * `%2540` is `%40` is `@`, so one decode pass is not enough to see a credential that was
+ * encoded twice. Bounded on purpose: the input is a config string, not a fuzz target.
+ */
+function decodeRepeatedly(value) {
+  let current = String(value === undefined || value === null ? '' : value);
+  for (let round = 0; round < 3; round += 1) {
+    let next;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return current;
+    }
+    if (next === current) return current;
+    current = next;
+  }
+  return current;
+}
+
+/** Does this text contain the userinfo shape once percent-encoding is undone? */
+const USERINFO_IN_TEXT = /\/\/[^/?#\s]*@|[A-Za-z0-9._~%+-]+:[^\s/?#@]*@/;
+
+/**
+ * Does this text hide a `user:secret@` behind percent-encoding?
+ *
+ * A credential written as `%2F%2Falice%3Apw%40host` has no literal `:` or `@` for
+ * `scrubUserinfo`, and the URL parser hands a path segment back exactly as encoded - that is how a
+ * synthetic password reached --json while the magpie line stayed PASS. The `decoded !== raw` guard
+ * also keeps the output shape for a literal `name:secret@` in a path: `scrubUserinfo` turns just
+ * that run into `<redacted>@`, while only a credential invisible until decoded drops the segment.
+ */
+function hidesUserinfo(value) {
+  const raw = String(value === undefined || value === null ? '' : value);
+  const decoded = decodeRepeatedly(raw);
+  return decoded !== raw && USERINFO_IN_TEXT.test(decoded);
 }
 
 function redactUrl(value) {
@@ -387,14 +424,23 @@ function redactUrl(value) {
   if (url.hostname === '') return REDACTED_URL;
   url.username = '';
   url.password = '';
-  /** Query parameters named like a secret are values too: this script prints URLs. */
-  for (const key of [...url.searchParams.keys()]) {
-    if (SECRET_PARAM.test(key)) url.searchParams.set(key, '<redacted>');
-  }
-  // The fragment is never part of a request URL and is where OAuth implicit grants put
-  // `#access_token=...`. There is nothing useful to keep, so nothing of it is printed.
-  if (url.hash !== '') url.hash = '#<redacted>';
-  return scrubUserinfo(url.toString());
+  // Query string and fragment are dropped whole, not filtered.
+  //
+  // Every leak this line has had lived in them: `?token=…`, `?next=/alice:pw@x`,
+  // `?next=%2F%2Falice%3Apw%40host`, `#access_token=…`, and percent-encoded userinfo in the path.
+  // Each fix was a new guess about where the secret sits, and the next review found the next
+  // guess wrong. A diagnostic needs scheme, host, port and path - nothing after `?` or `#` -
+  // so the rule is now "print none of it" instead of "scrub what looks secret".
+  url.search = '';
+  url.hash = '';
+  // A path segment may still hide userinfo behind percent-encoding; a segment that decodes to
+  // one is not worth keeping, so the whole path becomes a placeholder.
+  if (hidesUserinfo(url.pathname)) url.pathname = '/<redacted>';
+  const shown = scrubUserinfo(url.toString());
+  // Last resort: a printed URL whose decoded form still contains userinfo is withheld whole.
+  // A false positive costs one diagnostic line; a false negative puts a password in --json.
+  if (hidesUserinfo(shown)) return REDACTED_URL;
+  return shown;
 }
 
 /**
@@ -454,6 +500,36 @@ function compareVersions(a, b) {
 }
 
 /**
+ * semver's prerelease ordering (https://semver.org/#spec-item-11).
+ *
+ * Numeric identifiers compare numerically and sort below alphanumeric ones; a shorter list sorts
+ * below a longer one that starts with it. The old fallback compared the two prerelease strings
+ * for equality, which is wrong in both directions: `0.49.12-rc.4` DOES satisfy `^0.49.12-rc.3`
+ * (semver.satisfies says true, the doctor said FAIL) while `0.49.13-rc.3` does NOT satisfy
+ * `~0.49.12-rc.3` (semver says false, the doctor said PASS).
+ */
+function comparePrerelease(a, b) {
+  const left = String(a).split('.');
+  const right = String(b).split('.');
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    if (i >= left.length) return -1;
+    if (i >= right.length) return 1;
+    const leftNumeric = /^\d+$/.test(left[i]);
+    const rightNumeric = /^\d+$/.test(right[i]);
+    if (leftNumeric && rightNumeric) {
+      const l = Number(left[i]);
+      const r = Number(right[i]);
+      if (l !== r) return l < r ? -1 : 1;
+    } else if (leftNumeric !== rightNumeric) {
+      return leftNumeric ? -1 : 1;
+    } else if (left[i] !== right[i]) {
+      return left[i] < right[i] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
  * Does the installed version satisfy the declared range?
  *
  * When the installed `semver` package is available it answers the question with npm's own
@@ -484,6 +560,7 @@ function satisfiesRange(version, range, semver) {
   const v = installedParts.core;
   const specParts = parseVersionParts(spec.replace(/^(?:\^|~|>=)\s*/, ''));
   const specPre = specParts ? specParts.pre : undefined;
+  const specCore = specParts ? specParts.core : undefined;
   // npm's default rule: a prerelease version satisfies a range only when the range names a
   // prerelease itself. parseVersion() used to drop `-beta.1`, so `0.49.12-beta.1` looked equal
   // to `0.49.12` and the fallback said PASS where the installed semver.satisfies says false.
@@ -494,12 +571,29 @@ function satisfiesRange(version, range, semver) {
       why: 'is a prerelease (' + String(version).trim() + ') and ' + spec + ' excludes prereleases',
     };
   }
-  if (installedParts.pre !== undefined && specPre !== undefined && installedParts.pre !== specPre) {
-    return {
-      checked: true,
-      ok: false,
-      why: 'prerelease ' + String(version).trim() + ' is not the prerelease named by ' + spec,
-    };
+  if (installedParts.pre !== undefined && specPre !== undefined) {
+    // The second half of npm's rule: the comparator must be on the same [major, minor, patch]
+    // tuple as the installed prerelease. `~0.49.12-rc.3` therefore does not reach
+    // `0.49.13-rc.3`, even though 0.49.13 is numerically inside the tilde range.
+    if (compareVersions(v, specCore) !== 0) {
+      return {
+        checked: true,
+        ok: false,
+        why: 'prerelease ' + String(version).trim() + ' does not share the x.y.z of ' + spec
+          + ' (' + specCore.join('.') + ' vs ' + v.join('.') + '); npm only matches a prerelease'
+          + ' against a comparator on the same x.y.z',
+      };
+    }
+    // Same tuple, name <= installed: `0.49.12-rc.4` is inside `^0.49.12-rc.3`, and the exact
+    // equality the old code demanded is what turned that PASS into a FAIL.
+    if (comparePrerelease(installedParts.pre, specPre) < 0) {
+      return {
+        checked: true,
+        ok: false,
+        why: 'prerelease ' + String(version).trim() + ' sorts below the ' + specPre
+          + ' named by ' + spec,
+      };
+    }
   }
   const base = (text) => parseVersion(text);
   const upperOf = (start, kind) => {
@@ -533,8 +627,18 @@ function satisfiesRange(version, range, semver) {
   }
   const exact = base(spec);
   if (!exact) return { checked: false };
-  const ok = compareVersions(v, exact) === 0;
-  return { checked: true, ok, why: ok ? '' : 'not exactly ' + spec };
+  // An exact comparator pins the prerelease as well: `0.49.12-rc.3` must not be satisfied by the
+  // release `0.49.12`. The old comparison looked only at the numeric triple, so a deployment
+  // running the release of a version that was declared as an rc passed the doctor.
+  const samePre = String(installedParts.pre) === String(specPre);
+  const ok = compareVersions(v, exact) === 0 && samePre;
+  return {
+    checked: true,
+    ok,
+    why: ok ? '' : (compareVersions(v, exact) === 0
+      ? 'is ' + String(version).trim() + ', not the prerelease ' + spec + ' the range pins'
+      : 'not exactly ' + spec),
+  };
 }
 
 /**

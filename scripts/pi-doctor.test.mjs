@@ -881,15 +881,18 @@ test('C4: the magpie provider line never echoes a synthetic credential either', 
     assert.equal(result.status, 1);
   }
 
-  // The PASS path prints the URL too: userinfo is dropped and a secret-shaped query value is
-  // replaced, so a loopback endpoint can be reported without its credential.
+  // The PASS path prints the URL too: userinfo and the whole query string are dropped, so a
+  // loopback endpoint can be reported without anything that could be a credential.
   provider.baseUrl = 'http://alice:' + fake + '@127.0.0.1:3425/v1?token=' + fake;
   fs.writeFileSync(models, JSON.stringify(config, null, 2));
   const loopback = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
   const passed = providerEntry(loopback);
   assert.equal(passed.status, 'PASS', 'the endpoint is loopback, so it passes: ' + passed.detail);
   assert.equal(loopback.stdout.includes(fake), false, 'the PASS line must be redacted too');
-  assert.match(passed.detail, /token=%3Credacted%3E/);
+  // The rule is stronger than "redact the secret-shaped value": nothing after `?` or `#` is
+  // printed at all, so no future query shape can leak by not looking secret enough.
+  assert.doesNotMatch(passed.detail, /[?#]/, 'a printed URL carries no query and no fragment');
+  assert.match(passed.detail, /^http:\/\/127\.0\.0\.1:3425\/v1/);
   assert.equal(loopback.status, 0);
 });
 
@@ -1074,16 +1077,22 @@ test('C4: an OAuth fragment and a one-slash userinfo path never echo the credent
   const provider = config.providers.magpie;
   provider.apiKey = '$HOME';
   const providerEntry = (result) => result.report.results.find((item) => item.label === 'magpie provider');
+  const encoded = encodeURIComponent('//alice:' + fake + '@x');
 
-  for (const baseUrl of [
-    // An implicit-grant fragment: the URL parser keeps it out of `search`, so the query
+  for (const [baseUrl, expectsPathPlaceholder] of [
+    // An implicit-grant fragment: the URL parser keeps it out of `search`, so a query-only
     // redaction never saw it and the old line printed `#access_token=...` verbatim.
-    'http://127.0.0.1:3425/v1#access_token=' + fake,
-    'http://127.0.0.1:3425/v1#password=' + fake,
+    ['http://127.0.0.1:3425/v1#access_token=' + fake, false],
+    ['http://127.0.0.1:3425/v1#password=' + fake, false],
     // One slash short of an authority: `user:pw@host` becomes part of the PATH, where
     // `url.username = ''` and the `//...@` strip both do nothing.
-    'http:/127.0.0.1:3425/v1/alice:' + fake + '@x',
-    'http://127.0.0.1:3425/v1?next=/alice:' + fake + '@x',
+    ['http:/127.0.0.1:3425/v1/alice:' + fake + '@x', false],
+    ['http://127.0.0.1:3425/v1?next=/alice:' + fake + '@x', false],
+    // The seventh review's shape: the same credential percent-encoded, so neither `:` nor `@`
+    // appears literally anywhere. The old line printed `?next=%2F%2Falice%3Apw%40x` whole.
+    ['http://127.0.0.1:3425/v1?next=' + encoded, false],
+    ['http://127.0.0.1:3425/v1?next=' + encodeURIComponent(encoded), false],
+    ['http://127.0.0.1:3425/v1/' + encoded, true],
   ]) {
     provider.baseUrl = baseUrl;
     fs.writeFileSync(models, JSON.stringify(config, null, 2));
@@ -1093,7 +1102,11 @@ test('C4: an OAuth fragment and a one-slash userinfo path never echo the credent
     assert.equal(result.stdout.includes(fake), false,
       'no diagnostic may echo the credential for ' + JSON.stringify(baseUrl) + ': ' + entry.detail);
     assert.equal(entry.detail.includes(fake), false, 'the detail must not echo it: ' + entry.detail);
-    assert.match(entry.detail, /<redacted>|%3Credacted%3E/);
+    // The invariant that survives new shapes: a printed URL carries scheme, host, port and path
+    // only. Only the path case needs a placeholder, because it is the one that cannot be dropped.
+    assert.doesNotMatch(entry.detail, /[?#]/, 'nothing after ? or # is printed: ' + entry.detail);
+    assert.match(entry.detail, /^http:\/\/127\.0\.0\.1:3425\//, 'host and port survive: ' + entry.detail);
+    if (expectsPathPlaceholder) assert.match(entry.detail, /%3Credacted%3E/, entry.detail);
   }
 });
 
@@ -1164,6 +1177,44 @@ test('C6: without semver a prerelease never satisfies a non-prerelease range', (
   const plain = declared('^0.49.12');
   assert.equal(plain.entry.status, 'PASS', plain.entry.detail);
   assert.equal(plain.result.status, 0);
+});
+
+test('C6: without semver the prerelease rules match semver.satisfies in both directions', (t) => {
+  // The seventh review's three cases. The fallback compared the prerelease strings for equality
+  // and ignored which x.y.z the comparator was on, so `0.49.12` passed an exact `0.49.12-rc.3`,
+  // `0.49.13-rc.3` passed `~0.49.12-rc.3`, and `0.49.12-rc.4` failed `^0.49.12-rc.3` (the only
+  // one of the three the installed semver calls a PASS).
+  const dir = fixture(t);
+  const name = '@cortexkit/pi-magic-context';
+  const lockOf = (version) => JSON.stringify({
+    lockfileVersion: 3, packages: { ['node_modules/' + name]: { version } },
+  });
+  const statusFor = (installed, range) => {
+    fakeVendor(dir, { installed, lock: lockOf(installed) });
+    fs.writeFileSync(path.join(dir, 'vendor', 'package.json'),
+      JSON.stringify({ dependencies: { [name]: range } }));
+    const result = run(['--json', '--agent-dir', dir, '--modules', 'memory']);
+    return { status: statusOf(result.report, 'vendor packages'), exit: result.status };
+  };
+
+  const cases = [
+    ['0.49.12', '0.49.12-rc.3', 'FAIL'],
+    ['0.49.13-rc.3', '~0.49.12-rc.3', 'FAIL'],
+    ['0.49.12-rc.4', '^0.49.12-rc.3', 'PASS'],
+    ['0.49.12-rc.3', '^0.49.12-rc.3', 'PASS'],
+    ['0.49.12', '^0.49.12-rc.3', 'PASS'],
+    ['0.49.12-rc.2', '^0.49.12-rc.3', 'FAIL'],
+  ];
+  // With the installed semver first: it is the answer the fallback has to reproduce.
+  const withSemver = cases.map(([installed, range]) => statusFor(installed, range));
+  fs.unlinkSync(path.join(dir, 'npm'));
+  cases.forEach(([installed, range, expected], index) => {
+    const fallback = statusFor(installed, range);
+    assert.equal(withSemver[index].status, expected,
+      'semver.satisfies is the reference: ' + installed + ' vs ' + range);
+    assert.equal(fallback.status, expected,
+      'without semver: ' + installed + ' vs ' + range + ' (exit ' + fallback.exit + ')');
+  });
 });
 
 test('C7: the loader name decides, so a second empty name: fails', (t) => {

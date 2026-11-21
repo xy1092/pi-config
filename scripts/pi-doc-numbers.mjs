@@ -10,11 +10,15 @@
 // was added. A number that only a human maintains is a number that is wrong. The docs now
 // quote this script's output, and the CHANGELOG entries say which run produced them.
 //
-// Two rules this script keeps, because it is the thing the docs trust:
+// Three rules this script keeps, because it is the thing the docs trust:
 //   - a failure is never printed as a success. Any doctor FAIL, any failing test and any test
-//     run that did not finish (killed by a signal, no TAP summary) exits non-zero, in text
-//     mode AND in --json mode. Interrupted runs are listed separately: "0 failed" and "the
-//     run was cut off" are different facts and were once printed as the same line.
+//     run that did not finish (killed by a signal, no TAP summary, a summary that does not add
+//     up, or fewer executed cases than the file declares) exits non-zero, in text mode AND in
+//     --json mode. Interrupted runs are listed separately: "0 failed" and "the run was cut off"
+//     are different facts and were once printed as the same line.
+//   - the list of test files is checked against what a bare `node --test` would run. A file inside
+//     Node's discovery patterns that the list does not name makes the totals describe a
+//     different suite, so it is a failure, not a note.
 //   - numbers are read by a parser, not by a regex. `execute_threshold_percentage` accepts a
 //     number or a per-model object, may be fractional, and the config is JSONC - a regex read
 //     `60.5` as `60`, skipped the object form entirely, and could match a value inside a
@@ -107,13 +111,23 @@ function staticCount(rel) {
 /**
  * The executed counts from a TAP stream. Every field is undefined when the summary is missing,
  * which is the signature of a run that never finished - not of a run with zero failures.
+ *
+ * `skipped`, `cancelled` and `todo` are read too: they are cases the run did not execute, and the
+ * arithmetic check below needs them to tell "3 cases, one skipped" from "3 cases, two lost".
  */
 export function countsFromTap(text) {
   const num = (name) => {
     const match = new RegExp('^# ' + name + ' (\\d+)$', 'm').exec(String(text || ''));
     return match ? Number(match[1]) : undefined;
   };
-  return { tests: num('tests'), pass: num('pass'), fail: num('fail') };
+  return {
+    tests: num('tests'),
+    pass: num('pass'),
+    fail: num('fail'),
+    skipped: num('skipped'),
+    cancelled: num('cancelled'),
+    todo: num('todo'),
+  };
 }
 
 /**
@@ -129,11 +143,23 @@ export function tapOutcome(text, status, signal) {
   // Every summary line counts. `# fail` used to be optional: a TAP stream without it summed to
   // zero failures and the run exited 0, which is how a truncated summary read as a green suite.
   const missing = ['tests', 'pass', 'fail'].filter((key) => counts[key] === undefined);
+  // A summary whose parts do not add up is a run that never reported every case. The review's
+  // input was `# tests 9 / # pass 1 / # fail 0`: three complete-looking lines, one case reported,
+  // `failed: false`. Skipped/cancelled/todo are part of the accounting because Node counts them
+  // in `# tests` but not in `# pass`.
+  const unaccounted = counts.tests === undefined ? 0 : counts.tests
+    - (counts.pass || 0) - (counts.fail || 0)
+    - (counts.skipped || 0) - (counts.cancelled || 0) - (counts.todo || 0);
   let interrupted;
   if (signal) interrupted = 'killed by ' + signal;
   else if (missing.length === 3) interrupted = 'no TAP summary (exit ' + status + ')';
   else if (missing.length > 0) {
     interrupted = 'incomplete TAP summary (missing # ' + missing.join(', # ') + ', exit ' + status + ')';
+  } else if (unaccounted !== 0) {
+    interrupted = 'TAP summary does not add up (tests=' + counts.tests + ', pass=' + counts.pass
+      + ', fail=' + counts.fail + ', skipped=' + (counts.skipped || 0)
+      + ', cancelled=' + (counts.cancelled || 0) + ', todo=' + (counts.todo || 0)
+      + ': ' + unaccounted + ' case(s) never reported; exit ' + status + ')';
   }
   return { ...counts, exit: status, interrupted };
 }
@@ -291,7 +317,7 @@ const thousands = (value) => Math.floor(value).toLocaleString('en-US');
  * failure too - the clamp table would otherwise be silently absent - unless the config file
  * itself is missing, which is a different (deployment) problem.
  */
-export function judge({ doctor, tests, withTests, clamp, windows }) {
+export function judge({ doctor, tests, withTests, clamp, windows, discovery }) {
   // `exit !== 0` matters on its own: a doctor that prints valid JSON with 0 FAIL and still
   // exits 1 (an abnormal exit) used to be read as a clean run, because only FAIL was counted.
   const doctorFailures = Object.entries(doctor)
@@ -306,6 +332,16 @@ export function judge({ doctor, tests, withTests, clamp, windows }) {
     ? tests.filter((row) => !row.interrupted && ((row.fail || 0) > 0 || (row.exit !== undefined && row.exit !== 0)))
       .map((row) => row.file + ' (' + (row.fail || 0) + ' failed, exit ' + row.exit + ')')
     : [];
+  // A file that declares more `test(` calls than the run reports did not run its whole suite.
+  // `NODE_OPTIONS=--test-name-pattern=…` that matches nothing makes Node report the file itself
+  // as one passing case, so a run that executed 1 of 9 cases printed `1/1` and exited 0.
+  const filteredFailures = withTests
+    ? tests.filter((row) => !row.interrupted && typeof row.tests === 'number'
+      && typeof row.declared === 'number' && row.tests < row.declared)
+      .map((row) => row.file + ' declares ' + row.declared + ' test( case(s) but only ' + row.tests
+        + ' ran (a filter such as NODE_OPTIONS=--test-name-pattern, --test-only or a skip pattern'
+        + ' hid the rest); the totals above are not the suite')
+    : [];
   // An empty selection is not "0 failures": `PI_DOC_NUMBERS_TEST_FILES=,` printed
   // withTests:true, executed nothing and exited 0, which is a green report about no suite.
   const selectionFailures = tests.length === 0
@@ -315,37 +351,58 @@ export function judge({ doctor, tests, withTests, clamp, windows }) {
   // Skipping `missing` printed a report with no clamp table and exit 0.
   const clampFailures = clamp && clamp.ratio && clamp.ratio.error ? [clamp.ratio.error] : [];
   const windowFailures = (windows || []).filter((row) => row.error).map((row) => row.provider + '/' + row.model + ' ' + row.error);
+  // A discovered file the list does not name (or a listed file bare `node --test` would not run)
+  // means the documented suite and the real one have drifted: the totals are about another set.
+  const discoveryFailures = [];
+  if (discovery && discovery.checked) {
+    if (discovery.extra.length > 0) {
+      discoveryFailures.push(discovery.extra.length + ' test file(s) that bare `node --test` would'
+        + ' run are not in the list: ' + discovery.extra.join(', ')
+        + ' (add them to DEFAULT_TEST_FILES, or rename them out of the discovery pattern:'
+        + ' `*.test.mjs.bak`)');
+    }
+    if (discovery.missing.length > 0) {
+      discoveryFailures.push(discovery.missing.length + ' listed test file(s) bare `node --test`'
+        + ' would not discover: ' + discovery.missing.join(', ')
+        + ' (the name does not match any of Node\'s default patterns)');
+    }
+  }
   return {
     doctorFailures,
     testFailures,
+    filteredFailures,
     interrupted,
     selectionFailures,
     clampFailures,
     windowFailures,
-    failed: doctorFailures.length > 0 || testFailures.length > 0 || interrupted.length > 0
-      || selectionFailures.length > 0 || clampFailures.length > 0 || windowFailures.length > 0,
+    discoveryFailures,
+    failed: doctorFailures.length > 0 || testFailures.length > 0 || filteredFailures.length > 0
+      || interrupted.length > 0 || selectionFailures.length > 0 || clampFailures.length > 0
+      || windowFailures.length > 0 || discoveryFailures.length > 0,
   };
 }
 
 // ------------------------------------------------------------------ collect
 
 /**
- * Test files bare `node --test` would discover that are NOT in the list above.
+ * The filename shapes Node 24 discovers with a bare `node --test`.
  *
- * Node's discovery ignores .gitignore and only skips `node_modules` and dot-directories, so the
- * gitignored archive under `backups/` is scanned too: one of its files imports a vendor chunk the
- * archive does not contain, and a bare `node --test` therefore exits 1 on a file no commit owns.
- * Reported, not failed: the archive belongs to the operator, and the canonical command is the
- * explicit list the docs print.
+ * Node's default search (no path arguments) is a set of globs, not `*.test.mjs`:
+ *   **\/*.test.{js,cjs,mjs}   **\/*-test.{js,cjs,mjs}   **\/*_test.{js,cjs,mjs}
+ *   **\/test-*.{js,cjs,mjs}   **\/test.{js,cjs,mjs}     **\/test/**\/*.{js,cjs,mjs}
+ * and it only skips `node_modules` and dot-directories (it never reads .gitignore). Each shape was
+ * run on this machine: `tmp/probe.test.mjs`, `scripts/test-probe.js` and `scripts/test/plain.cjs`
+ * all execute under a bare `node --test`, and the old walker (only `*.test.mjs`, `tmp/` skipped,
+ * compared against `git ls-files '*.test.mjs'`) named none of them.
  */
-function untrackedTestFiles() {
-  const tracked = new Set();
-  const listed = spawnSync('git', ['-C', AGENT, 'ls-files', '--', '*.test.mjs'], { encoding: 'utf8' });
-  if (listed.status === 0) {
-    for (const line of listed.stdout.split('\n')) if (line.trim() !== '') tracked.add(line.trim());
-  }
-  const extra = [];
-  const walk = (dir, rel) => {
+const DISCOVERED_TEST_FILE = /^(?:.*\.test|.*-test|.*_test|test-.+|test)\.(?:js|cjs|mjs)$/;
+/** The `**\/test/**\/*.{js,cjs,mjs}` rule: any JS file below a directory named `test`. */
+const JS_FILE = /\.(?:js|cjs|mjs)$/;
+
+/** Every test file a bare `node --test` in this repo would run, relative to the agent dir. */
+export function discoveredTestFiles(root = AGENT) {
+  const found = [];
+  const walk = (dir, rel, inTestDir) => {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -356,16 +413,43 @@ function untrackedTestFiles() {
       if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
       const next = rel === '' ? entry.name : rel + '/' + entry.name;
       if (entry.isDirectory()) {
-        // tmp/ holds scratch work, not source.
-        if (rel === '' && entry.name === 'tmp') continue;
-        walk(path.join(dir, entry.name), next);
-      } else if (entry.name.endsWith('.test.mjs') && !tracked.has(next)) {
-        extra.push(next);
+        walk(path.join(dir, entry.name), next, inTestDir || entry.name === 'test');
+      } else if (DISCOVERED_TEST_FILE.test(entry.name) || (inTestDir && JS_FILE.test(entry.name))) {
+        found.push(next);
       }
     }
   };
-  walk(AGENT, '');
-  return { extra: extra.sort(), tracked: tracked.size };
+  walk(root, '', false);
+  return found.sort();
+}
+
+/**
+ * Does the documented list equal the files a bare `node --test` would run?
+ *
+ * A file inside the discovery patterns that the list does not name changes the suite the docs
+ * quote (the operator archives under `backups/` did exactly that until they were renamed to
+ * `*.test.mjs.bak`), so it is reported AND failed on. The check only applies to the built-in
+ * list: a `PI_DOC_NUMBERS_TEST_FILES` fixture run is about other files by definition.
+ */
+export function discoveryReport() {
+  if (process.env.PI_DOC_NUMBERS_TEST_FILES) {
+    return {
+      checked: false,
+      reason: 'PI_DOC_NUMBERS_TEST_FILES is set; discovery is about the built-in list',
+      listed: TEST_FILES.length,
+      extra: [],
+      missing: [],
+    };
+  }
+  const discovered = discoveredTestFiles();
+  const listed = new Set(TEST_FILES);
+  return {
+    checked: true,
+    listed: TEST_FILES.length,
+    discovered: discovered.length,
+    extra: discovered.filter((file) => !listed.has(file)),
+    missing: TEST_FILES.filter((file) => !discovered.includes(file)).sort(),
+  };
 }
 
 function collect() {
@@ -399,7 +483,7 @@ function collect() {
   const windows = reserveCap
     ? windowRows(clamp.ratio.value, reserveCap.value)
     : WINDOW_MODELS.map(([provider, model]) => ({ provider, model, error: 'OUTPUT_RESERVE_CAP_RATIO not found in the installed bundle' }));
-  return { doctor, tests, totals, clamp, windows, reserveCap, discovery: untrackedTestFiles(), withTests };
+  return { doctor, tests, totals, clamp, windows, reserveCap, discovery: discoveryReport(), withTests };
 }
 
 // ------------------------------------------------------------------- print
@@ -472,14 +556,22 @@ function printText(data) {
   }
 
   console.log('');
-  console.log('== discovery: test files bare `node --test` would also run (not in the list above)');
-  if (discovery.extra.length === 0) {
-    console.log('  none: bare `node --test` runs exactly the ' + discovery.tracked + ' tracked files');
+  console.log('== discovery: does a bare `node --test` run exactly the list above?');
+  if (!discovery.checked) {
+    console.log('  not checked: ' + discovery.reason);
+  } else if (discovery.extra.length === 0 && discovery.missing.length === 0) {
+    console.log('  yes: bare `node --test` discovers exactly the ' + discovery.listed + ' listed files');
   } else {
-    console.log('  ' + discovery.extra.length + ' untracked file(s) - bare `node --test` picks them up and can fail on them:');
-    for (const file of discovery.extra) console.log('    ' + file);
-    console.log('  These are operator archives, not source. Renaming them to *.test.mjs.bak (content');
-    console.log('  unchanged) or moving them out of the repo makes the bare invocation match this list.');
+    if (discovery.extra.length > 0) {
+      console.log('  ' + discovery.extra.length + ' file(s) bare `node --test` would also run (a FAILURE, the totals above miss them):');
+      for (const file of discovery.extra) console.log('    ' + file);
+    }
+    if (discovery.missing.length > 0) {
+      console.log('  ' + discovery.missing.length + ' listed file(s) bare `node --test` would not discover:');
+      for (const file of discovery.missing) console.log('    ' + file);
+    }
+    console.log('  Add each file to DEFAULT_TEST_FILES, or rename it out of the pattern');
+    console.log('  (`*.test.mjs.bak` keeps the content and drops the match).');
   }
 
   const verdict = judge(data);
@@ -493,9 +585,11 @@ function printText(data) {
     console.log('== failures');
     for (const line of verdict.doctorFailures) console.log('  doctor ' + line);
     for (const line of verdict.testFailures) console.log('  test ' + line);
+    for (const line of verdict.filteredFailures) console.log('  test ' + line);
     for (const line of verdict.selectionFailures) console.log('  tests ' + line);
     for (const line of verdict.clampFailures) console.log('  clamp ' + line);
     for (const line of verdict.windowFailures) console.log('  window ' + line);
+    for (const line of verdict.discoveryFailures) console.log('  discovery ' + line);
   }
 }
 

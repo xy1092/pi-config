@@ -9,13 +9,18 @@
 // The fixtures live in scripts/fixtures/doc-numbers/. They are *.fixture.mjs, not *.test.mjs, so
 // `node --test` discovery never picks them up: the interrupted one kills its runner on purpose.
 //
-// Inventory - 12 cases. `node --test scripts/pi-doc-numbers.test.mjs` re-runs all of them.
+// Inventory - `node --test scripts/pi-doc-numbers.test.mjs` prints the count. The number is not
+// written here: a hand-maintained total is a number that rots the moment a case is added, and
+// this repository has already paid for that twice (a CHANGELOG entry that said "12 cases" for a
+// file that had 9, and a comment in docs-commands.test.mjs that claimed 8 cases while 9 existed).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { judge, tapOutcome } from './pi-doc-numbers.mjs';
+import { discoveredTestFiles, discoveryReport, judge, tapOutcome } from './pi-doc-numbers.mjs';
 
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = path.join(AGENT, 'scripts', 'pi-doc-numbers.mjs');
@@ -213,4 +218,119 @@ test('static counts agree with the executed counts of real test files', () => {
       row.file + ': ' + row.tests + ' executed cases but ' + declared + ' declared test( calls');
   }
   assert.equal(executed.totals.tests, executed.totals.pass + executed.totals.fail);
+});
+
+test('a test-name filter that hides cases is a failure, not a 1/1 pass', () => {
+  // The review ran the script with `NODE_OPTIONS=--test-name-pattern=…` matching nothing: Node
+  // reports the FILE as one passing case, so a file with more cases printed `1/1`, the summed
+  // totals looked clean and the script exited 0. The declaration count is the only thing that can
+  // notice: it is read from the source, not from the run.
+  const env = {
+    PI_DOC_NUMBERS_TEST_FILES: fixture('pass.fixture.mjs'),
+    NODE_OPTIONS: '--test-name-pattern=zzz-no-such-case-exists',
+  };
+  const json = run(['--json'], env);
+  const data = jsonOf(json);
+  assert.equal(data.tests[0].declared, 2, 'the fixture declares two test( calls');
+  assert.equal(data.tests[0].tests, 1, 'the filter leaves only the file-level case');
+  assert.equal(data.verdict.filteredFailures.length, 1);
+  assert.match(data.verdict.filteredFailures[0], /declares 2 test\( case\(s\) but only 1 ran/);
+  assert.match(data.verdict.filteredFailures[0], /test-name-pattern/);
+  assert.equal(data.verdict.failed, true);
+  assert.equal(json.status, 1, 'a run that silently skipped cases must not exit 0');
+  assert.match(run([], env).stdout, /the totals above are not the suite/);
+
+  // Control: the same fixture without the filter runs both cases and stays green.
+  const clean = run(['--json'], { PI_DOC_NUMBERS_TEST_FILES: fixture('pass.fixture.mjs') });
+  assert.equal(clean.status, 0, clean.stdout);
+  assert.deepEqual(jsonOf(clean).verdict.filteredFailures, []);
+});
+
+test('a TAP summary whose parts do not add up is incomplete, not a clean run', () => {
+  // The review's second C13 input: three complete-looking lines, one case reported out of nine.
+  const lopsided = tapOutcome('# tests 9\n# pass 1\n# fail 0\n', 0, null);
+  assert.equal(lopsided.tests, 9);
+  assert.equal(lopsided.pass, 1);
+  assert.match(lopsided.interrupted, /TAP summary does not add up \(tests=9, pass=1, fail=0/);
+  assert.match(lopsided.interrupted, /8 case\(s\) never reported/);
+
+  const verdict = judge({
+    doctor: { default: { items: 1, PASS: 1, WARN: 0, FAIL: 0, exit: 0 } },
+    tests: [{ file: 'scripts/x.test.mjs', declared: 9, ...lopsided }],
+    withTests: true,
+    clamp: { ratio: { value: 60 } },
+    windows: [],
+  });
+  assert.equal(verdict.failed, true);
+  assert.match(verdict.interrupted[0], /TAP summary does not add up/);
+
+  // Skipped and todo cases are part of `# tests` but not of `# pass`; they must not look lost.
+  const withSkips = tapOutcome('# tests 3\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 1\n', 0, null);
+  assert.equal(withSkips.interrupted, undefined);
+});
+
+test('discovery covers every shape a bare node --test runs, and fails on an unlisted one', (t) => {
+  // The old walker matched only `*.test.mjs`, skipped `tmp/`, and compared against
+  // `git ls-files '*.test.mjs'` - so three shapes Node really runs were invisible to it. Each
+  // path below was executed by a bare `node --test` on this machine (Node v24.21.0).
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-numbers-discovery-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const write = (rel) => {
+    const file = path.join(root, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '// probe\n');
+    return rel;
+  };
+  const expected = [
+    write('tmp/probe.test.mjs'),        // discovered, and the old walker skipped tmp/
+    write('scripts/test-probe.js'),     // discovered by the `test-*` glob, .js not .mjs
+    write('scripts/test/plain.cjs'),    // discovered by the `test/**` glob
+    write('scripts/nested/deep-test.mjs'), // discovered by the `*-test` glob
+  ].sort();
+  for (const ignored of [
+    'scripts/fixtures/pass.fixture.mjs', // no default pattern matches `.fixture.mjs`
+    '.hidden/hidden.test.mjs',           // dot-directories are skipped
+    'node_modules/pkg/nm.test.mjs',      // node_modules is skipped
+    'backups/old/archived.test.mjs.bak', // renamed out of the pattern
+  ]) write(ignored);
+
+  assert.deepEqual(discoveredTestFiles(root), expected,
+    'the walker must name exactly the files a bare `node --test` would run');
+
+  // And an unlisted discovered file is a failure: the totals would be about another suite.
+  const verdict = judge({
+    doctor: { default: { items: 1, PASS: 1, WARN: 0, FAIL: 0, exit: 0 } },
+    tests: [{ file: 'scripts/pi-doctor.test.mjs', declared: 1, tests: 1, pass: 1, fail: 0, exit: 0 }],
+    withTests: true,
+    clamp: { ratio: { value: 60 } },
+    windows: [],
+    discovery: { checked: true, listed: 8, extra: ['tmp/probe.test.mjs'], missing: [] },
+  });
+  assert.equal(verdict.failed, true);
+  assert.match(verdict.discoveryFailures[0], /tmp\/probe\.test\.mjs/);
+  assert.match(verdict.discoveryFailures[0], /DEFAULT_TEST_FILES/);
+
+  // A listed file the default patterns cannot see is the other direction of the same drift.
+  const missing = judge({
+    doctor: { default: { items: 1, PASS: 1, WARN: 0, FAIL: 0, exit: 0 } },
+    tests: [],
+    withTests: false,
+    clamp: { ratio: { value: 60 } },
+    windows: [],
+    discovery: { checked: true, listed: 8, extra: [], missing: ['scripts/x.fixture.mjs'] },
+  });
+  assert.equal(missing.failed, true);
+  assert.match(missing.discoveryFailures[0], /would not discover/);
+});
+
+test('the shipped list is exactly what bare node --test discovers', () => {
+  // The claim the docs make, checked against the real repository: no file inside Node's patterns
+  // is missing from the list, and no listed file is outside them. A new test file must be added
+  // to DEFAULT_TEST_FILES or renamed out of the pattern, or this fails.
+  const report = discoveryReport();
+  assert.equal(report.checked, true);
+  assert.deepEqual(report.extra, [], 'these files bare `node --test` runs are not in the list');
+  assert.deepEqual(report.missing, [], 'these listed files bare `node --test` would not discover');
+  assert.equal(report.discovered, report.listed);
+  assert.ok(report.listed >= 8);
 });
