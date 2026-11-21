@@ -1,5 +1,16 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-3 文档修复：回滚前置闸门、本次快照 ID、Restic 退出码、MC/HM 失败路径与引用
+
+- 按复审原文逐项复现后修复；原文命令计数实际为 15 条 BLOCKER + 1 NIT（原文标题声称 16 + 1）。逐项修前/修后记录、真实 Restic 与 Node 输出在 `~/tmp/akis-pi-review/exp-review3/`，实验产物不提交。
+- 知识库回滚先验证 0.12.0 的表、必需列、唯一 schema 版本、外键和 FTS；同名表仅含 `id` 的库修前通过、修后在生产目录移动前拒绝。三个包 pin 闸门统一读取字符串或对象的 `source`，把裸 `npm:pi-knowledge` 也算候选；双版本/对象/裸包重复全部拒绝。
+- 旧库、配置备份、临时配置、新库失败落点的名字统一在首次 `mv` 前预检（含悬空链接）；配置备份名冲突修前两次移动后退出、留下新库配旧配置，修后零次移动。旧配置原子替换与失败回退保持有负例。
+- 通用备份改取本次 `backup --json` 的 `summary.snapshot_id`。隔离磁盘仓库实测：未来旧快照 `b3d794f2` 压过本次 `8b70c1d2`；修后另一新初始化仓库只打印本次 `6b5b8ba4`，不再误选未来旧条目 `091ac749`。历史还原仍按 host、精确路径集和真实时刻选择。
+- Restic 实测纠正：源文件不可读退出 3，仍生成不完整快照和 summary；独占锁下 backup 退出 11。两份备份块均由 `pipefail` 拒绝非零结果，exit 3 带 summary 也不会打印成功 ID；同时拒绝空或缺失 ID。上轮用 11 记录桩验证的是非零/锁冲突流程，不是源文件读取失败证据。
+- MC 回滚把 `set -euo pipefail` 放到 `cd` 前，并用 `git restore --source=HEAD --`；失败 cd 修前继续复制和清日志、修后退出 36。真实 Git 夹具中索引已暂存实验版时，修后恢复提交版。HM 切代失败修前仍激活当前代际、修后直接失败且不激活。doctor 文案改为只检查钉住值，完整一致性给出已实跑的 `cmp` 命令；存储大小改为运行时 `du -sb`，不维护静态数值。
+- 修正已知答案对照表引用为“前置步骤 3”，路径选择器的 `want` 引用为“下方回滚块”；隔离验证、还原和测试夹具统一使用 `~/tmp`。
+- `TMPDIR=/home/xy/tmp timeout 240 node scripts/pi-doc-numbers.mjs`：doctor default 28（24 PASS / 4 WARN / 0 FAIL）、core 22（19/3/0）、memory 5（4/1/0）、magpie 1（1/0/0）；8 个文件 **145/145**（62、4、8、4、3、19、28、17），discovery 8/8。文档回归单跑 28/28；测试后 `pgrep -c -f 'node --test'` 输出 0。
+
 ## 2026-11-21 - review-3 代码修复：验收过滤入口、凭据编码、semver 整数边界、Node TS 发现开关
 
 - `run-tests.sh` 拒绝引号包裹的 `NODE_OPTIONS` 过滤选项与 `--test-shard`（也拒绝只重跑失败项的选项）；原命令的零用例绿灯修前退出 0，修后启动测试前退出 2。负例固化在 `docs-commands.test.mjs` 的验收入口用例。
@@ -14,7 +25,7 @@
 - 证据（知识库配置复制半生效）修前用“把目标写坏后返回 11”的 `cp` 桩跑原块：退出 1、旧库搬回了，但 `~/.pi/agent/settings.json` 停在 `truncated`，且后面没有任何一步会把它修回来。修后改成“备份旧文件 → 写同目录临时文件 → 校验 → 原子 `mv`”，并在库换完之后的任何失败（备份/临时副本/校验/替换）都走 `settings_bail`：新库退到 `~/.pi/knowledge.failed-restore.<时间>`、旧库搬回、`settings.json` 保持旧内容。新用例 `a half-written settings.json is never left in place` 用同一个桩，断言 live 配置仍是升级版全文、live 库仍是旧库、没有 `.new.` 残留、`cp-log` 里没有任何一次是直写 live 文件。
 - 证据（向量截断只核验库根）修前用“文件枚举桩 + 截断记录桩”跑原块：库根在 `/tmp/kb-probe-*` 里，但 `vectors/linked.bin` 是指向库外的符号链接，`ls` 给出它、`test -f` 跟着链接说“存在”，原块把库外那个普通文件交给 `truncate` 并退出 0（旧两步实测：`VEC=…/vectors/linked.bin`、`-f` 为真）。修后 `VEC=$(realpath -m -- "$VEC")` 再判两层：必须仍在 `$KB/vectors/` 下（否则 `refusing: … 解析后不在 … 下（符号链接出界）`），且不能被解析进生产库；同一个夹具退 1、`truncate` 一次未调。`ls` 桩直接返回库外路径时同样退 1。
 - 证据（四个 Restic 选择器选中外机快照）用本机临时仓库实测：同一路径、同一标签先用本机备份一次，再用 `--host other-machine` 备一次（`time` 更新），`snapshots --json` 两条的 `hostname`/`paths`/`tags` 相同（除 host 与 time 外）。旧选择器（只看标签+路径）在独立输入上返回 `foreign`。修后三个选择器（`pi-upgrade.md` 的备份查询与回滚、`pi-knowledge-validation.md` 的回滚）都把 `host` 与路径集合一起当参数传进 `python3`，并加了“去掉 host 条件就真的选中 foreign”的反向控制用例；后置核对多一条 `grep -F "$(hostname)"`（单条查询的输出带 Host 列，实测 0.18.1）。
-- 证据（知识库单路径流程假阳性）修前先 `restic backup` 再查“同标签下有没有快照”：`backup` 退出 11 时块里仍打印上一轮留下的那条 `preexisting` ID 并退出 0。修后 ID 取自**这次 backup 自己的 `--json` 汇总**（`message_type == "summary"` 的 `snapshot_id`；退出 11 时没有 summary，`set -o pipefail` 也让赋值失败），再用 `snapshots "$SNAP"` 核对 tag/host/path 三行 `grep`。新用例四个方向：成功打印 ID、`backup` 退 11 不打印、退出 0 但无 summary 失败、ID 存在但 host 是外机失败。
+- 证据（知识库单路径流程假阳性）修前先 `restic backup` 再查“同标签下有没有快照”：记录桩令 `backup` 退出 11 时仍打印旧 ID 并退出 0。该记录只证明吞非零结果，11 的真实语义是仓库被锁，不能作为源文件读取失败证据。修后 ID 来自本次 backup 的 `summary.snapshot_id`，同时由 `pipefail` 核对 backup 自身退出码；本轮真实隔离仓库补证源读取不全退出 3，仍可能有 summary，必须拒绝。
 - 证据（MC 配置流程吞掉失败）两个块各实测一遍：(1) `pi-upgrade.md` 的同步段在 `cp` 退 9 后由下一行 `git status` 把整块退出码变成 0；(2) `mc-experiment-design.md` 的回滚段在 `git checkout` 退 8、`cp` 退 9 后仍 `rm -f` 清理日志并退出 **0**，live 配置停在升级版（记录桩实测）。修后两段都 `set -euo pipefail`，实验段还把 `git checkout --` 改成 `git restore --`（与另一份文档同一条规则）。新用例把实验段放进沙箱：`git` 退 8 → 块退 8、live 配置未动、日志仍在；`cp` 退 9 → 块退 9、同上；两步都成功 → 配置被覆盖、日志被清；两处同 inode → 跳过复制并退 0。
 - 证据（Nix 运行时验收错通过/错拒绝）修前：两个 `readlink` 都失败时 `ACTIVE` 与 `WANT` 都是空串，`[ "$ACTIVE" != "$WANT" ]` 为假，打印 `active= want=` 并退 0；代际 `18,22*` 时已装 `nixos-rebuild-ng` 的 `rollback_temporary_profile`（`nix.py:614`，遍历 `nix.py:487-490` 升序列表、不 break → 非当前代际里 id 最大的那个）激活的是 18，而文档固定查 `22-1=21`，把正确激活判成“不是上一代”。修后先判 `ACTIVE`/`WANT` 非空，并用 `PREV=$(ls -d … | sed … | grep -vx "$CUR" | sort -n | tail -1)` 复刻已装代码的选法。新用例：`18,22*` + 活到 18 → 退 0；同一布局活到 22 → 退 1；`/run/current-system` 不存在 → 退 1 且不打印 `active= want=`。
 - 证据（`CHANGELOG` 的两处计数）上一轮条目里“两份文档的三处选快照”按 `git show 78370fc:` 对账是 2+2=**四处**（已在同一条目里改正并注明本轮把知识库备份段改成不选快照、当前树上只剩 3 处）；`98/98` 被当成 `b074f5e` 的脚本实跑结果的条目也已改为“那是更早七文件裸跑记录，而 `run-tests.sh` 由 `ee06df5` 引入”。

@@ -6,7 +6,9 @@
 ## 当前基线（生产值，勿在实验前改）
 
 `magic-context-config/cortexkit/magic-context.jsonc`（`~/.config/cortexkit/` 那份是同值副本，
-doctor 的 `magic context thresholds` 项校验两份一致）：
+doctor 的 `magic context thresholds` 项只分别校验两份配置的钉住值，
+不比较 `language` 等其它键；全量一致性需另跑
+`cmp -- ~/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc ~/.config/cortexkit/magic-context.jsonc`）：
 
 | 键 | 当前值 | 含义 |
 |---|---|---|
@@ -18,7 +20,8 @@ doctor 的 `magic context thresholds` 项校验两份一致）：
 | `language` | `zh` | 中文召回 |
 
 内存中的 Magic Context 是 vendor 里的 `@cortexkit/pi-magic-context@0.49.12`；
-`magic-context-storage` 当前约 315 MB。**实验前必须备份该目录**（`scripts/backup-magic-context.py`
+`magic-context-storage` 会随会话增长；实验前运行 `du -sb ~/.pi/agent/magic-context-storage`
+记录当时的字节数（不维护易过期的静态大小）。**实验前必须备份该目录**（`scripts/backup-magic-context.py`
 或 `restic backup`），数据库没有降级路径。
 
 ## 采集方案（只读，不改配置）
@@ -137,15 +140,15 @@ bundle 算出，不要手算。旧文把这两个模型按 `1,000,000 × 60% ≈
 ## 回滚
 
 ```bash
+set -euo pipefail
 cd ~/.pi/agent
 # 任何一步失败就停：旧版没有 set -e，`git checkout` 返回 8 或 `cp` 返回 9 之后整块仍会继续清理日志
 # 并退出 0——回滚实际上没做成，但看起来是成功的。
-set -euo pipefail
-# 不用 `git checkout --`：与 docs/pi-upgrade.md 同一条规则，用 `git restore --` 加显式路径。
-git restore -- magic-context-config/cortexkit/magic-context.jsonc
+# 不用 `git checkout --`：与 docs/pi-upgrade.md 同一条规则，显式从已提交的 HEAD 恢复（索引可能已暂存实验配置）。
+git restore --source=HEAD -- magic-context-config/cortexkit/magic-context.jsonc
 SRC=magic-context-config/cortexkit/magic-context.jsonc
 DST=~/.config/cortexkit/magic-context.jsonc
-# 本机两处是同一个 inode（`stat -L -c '%d:%i'` 同为 `66309:28578829`）：直接 `cp SRC DST` 会得到
+# 本机两处可能是同一个 inode（用 `test -ef` 判断）：直接 `cp SRC DST` 会得到
 # `cp: '…' 与 '…' 为同一文件` 并退出 1。先判同文件，是就不用拷（上面 git restore 会重建文件、断开硬链，
 # 但 restore 没实际改动时两处仍是同一个 inode）。
 if [ "$SRC" -ef "$DST" ]; then

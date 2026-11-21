@@ -334,10 +334,15 @@ function backupSandbox(t, options = {}) {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(path.join(home, '.pi', 'knowledge'), { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(path.join(home, '.pi', 'agent', 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.pi', 'agent', 'scripts', 'backup-restic.sh'),
+    '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
   const summary = options.summary === undefined
     ? JSON.stringify({ message_type: 'summary', files_new: 1, snapshot_id: 'a1b2c3d4e5f60718' })
     : options.summary;
-  const row = options.snapshotHost
+  const row = options.document === 'pi-upgrade.md'
+    ? HOST + ' pre-upgrade /home/xy/.pi/agent /home/xy/.config/cortexkit'
+    : options.snapshotHost
     ? options.snapshotHost + '  pre-knowledge-upgrade  ' + path.join(home, '.pi', 'knowledge')
     : HOST + '  pre-knowledge-upgrade  ' + path.join(home, '.pi', 'knowledge');
 
@@ -345,9 +350,11 @@ function backupSandbox(t, options = {}) {
     '#!/usr/bin/env bash',
     'set -euo pipefail',
     'case "$*" in',
+    '  *--ready*) exit 0 ;;',
     '  *backup*)',
     options.backupExit
-      ? '    echo "stub restic: cannot read some files" >&2\n    exit ' + options.backupExit
+      ? (options.emitSummaryOnFailure ? "    printf '%s\\n' " + shQuote(summary) + '\n' : '')
+        + '    echo "stub restic: backup failed" >&2\n    exit ' + options.backupExit
       : '    :',
     summary === null ? '' : "    printf '%s\\n' " + shQuote(summary),
     '    ;;',
@@ -359,7 +366,7 @@ function backupSandbox(t, options = {}) {
   ].filter(Boolean).join('\n'));
   fs.chmodSync(path.join(bin, 'restic'), 0o755);
 
-  const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
+  const fence = bashFences(path.join(DOCS, options.document || 'pi-knowledge-validation.md'))
     .find((entry) => entry.text.includes('backup') && entry.text.includes('message_type'));
   assert.ok(fence, 'no backup fence in docs/pi-knowledge-validation.md');
   const script = path.join(root, 'backup.sh');
@@ -506,12 +513,11 @@ const SQLITE_HEADER = 'SQLite format 3\u0000';
 function realSqliteDb(statements) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-rollback-db-'));
   const file = path.join(dir, 'knowledge.db');
+  const schemaSource = fs.readFileSync(path.join(AGENT, 'npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js'), 'utf8');
+  const schema = /const SCHEMA_SQL = `([\s\S]*?)`;/.exec(schemaSource)[1];
   const program = statements || [
-    'con.execute("create table schema_version(version integer not null)")',
+    'con.executescript(' + JSON.stringify(schema) + ')',
     'con.execute("insert into schema_version(version) values (5)")',
-    'con.execute("create table knowledge_bases(id text primary key, name text not null)")',
-    'con.execute("create table chunks(id integer primary key, body text)")',
-    'con.execute("insert into chunks(body) values (\'known answer\')")',
   ];
   const created = spawnSync('python3', ['-c', [
     'import sqlite3, sys',
@@ -560,6 +566,12 @@ function rollbackSandbox(options) {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(path.join(home, '.pi', 'agent'), { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
+  if (options.backupCollision) {
+    const occupied = path.join(home, '.pi', 'agent', 'settings.json.pre-restore.collision');
+    if (options.backupCollision === 'symlink') fs.symlinkSync(path.join(root, 'missing'), occupied);
+    else fs.writeFileSync(occupied, 'existing backup');
+    fs.writeFileSync(path.join(bin, 'date'), '#!/usr/bin/env bash\necho collision\n', { mode: 0o755 });
+  }
 
   // The live database and the upgraded settings.json the fence has to replace.
   fs.mkdirSync(path.join(home, '.pi', 'knowledge'), { recursive: true });
@@ -646,7 +658,7 @@ function rollbackSandbox(options) {
 
   const result = spawnSync('bash', [script], {
     encoding: 'utf8',
-    env: { PATH: bin + ':' + process.env.PATH, HOME: home, REPO: path.join(root, 'repo') },
+    env: { TMPDIR: process.env.TMPDIR, PATH: bin + ':' + process.env.PATH, HOME: home, REPO: path.join(root, 'repo') },
   });
   return { root, home, result };
 }
@@ -1004,7 +1016,7 @@ function mcConfigSyncChecks(t) {
   assert.equal(fs.readFileSync(dst, 'utf8'), '{ "live": true }\n');
 }
 
-test('the vector-truncation gate resolves the path before it matches /tmp/kb-probe-*', (t) => {
+test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-probe-*', (t) => {
   // The review's bypass: `/tmp/kb-probe-x/../../home/xy/.pi/knowledge` passes a textual prefix
   // check and resolves into the production library. A recording `truncate` stub shows whether the
   // block reached the point of truncating anything.
@@ -1014,7 +1026,7 @@ test('the vector-truncation gate resolves the path before it matches /tmp/kb-pro
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-truncate-'));
   const probeTag = 'kb-probe-' + process.pid;
-  const probeRoot = path.join('/tmp', probeTag);
+  const probeRoot = path.join(root, 'tmp', probeTag);
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(probeRoot, { recursive: true, force: true });
@@ -1041,7 +1053,7 @@ test('the vector-truncation gate resolves the path before it matches /tmp/kb-pro
     fs.writeFileSync(script, fence.text + '\n');
     const result = spawnSync('bash', [script], {
       encoding: 'utf8',
-      env: { PATH: binDir + ':' + process.env.PATH, HOME: root, PI_KNOWLEDGE_DIR: dir },
+      env: { TMPDIR: process.env.TMPDIR, PATH: binDir + ':' + process.env.PATH, HOME: root, PI_KNOWLEDGE_DIR: dir },
     });
     return {
       status: result.status,
@@ -1050,8 +1062,8 @@ test('the vector-truncation gate resolves the path before it matches /tmp/kb-pro
     };
   };
 
-  // `/tmp/kb-probe-<pid>` -> `/` -> back down into the library that is not a probe library.
-  const traversal = '/tmp/' + probeTag + '/' + '../'.repeat(2) + path.relative('/', outside);
+  // A traversal with a plausible probe prefix must still resolve inside the isolated library.
+  const traversal = probeRoot + '/../../' + path.relative(root, outside);
   assert.equal(path.resolve(traversal), outside, 'the traversal must reach the outside library');
   const refused = runFence(traversal);
   assert.notEqual(refused.status, 0, 'the traversal must be refused');
@@ -1135,7 +1147,7 @@ function mcRollbackSandbox(t, options = {}) {
   assert.doesNotMatch(fence.text, /^\s*git checkout --/m,
     'the block must use `git restore --` like the other doc (the `checkout --` form is the one that was reviewed)');
   const script = path.join(root, 'rollback.sh');
-  fs.writeFileSync(script, fence.text + '\n');
+  fs.writeFileSync(script, (options.cdExit ? 'cd() { return ' + options.cdExit + '; };\n' : '') + fence.text + '\n');
   const result = spawnSync('bash', [script], {
     encoding: 'utf8', env: { ...process.env, PATH: bin + ':' + process.env.PATH, HOME: home },
   });
@@ -1174,4 +1186,141 @@ test('the mc-experiment rollback stops when git restore or cp fails', (t) => {
   const same = mcRollbackSandbox(t, { sameInode: true });
   assert.equal(same.result.status, 0, same.result.stderr);
   assert.match(same.result.stdout, /是同一个文件/);
+});
+
+// review-3: every accepted package spelling must participate in all three pin gates.
+test('all knowledge pin gates reject source objects and bare duplicate npm declarations', () => {
+  const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md')).find((x) => x.text.includes('settings_bail'));
+  const gates = [...fence.text.matchAll(/<<'PY'\n([\s\S]*?)\nPY/g)].map((m) => m[1])
+    .filter((code) => code.includes('pins ='));
+  assert.equal(gates.length, 3);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-pin-'));
+  try {
+    const file = path.join(root, 'settings.json');
+    for (const source of ['npm:pi-knowledge', { source: 'npm:pi-knowledge@0.15.0' }, { source: 'npm:pi-knowledge' }]) {
+      fs.writeFileSync(file, JSON.stringify({ packages: ['npm:pi-knowledge@0.12.0', source] }));
+      for (const code of gates) {
+        const result = spawnSync('python3', ['-c', code, file], { encoding: 'utf8', timeout: 10000 });
+        assert.notEqual(result.status, 0, result.stdout + result.stderr);
+      }
+      const run = rollbackSandbox({ dbBytes: realSqliteDb(), snapshotSettings: fs.readFileSync(file, 'utf8') });
+      try {
+        assert.notEqual(run.result.status, 0);
+        assert.equal(fs.readFileSync(dbAt(run.home), 'utf8'), 'SQLite format 3 live\n');
+        assert.equal(fs.existsSync(path.join(run.root, 'mv-count')), false);
+      } finally { fs.rmSync(run.root, { recursive: true, force: true }); }
+    }
+    fs.writeFileSync(file, JSON.stringify({ packages: [{ source: 'npm:pi-knowledge@0.12.0' }] }));
+    for (const code of gates) assert.equal(spawnSync('python3', ['-c', code, file], { timeout: 10000 }).status, 0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('knowledge rollback rejects same-name tables with only id columns', () => {
+  const bytes = realSqliteDb(['con.execute("create table schema_version(id)")',
+    'con.execute("create table knowledge_bases(id)")', 'con.execute("create table chunks(id)")']);
+  const sixNames = ['schema_version', 'knowledge_bases', 'chunks', 'indexing_jobs', 'symbols', 'chunks_fts'];
+  const columnsMissing = realSqliteDb(sixNames.map((name) => 'con.execute("create table ' + name + '(id)")'));
+  const badColumns = rollbackSandbox({ dbBytes: columnsMissing });
+  try {
+    assert.notEqual(badColumns.result.status, 0);
+    assert.match(badColumns.result.stderr, /schema_version 缺少列 version/);
+    assert.equal(fs.existsSync(path.join(badColumns.root, 'mv-count')), false);
+  } finally { fs.rmSync(badColumns.root, { recursive: true, force: true }); }
+  const { root, home, result } = rollbackSandbox({ dbBytes: bytes });
+  try {
+    assert.notEqual(result.status, 0, result.stdout + result.stderr);
+    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n');
+    assert.equal(fs.existsSync(path.join(root, 'mv-count')), false);
+    assert.doesNotMatch(result.stdout, /knowledge.db 可用/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('all rollback destination collisions stop before any database move', () => {
+  for (const backupCollision of ['file', 'symlink']) {
+    const { root, home, result } = rollbackSandbox({ dbBytes: realSqliteDb(), backupCollision });
+    try {
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /目标已存在/);
+      assert.equal(fs.existsSync(path.join(root, 'mv-count')), false, 'no moves before preflight finishes');
+      assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n');
+      assert.equal(fs.readFileSync(path.join(home, '.pi/agent/settings.json'), 'utf8'),
+        JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
+test('both backup blocks reject exit 3 even with a summary, exit 11, and missing IDs', (t) => {
+  for (const document of ['pi-upgrade.md', 'pi-knowledge-validation.md']) {
+    const happy = backupSandbox(t, { document });
+    assert.equal(happy.result.status, 0, happy.result.stderr);
+    assert.match(happy.result.stdout, /a1b2c3d4e5f60718/);
+    assert.doesNotMatch(happy.fence.text, /snapshots --tag/, 'new backups use their own summary');
+    for (const options of [
+      { backupExit: 3, emitSummaryOnFailure: true }, { backupExit: 11 },
+      { summary: null }, { summary: JSON.stringify({ message_type: 'summary', snapshot_id: null }) },
+      { summary: JSON.stringify({ message_type: 'summary', snapshot_id: '' }) },
+    ]) {
+      const failed = backupSandbox(t, { document, ...options });
+      assert.notEqual(failed.result.status, 0, document + ': ' + failed.result.stdout + failed.result.stderr);
+      assert.doesNotMatch(failed.result.stdout, /a1b2c3d4e5f60718|已落盘/, 'failure never prints a success ID');
+    }
+  }
+});
+
+test('mc rollback stops at a failed cd before restore, copy, or cleanup', (t) => {
+  const failed = mcRollbackSandbox(t, { cdExit: 36 });
+  assert.equal(failed.result.status, 36);
+  assert.equal(fs.readFileSync(failed.live, 'utf8'), '{ "live": "upgraded" }\n');
+  assert.equal(fs.existsSync(path.join(failed.home, '..', 'git-log')), false);
+  assert.deepEqual(failed.logLeft, ['mc-experiment-20261121.log']);
+});
+
+test('mc rollback reads committed HEAD when experiment config is staged in the index', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-mc-head-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home'); const repo = path.join(home, '.pi/agent');
+  const rel = 'magic-context-config/cortexkit/magic-context.jsonc';
+  fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+  fs.mkdirSync(path.join(home, '.config/cortexkit'), { recursive: true });
+  const git = (args) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', timeout: 10000 });
+    assert.equal(r.status, 0, r.stderr); return r;
+  };
+  git(['init', '-q']);
+  fs.writeFileSync(path.join(repo, rel), 'committed baseline\n');
+  git(['add', rel]); git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'baseline']);
+  fs.writeFileSync(path.join(repo, rel), 'staged experiment\n'); git(['add', rel]);
+  fs.writeFileSync(path.join(home, '.config/cortexkit/magic-context.jsonc'), 'live experiment\n');
+  const fence = bashFences(path.join(DOCS, 'mc-experiment-design.md'))
+    .find((x) => x.text.includes('git restore'));
+  const r = spawnSync('bash', ['-c', fence.text], { encoding: 'utf8', timeout: 10000, env: { ...process.env, HOME: home } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(home, '.config/cortexkit/magic-context.jsonc'), 'utf8'), 'committed baseline\n');
+  assert.match(git(['show', ':' + rel]).stdout, /staged experiment/, 'index remains an independent input');
+});
+
+test('HM switch failure never activates the current generation', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-hm-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const profile = path.join(root, '.local/state/nix/profiles/home-manager');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'activate'), '#!/usr/bin/env bash\necho activated\n', { mode: 0o755 });
+  const fence = bashFences(path.join(DOCS, 'pi-upgrade.md')).find((x) => x.text.includes('nix-env --switch-generation'));
+  for (const exit of [1, 0]) {
+    const code = 'nix-env() { case "$*" in *--switch-generation*) return ' + exit + ';; *) return 0;; esac; };\n' + fence.text;
+    const r = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 10000, env: { ...process.env, HOME: root } });
+    assert.equal(r.status, exit, r.stderr);
+    if (exit) assert.doesNotMatch(r.stdout, /activated/); else assert.match(r.stdout, /activated/);
+  }
+});
+
+test('MC baseline claims and knowledge step references match their documented checks', () => {
+  const mc = fs.readFileSync(path.join(DOCS, 'mc-experiment-design.md'), 'utf8');
+  assert.match(mc, /只分别校验两份配置的钉住值/);
+  assert.doesNotMatch(mc, /校验两份一致|当前约 \d+ MB/);
+  assert.match(mc, /du -sb ~\/\.pi\/agent\/magic-context-storage/);
+  const knowledge = fs.readFileSync(path.join(DOCS, 'pi-knowledge-validation.md'), 'utf8');
+  assert.match(knowledge, /与前置步骤 3 的已知答案对照表/);
+  assert.match(knowledge, /下方回滚块选 ID 里的 `want`/);
+  assert.doesNotMatch(knowledge, /与步骤 0 的对照表|上面选 ID 里的 `want`/);
 });
