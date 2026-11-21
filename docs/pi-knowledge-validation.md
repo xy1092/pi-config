@@ -110,8 +110,11 @@ print(rows[-1]["short_id"], rows[-1]["time"])'
      *) echo "refusing: $PI_KNOWLEDGE_DIR 不是隔离验证库" >&2; exit 1 ;;
    esac
    VEC=$(ls "$PI_KNOWLEDGE_DIR"/vectors/*.bin 2>/dev/null | head -1)   # 换成实际向量文件
-   # 先确认文件存在：旧写法直接 `stat` 一个不存在的路径，得到空值后算术展开报“/ 2”错误
-   test -n "$VEC" && test -f "$VEC"
+   # 先确认文件存在再 stat：旧写法直接 `stat` 一个不存在的路径，得到空值后算术展开报“/ 2”错误
+   if [ -z "$VEC" ] || [ ! -f "$VEC" ]; then
+     echo "no vector file under $PI_KNOWLEDGE_DIR/vectors/；先建好隔离库再试" >&2
+     exit 1
+   fi
    truncate -s $(( $(stat -c %s "$VEC") / 2 )) "$VEC" && stat -c %s "$VEC"
    ```
 
