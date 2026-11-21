@@ -7,7 +7,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const GATES = path.join(AGENT, 'scripts/pi-upgrade-gates.py');
+const GATES = process.env.PI_UPGRADE_GATES || path.join(AGENT, 'scripts/pi-upgrade-gates.py');
+const baseline = process.env.PI_UPGRADE_GATES_REF
+  ? spawnSync('git', ['show', process.env.PI_UPGRADE_GATES_REF + ':scripts/pi-upgrade-gates.py'], { cwd: AGENT, encoding: 'utf8' }) : null;
+if (baseline) assert.equal(baseline.status, 0, baseline.stderr);
+const gateArgs = baseline ? ['-c', baseline.stdout] : [GATES];
+const loadGate = baseline ? 'g={"__name__":"gate"}; exec(' + JSON.stringify(baseline.stdout) + ',g)'
+  : 'g=runpy.run_path(' + JSON.stringify(GATES) + ')';
 const PIN = JSON.stringify({ packages: ['npm:pi-knowledge@0.12.0'] });
 const schema = /const SCHEMA_SQL = `([\s\S]*?)`;/.exec(fs.readFileSync(path.join(AGENT,
   'npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js'), 'utf8'))[1];
@@ -26,11 +32,12 @@ function fixture(t) {
   const settings = path.join(home, '.pi/agent/settings.json'), kb = path.join(home, '.pi/knowledge');
   write(settings, PIN); write(path.join(home, '.pi/agent/AGENTS.md'), 'agents');
   write(path.join(home, '.config/cortexkit/magic-context.jsonc'), '{}');
-  fs.mkdirSync(path.join(home, '.pi/agent/magic-context-storage'));
+  write(path.join(home, '.pi/agent/magic-context-storage/state.sqlite'), 'state');
+  write(path.join(home, '.pi/agent/magic-context-storage/empty'), '');
   fs.mkdirSync(kb, { recursive: true });
   const env = { ...process.env, HOME: home, TMPDIR: parent, RESTIC_PASSWORD: 'isolated-fixture',
     RESTIC_CACHE_DIR: path.join(root, 'cache'), PYTHONOPTIMIZE: '1' };
-  const gate = (...args) => run('python3', [GATES, ...args], env);
+  const gate = (...args) => run('python3', [...gateArgs, ...args], env);
   const restic = (...args) => run('restic', ['-r', repo, ...args], env);
   assert.equal(restic('init').status, 0, 'each isolated Restic fixture must init first');
   return { root, home, repo, env, settings, kb, gate, restic };
@@ -48,6 +55,131 @@ function database(f, populated = true) {
   const result = run('python3', ['-c', program.join('\n'), path.join(f.kb, 'knowledge.db')], f.env);
   assert.equal(result.status, 0, result.stderr);
 }
+function heldDatabase(f, setup, args) {
+  return run('python3', ['-c', ['import sqlite3,sys,subprocess',
+    'con=sqlite3.connect(sys.argv[1])', ...setup,
+    'result=subprocess.run(sys.argv[2:]); sys.exit(result.returncode)',
+  ].join('\n'), path.join(f.kb, 'knowledge.db'), ...args], f.env);
+}
+
+test('review-sol-5: committed WAL schema is validated in backup and restored snapshots', (t) => {
+  const f = fixture(t); database(f);
+  const setup = ['con.execute("pragma journal_mode=wal")',
+    'con.execute("update schema_version set version=6")', 'con.commit()'];
+  const bad = heldDatabase(f, setup, ['python3', ...gateArgs, 'backup', '--repo', f.repo, '--profile', 'knowledge']);
+  assert.notEqual(bad.status, 0, bad.stderr); assert.equal(bad.stdout, ''); assert.match(bad.stderr, /schema_version/);
+  const raw = heldDatabase(f, setup, ['restic', '-r', f.repo, 'backup', f.kb, f.settings,
+    '--tag', 'pre-knowledge-upgrade', '--json']);
+  assert.equal(raw.status, 0, raw.stderr);
+  const id = raw.stdout.trim().split('\n').map(JSON.parse).find(row => row.message_type === 'summary').snapshot_id;
+  const restored = snapshot(f, id, 'knowledge').result;
+  assert.notEqual(restored.status, 0); assert.match(restored.stderr, /schema_version/);
+  const valid = heldDatabase(f, ['con.execute("pragma journal_mode=wal")',
+    'con.execute("update schema_version set version=5")', 'con.execute("pragma user_version=42")', 'con.commit()'],
+  ['restic', '-r', f.repo, 'backup', f.kb, f.settings, '--tag', 'pre-knowledge-upgrade', '--json']);
+  assert.equal(valid.status, 0, valid.stderr);
+  const validId = valid.stdout.trim().split('\n').map(JSON.parse).find(row => row.message_type === 'summary').snapshot_id;
+  assert.equal(snapshot(f, validId, 'knowledge').result.status, 0);
+  const activated = f.gate('restore-knowledge', '--repo', f.repo, '--id', validId);
+  assert.equal(activated.status, 0, activated.stderr);
+  const version = run('python3', ['-c', 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("pragma user_version").fetchone()[0])',
+    path.join(f.kb, 'knowledge.db')], f.env);
+  assert.equal(version.stdout.trim(), '42', 'activation must retain committed WAL pages');
+});
+
+test('review-sol-5: every MC member, including empty files, is fixed before scanning', (t) => {
+  for (const name of ['state.sqlite', 'empty']) {
+    const f = fixture(t), storage = path.join(f.home, '.pi/agent/magic-context-storage');
+    beforeBackup(f, 'pathlib.Path(' + JSON.stringify(path.join(storage, name)) + ').unlink(missing_ok=True)');
+    const bad = backup(f, 'general'); assert.notEqual(bad.status, 0, name); assert.equal(bad.stdout, '');
+    const raw = f.restic('backup', path.dirname(storage), path.join(f.home, '.config/cortexkit'), '--tag', 'pre-upgrade', '--json');
+    const id = raw.stdout.trim().split('\n').map(JSON.parse).find(row => row.message_type === 'summary').snapshot_id;
+    if (name === 'state.sqlite') assert.notEqual(snapshot(f, id, 'general').result.status, 0);
+  }
+});
+
+test('review-sol-5: general configuration restores packages without a knowledge pin', (t) => {
+  const f = fixture(t); write(f.settings, '{"packages":[]}');
+  const saved = backup(f, 'general'); assert.equal(saved.status, 0, saved.stderr);
+  const restored = snapshot(f, saved.stdout.trim(), 'general');
+  assert.equal(restored.result.status, 0, restored.result.stderr);
+  const source = path.join(restored.target, f.settings);
+  write(f.settings, PIN);
+  const result = f.gate('restore-config', '--source', source, '--target', f.settings);
+  assert.equal(result.status, 0, result.stderr); assert.equal(fs.readFileSync(f.settings, 'utf8'), '{"packages":[]}');
+  write(source, '{"packages":[],"defaultProjectTrust":"always"}');
+  assert.notEqual(f.gate('restore-config', '--source', source, '--target', f.settings).status, 0);
+});
+
+test('review-sol-5: configuration refuses access and default ACLs before replacement', (t) => {
+  const f = fixture(t), source = path.join(f.root, 'source'); write(source, PIN);
+  for (const location of ['target', 'parent']) {
+    const directory = path.join(f.root, location); fs.mkdirSync(directory);
+    const target = path.join(directory, 'settings.json'); write(target, 'old', 0o640);
+    const acl = run('setfacl', ['-m', location === 'target' ? 'u:65534:r--' : 'd:u:65534:r--',
+      location === 'target' ? target : directory], f.env);
+    assert.equal(acl.status, 0, acl.stderr);
+    const before = run('getfacl', ['-cp', target], f.env).stdout;
+    const result = f.gate('restore-config', '--source', source, '--target', target);
+    assert.notEqual(result.status, 0); assert.match(result.stderr, /ACL/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'old');
+    assert.equal(run('getfacl', ['-cp', target], f.env).stdout, before);
+  }
+});
+
+test('review-sol-5: active SQLite writers prevent knowledge replacement', (t) => {
+  const f = fixture(t); database(f); const saved = backup(f, 'knowledge'); assert.equal(saved.status, 0, saved.stderr);
+  const original = fs.readFileSync(path.join(f.kb, 'knowledge.db'));
+  write(f.settings, '{"packages":["npm:pi-knowledge@0.15.0"]}');
+  for (const wal of [false, true]) {
+    const result = heldDatabase(f, [...(wal ? ['con.execute("pragma journal_mode=wal")'] : []),
+      'con.execute("BEGIN IMMEDIATE")', 'con.execute("pragma user_version=42")'],
+    ['python3', ...gateArgs, 'restore-knowledge', '--repo', f.repo, '--id', saved.stdout.trim()]);
+    assert.notEqual(result.status, 0); assert.match(result.stderr, /占用|退出所有 Pi/);
+    assert.match(fs.readFileSync(f.settings, 'utf8'), /0\.15\.0/);
+    assert.equal(fs.readdirSync(path.dirname(f.kb)).some(n => n.includes('pre-restore')), false);
+  }
+  assert.equal(original.length, fs.statSync(path.join(f.kb, 'knowledge.db')).size);
+});
+
+test('review-sol-5: SIGINT and SIGKILL after config replacement keep both resources recoverable', (t) => {
+  for (const interruption of ['SIGINT', 'SIGKILL', 'SIGKILL-park', 'SIGKILL-activate', 'exception']) {
+    const f = fixture(t); database(f); const saved = backup(f, 'knowledge'); assert.equal(saved.status, 0, saved.stderr);
+    assert.equal(run('python3', ['-c', 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("update schema_version set version=6"); c.commit()',
+      path.join(f.kb, 'knowledge.db')], f.env).status, 0);
+    const original = fs.readFileSync(path.join(f.kb, 'knowledge.db'));
+    write(f.settings, '{"packages":["npm:pi-knowledge@0.15.0"]}');
+    const injected = ['import runpy,sys,os,signal', loadGate,
+      'original=os.replace', 'def replace(src,dst):', ' original(src,dst)',
+      interruption === 'exception' ? ' raise KeyboardInterrupt()'
+        : interruption.startsWith('SIGKILL-') ? ' pass' : ' os.kill(os.getpid(),signal.' + interruption + ')',
+      'os.replace=replace',
+      ...(interruption.startsWith('SIGKILL-') ? ['rename_original=os.rename', 'def rename(src,dst):',
+        ' rename_original(src,dst)', ' if str(' + (interruption.endsWith('park') ? 'src' : 'dst') + ')=='
+          + JSON.stringify(f.kb) + ': os.kill(os.getpid(),signal.SIGKILL)', 'os.rename=rename'] : []),
+      'sys.argv=[' + JSON.stringify(GATES) + ',"restore-knowledge","--repo",'
+        + JSON.stringify(f.repo) + ',"--id",' + JSON.stringify(saved.stdout.trim()) + ']', 'g["main"]()'];
+    const result = run('python3', ['-c', injected.join('\n')], f.env);
+    assert.notEqual(result.status, 0, interruption);
+    if (interruption.startsWith('SIGKILL')) {
+      assert.equal(fs.existsSync(path.join(f.home, '.pi/knowledge-restore.json')), true);
+      if (fs.existsSync(f.kb)) {
+        const busy = heldDatabase(f, ['con.execute("BEGIN IMMEDIATE")'],
+          ['python3', ...gateArgs, 'restore-knowledge', '--repo', f.repo, '--id', saved.stdout.trim()]);
+        assert.notEqual(busy.status, 0); assert.match(busy.stderr, /占用/);
+        assert.equal(fs.existsSync(path.join(f.home, '.pi/knowledge-restore.json')), true);
+      }
+      const recovery = f.gate('restore-knowledge', '--repo', f.repo, '--id', saved.stdout.trim());
+      assert.notEqual(recovery.status, 0); assert.match(recovery.stderr, /按日志恢复/);
+    }
+    const dbOld = fs.readFileSync(path.join(f.kb, 'knowledge.db')).equals(original);
+    const configOld = fs.readFileSync(f.settings, 'utf8').includes('0.15.0');
+    assert.equal(dbOld, configOld, interruption + ': database and config must belong to the same version');
+    if (interruption !== 'SIGINT') assert.equal(dbOld, true);
+    assert.equal(fs.existsSync(path.join(f.home, '.pi/knowledge-restore.json')), false);
+  }
+});
+
 function backup(f, profile) {
   return f.gate('backup', '--repo', f.repo, '--profile', profile);
 }
@@ -183,6 +315,10 @@ test('archive-check is idempotent with already renamed files and rejects ambiguo
   write(path.join(dir, 'one.test.mjs'), 'one'); write(path.join(dir, 'two.test.mjs.bak'), 'two');
   const check = () => f.gate('archive-check', dir, 'one.test.mjs', 'two.test.mjs');
   assert.equal(check().status, 0); assert.equal(check().status, 0);
+  const fresh = path.join(f.root, 'fresh.test.mjs'), conflict = path.join(f.root, 'conflict.test.mjs');
+  write(fresh, 'fresh'); write(conflict, 'conflict'); write(conflict + '.bak', 'occupied');
+  assert.notEqual(f.gate('archive-check', f.root, path.basename(fresh), path.basename(conflict)).status, 0);
+  assert.equal(fs.readFileSync(fresh, 'utf8'), 'fresh'); assert.equal(fs.existsSync(fresh + '.bak'), false);
   assert.equal(fs.readFileSync(path.join(dir, 'one.test.mjs.bak'), 'utf8'), 'one');
   write(path.join(dir, 'one.test.mjs'), 'conflict'); assert.notEqual(check().status, 0);
   fs.unlinkSync(path.join(dir, 'one.test.mjs')); fs.unlinkSync(path.join(dir, 'one.test.mjs.bak'));
@@ -212,7 +348,7 @@ test('restore-knowledge rejects a directory or symlink config before touching li
 
 test('knowledge transaction restores the old database after swap or config staging failures', (t) => {
   const f = fixture(t); database(f); const saved = backup(f, 'knowledge'); assert.equal(saved.status, 0, saved.stderr);
-  const liveDb = path.join(f.kb, 'knowledge.db'); write(liveDb, 'live-before-rollback');
+  const liveDb = path.join(f.kb, 'knowledge.db'), original = fs.readFileSync(liveDb);
   write(f.settings, JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }));
   for (const failure of ['swap', 'backup', 'stage', 'replace']) {
     const program = ['import runpy,sys,os,shutil', 'g=runpy.run_path(' + JSON.stringify(GATES) + ')',
@@ -222,12 +358,14 @@ test('knowledge transaction restores the old database after swap or config stagi
       ' if str(dst)==' + JSON.stringify(f.kb) + ' and ".pre-restore." not in str(src): fail()',
       ' return original(src,dst)', 'os.rename=rename');
     if (failure === 'backup') program.push('shutil.copy2=fail');
-    if (failure === 'stage') program.push('os.fsync=fail');
+    if (failure === 'stage') program.push('original_sync=os.fsync; calls=0',
+      'def sync(fd):', ' global calls', ' calls+=1',
+      ' if calls==1: fail()', ' return original_sync(fd)', 'os.fsync=sync');
     if (failure === 'replace') program.push('os.replace=fail');
     program.push('sys.argv=[' + JSON.stringify(GATES) + ',"restore-knowledge","--repo",' + JSON.stringify(f.repo)
       + ',"--id",' + JSON.stringify(saved.stdout.trim()) + ']', 'g["main"]()');
     const r = run('python3', ['-c', program.join('\n')], f.env); assert.notEqual(r.status, 0, failure);
-    assert.equal(fs.readFileSync(liveDb, 'utf8'), 'live-before-rollback', failure);
+    assert.deepEqual(fs.readFileSync(liveDb), original, failure);
     assert.match(fs.readFileSync(f.settings, 'utf8'), /0\.15\.0/);
     assert.equal(fs.readdirSync(path.dirname(f.settings)).some(n => n.includes('.new.')), false);
     assert.equal(fs.readdirSync(path.dirname(f.kb)).some(n => n.includes('knowledge.pre-restore.')), false);
@@ -273,7 +411,7 @@ test('snapshot refuses general assets saved as a directory or outside link', (t)
     else if (shape === 'link') { write(path.join(f.root, 'outside'), '{}'); fs.symlinkSync(path.join(f.root, 'outside'), mc); }
     else write(mc, '{}');
     if (shape === 'missing-agents') fs.unlinkSync(path.join(f.home, '.pi/agent/AGENTS.md'));
-    if (shape === 'missing-storage') fs.rmdirSync(path.join(f.home, '.pi/agent/magic-context-storage'));
+    if (shape === 'missing-storage') fs.rmSync(path.join(f.home, '.pi/agent/magic-context-storage'), { recursive: true });
     const raw = f.restic('backup', path.join(f.home, '.pi/agent'), path.join(f.home, '.config/cortexkit'), '--tag', 'pre-upgrade', '--json');
     assert.equal(raw.status, 0, raw.stderr);
     const id = raw.stdout.trim().split('\n').map(JSON.parse).find(row => row.message_type === 'summary').snapshot_id;
@@ -288,6 +426,10 @@ test('general backup publishes only a restorable snapshot of every required asse
   const restored = snapshot(f, result.stdout.trim(), 'general');
   assert.equal(restored.result.status, 0, restored.result.stderr);
   assert.equal(fs.readFileSync(path.join(restored.target, f.home, '.pi/agent/AGENTS.md'), 'utf8'), 'agents');
+  assert.equal(fs.statSync(path.join(restored.target, f.home, '.pi/agent/magic-context-storage/empty')).size, 0);
+  fs.renameSync(path.join(f.home, '.pi/agent/magic-context-storage/state.sqlite'),
+    path.join(f.home, '.pi/agent/magic-context-storage/context.db'));
+  assert.equal(backup(f, 'general').status, 0, 'context.db is the actual production state filename');
   for (const id of ['latest', '', 'ffffffff']) assert.notEqual(snapshot(f, id, 'general').result.status, 0);
 });
 

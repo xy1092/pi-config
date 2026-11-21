@@ -131,6 +131,8 @@ test('every bash fence in the docs parses, and the checker catches a bad one', (
     for (const block of blocks) {
       assert.equal(syntaxError(block), '', name + ': rendered bash must parse');
       assert.doesNotMatch(block, /<<[\s'"\w]*PY|python3 -c/, 'Python belongs in a separate script/fence');
+      assert.doesNotMatch(block, /^\s*(?:if\b|case\b|test\s)/m, 'gate decisions belong in pi-upgrade-gates.py');
+      assert.doesNotMatch(block, /pi-upgrade-gates\.py[^\n]*\\\s*$/m, 'gate invocations must fit on one line');
     }
   }
 });
@@ -141,7 +143,8 @@ test('doctor archives retain distinct reports even when run in the same second',
   fs.mkdirSync(path.join(root, 'tmp'));
   fs.writeFileSync(path.join(root, 'node'), '#!/usr/bin/env bash\nprintf \'{"report":true}\\n\'\n', { mode: 0o755 });
   const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))[0].text;
-  const snippet = fence.split('\n').filter(line => /^(set |REPORT=|node .*--json >|test -s|printf)/.test(line)).join('\n');
+  const snippet = fence.split('\n').filter(line => line.includes('pi-upgrade-gates.py doctor-report')).join('\n');
+  assert.ok(snippet, 'report archival must use the shared gate');
   const env = { ...process.env, HOME: root, PATH: root + ':' + process.env.PATH };
   const first = spawnSync('bash', ['-euc', snippet], { encoding: 'utf8', timeout: 10000, env });
   assert.equal(first.status, 0, first.stderr);
@@ -407,6 +410,7 @@ function backupSandbox(t, options = {}) {
   fs.writeFileSync(path.join(home, '.pi', 'agent', 'settings.json'), JSON.stringify({ packages: ['npm:pi-knowledge@0.12.0'] }));
   fs.writeFileSync(path.join(home, '.pi/agent/AGENTS.md'), 'fixture agents');
   fs.mkdirSync(path.join(home, '.pi/agent/magic-context-storage'));
+  fs.writeFileSync(path.join(home, '.pi/agent/magic-context-storage/state.sqlite'), 'state');
   if (options.missingSource) fs.rmSync(path.join(home, '.config', 'cortexkit'), { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
   fs.mkdirSync(path.join(home, '.pi', 'agent', 'scripts'), { recursive: true });
@@ -632,6 +636,8 @@ const shQuote = (text) => "'" + String(text).split("'").join("'\\''") + "'";
  * `mv` and `date` are stubs on PATH that the assertions can steer. Nothing outside the sandbox
  * is read or written, and the real repository is never opened.
  */
+const LIVE_DB = realSqliteDb();
+
 function rollbackSandbox(options) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-rollback-'));
   const home = path.join(root, 'home');
@@ -648,7 +654,7 @@ function rollbackSandbox(options) {
 
   // The live database and the upgraded settings.json the fence has to replace.
   fs.mkdirSync(path.join(home, '.pi', 'knowledge'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.pi', 'knowledge', 'knowledge.db'), options.liveDb || 'SQLite format 3 live\n');
+  fs.writeFileSync(path.join(home, '.pi', 'knowledge', 'knowledge.db'), options.liveDb || LIVE_DB);
   fs.writeFileSync(path.join(home, '.pi', 'agent', 'settings.json'),
     JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }));
 
@@ -788,7 +794,7 @@ function nixGuardSandbox(currentGeneration) {
   }
 
   const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))
-    .find((entry) => entry.text.includes('current=$CUR highest=$TOP'));
+    .find((entry) => entry.text.includes('pi-upgrade-gates.py nix-check'));
   assert.ok(fence, 'no generation-comparison block in docs/pi-upgrade.md');
   const script = path.join(profile, 'guard.sh');
   fs.writeFileSync(script, fence.text.split('/nix/var/nix/profiles').join(profile) + '\n');
@@ -943,8 +949,7 @@ test('the rollback block swaps in a verified restore and keeps the old database'
       'the restored database must be the one the snapshot held');
     const backups = backupsAt(home);
     assert.equal(backups.length, 1, 'the old database must be kept, not deleted');
-    assert.equal(fs.readFileSync(path.join(home, '.pi', backups[0], 'knowledge.db'), 'utf8'),
-      'SQLite format 3 live\n');
+    assert.deepEqual(fs.readFileSync(path.join(home, '.pi', backups[0], 'knowledge.db')), LIVE_DB);
     // And the settings file comes back from the same snapshot, not from a git index.
     assert.match(fs.readFileSync(path.join(home, '.pi', 'agent', 'settings.json'), 'utf8'),
       /npm:pi-knowledge@0\.12\.0/);
@@ -998,7 +1003,7 @@ test('an unverifiable snapshot aborts before the live database is moved', () => 
     const { root, home, result } = rollbackSandbox(options);
     try {
       assert.notEqual(result.status, 0, name + ': the block must stop');
-      assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n',
+      assert.deepEqual(fs.readFileSync(dbAt(home)), LIVE_DB,
         name + ': the live database must still be in place');
       assert.deepEqual(backupsAt(home), [], name + ': nothing may be moved before verification');
       assert.equal(fs.readFileSync(path.join(home, '.pi', 'agent', 'settings.json'), 'utf8'),
@@ -1016,7 +1021,7 @@ test('a snapshot without a database aborts before the live one is moved', () => 
   const { root, home, result } = rollbackSandbox({ snapshotHasDb: false });
   try {
     assert.notEqual(result.status, 0, 'the block must stop when the restore has no database');
-    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n',
+    assert.deepEqual(fs.readFileSync(dbAt(home)), LIVE_DB,
       'the live database must still be in place');
     assert.deepEqual(backupsAt(home), [], 'nothing may be moved before the restore is verified');
   } finally {
@@ -1028,7 +1033,7 @@ test('a failed swap puts the old database back', () => {
   const { root, home, result } = rollbackSandbox({ failSecondMv: true });
   try {
     assert.notEqual(result.status, 0, 'a failed swap is an error');
-    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n',
+    assert.deepEqual(fs.readFileSync(dbAt(home)), LIVE_DB,
       'the old database must be restored to its place, not left in the backup name only');
     assert.deepEqual(backupsAt(home), []);
   } finally {
@@ -1043,7 +1048,7 @@ test('a failed settings restore puts the old database back too', () => {
   const { root, home, result } = rollbackSandbox({ dbBytes: realSqliteDb(), failCp: true });
   try {
     assert.notEqual(result.status, 0, 'a failed settings restore is an error');
-    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n',
+    assert.deepEqual(fs.readFileSync(dbAt(home)), LIVE_DB,
       'the old database must be back in place, not the restored one');
     assert.deepEqual(backupsAt(home), [], 'no half-swap may be left in the backup name');
     const parked = fs.readdirSync(path.join(home, '.pi')).filter((name) => name.startsWith('knowledge.failed-restore.'));
@@ -1064,7 +1069,7 @@ test('a half-written settings.json is never left in place', () => {
     assert.equal(fs.readFileSync(path.join(home, '.pi', 'agent', 'settings.json'), 'utf8'),
       JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }),
       'the live settings.json must keep its full content');
-    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n',
+    assert.deepEqual(fs.readFileSync(dbAt(home)), LIVE_DB,
       'and the old database must be back');
     assert.deepEqual(backupsAt(home), []);
     const agentDir = path.join(home, '.pi', 'agent');
@@ -1088,9 +1093,9 @@ test('a half-written settings.json is never left in place', () => {
  */
 function mcConfigSyncChecks(t) {
   const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))
-    .find((entry) => entry.text.includes('SRC=~/.config/cortexkit/magic-context.jsonc'));
+    .find((entry) => entry.text.includes('pi-upgrade-gates.py sync-config'));
   assert.ok(fence, 'no magic-context config sync block in docs/pi-upgrade.md');
-  assert.match(fence.text, /-ef/, 'the block must compare the two paths before copying');
+  assert.match(fence.text, /pi-upgrade-gates.py sync-config/);
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-mc-sync-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1336,7 +1341,7 @@ test('knowledge backup and rollback reject missing or mismatched vectors before 
       assert.equal(fs.existsSync(path.join(restored.root, 'mv-count')), good, 'no move before vector validation');
       if (!good) {
         assert.match(restored.result.stderr, /向量/);
-        assert.equal(fs.readFileSync(dbAt(restored.home), 'utf8'), 'SQLite format 3 live\n');
+        assert.deepEqual(fs.readFileSync(dbAt(restored.home)), LIVE_DB);
       }
     } finally { fs.rmSync(restored.root, { recursive: true, force: true }); }
   }
@@ -1391,7 +1396,7 @@ test('all knowledge pin gates reject source objects and bare duplicate npm decla
       const run = rollbackSandbox({ dbBytes: realSqliteDb(), snapshotSettings: fs.readFileSync(file, 'utf8') });
       try {
         assert.notEqual(run.result.status, 0);
-        assert.equal(fs.readFileSync(dbAt(run.home), 'utf8'), 'SQLite format 3 live\n');
+        assert.deepEqual(fs.readFileSync(dbAt(run.home)), LIVE_DB);
         assert.equal(fs.existsSync(path.join(run.root, 'mv-count')), false);
       } finally { fs.rmSync(run.root, { recursive: true, force: true }); }
     }
@@ -1414,7 +1419,7 @@ test('knowledge rollback rejects same-name tables with only id columns', () => {
   const { root, home, result } = rollbackSandbox({ dbBytes: bytes });
   try {
     assert.notEqual(result.status, 0, result.stdout + result.stderr);
-    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n');
+    assert.deepEqual(fs.readFileSync(dbAt(home)), LIVE_DB);
     assert.equal(fs.existsSync(path.join(root, 'mv-count')), false);
     assert.doesNotMatch(result.stdout, /knowledge.db 可用/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -1437,7 +1442,7 @@ test('knowledge rollback rejects broken FTS structure, synchronization and index
       assert.notEqual(run.result.status, 0, mutation + ': ' + run.result.stdout);
       assert.match(run.result.stderr, /FTS/);
       assert.equal(fs.existsSync(path.join(run.root, 'mv-count')), false);
-      assert.equal(fs.readFileSync(dbAt(run.home), 'utf8'), 'SQLite format 3 live\n');
+      assert.deepEqual(fs.readFileSync(dbAt(run.home)), LIVE_DB);
     } finally { fs.rmSync(run.root, { recursive: true, force: true }); }
   }
   const stale = realSqliteDb([...setup, 'con.execute("drop trigger chunks_ai")',
@@ -1459,7 +1464,7 @@ test('all rollback destination collisions stop before any database move', () => 
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /目标已占用/);
       assert.equal(fs.existsSync(path.join(root, 'mv-count')), false, 'no moves before preflight finishes');
-      assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n');
+      assert.deepEqual(fs.readFileSync(dbAt(home)), LIVE_DB);
       assert.equal(fs.readFileSync(path.join(home, '.pi/agent/settings.json'), 'utf8'),
         JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }));
     } finally { fs.rmSync(root, { recursive: true, force: true }); }

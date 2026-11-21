@@ -13,6 +13,8 @@ import stat
 import struct
 import subprocess
 import sys
+import signal
+import time
 import tempfile
 import uuid
 
@@ -44,11 +46,21 @@ def snapshot_metadata_input(host, tag, selected, *paths):
     print(snapshot_metadata(host, tag, selected, paths, json.load(sys.stdin)))
 
 
+def config(file):
+    regular(Path(file), Path(file).parent)
+    data = json.loads(Path(file).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("packages"), list):
+        raise ValueError("配置必须是对象且 packages 必须是列表")
+    if "defaultProjectTrust" in data:
+        raise ValueError("配置不能含已否决的 defaultProjectTrust")
+    return data
+
+
 def pin(file):
     if Path(file).is_symlink() or not Path(file).is_file():
         sys.exit("settings.json 必须是快照内的常规文件，不能是符号链接")
-    data = json.loads(Path(file).read_text(encoding="utf-8"))
-    packages = data.get("packages") if isinstance(data, dict) else None
+    data = config(file)
+    packages = data.get("packages")
     if not isinstance(packages, list):
         sys.exit("packages 必须是列表")
     sources = [entry.get("source") if isinstance(entry, dict) else entry for entry in packages]
@@ -102,10 +114,22 @@ def capture_path(home, *paths):
     print(next(iter(extras)))
 
 
+@contextlib.contextmanager
 def open_db(root):
-    regular(Path(root) / "knowledge.db", Path(root))
-    # The backup instructions require all Pi processes to exit first (no live WAL).
-    return sqlite3.connect((Path(root) / "knowledge.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    file = regular(Path(root) / "knowledge.db", Path(root))
+    # SQLite's backup API includes committed WAL pages in one consistent copy.
+    # Never use immutable=1 against a filesystem backup: its WAL may be essential.
+    copy = sqlite3.connect(":memory:")
+    deadline = time.monotonic() + 5
+    def progress(*_):
+        if time.monotonic() > deadline:
+            raise ValueError("SQLite 一致性副本超时；先停 Pi 再备份")
+    try:
+        with contextlib.closing(sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as source:
+            source.backup(copy, pages=256, progress=progress, sleep=0.01)
+        yield copy
+    finally:
+        copy.close()
 
 
 def vectors(root):
@@ -219,15 +243,16 @@ def truncate(file):
         os.close(fd)
 
 
-def regular(file, boundary):
+def regular(file, boundary, nonempty=True):
     file, boundary = Path(file), Path(boundary)
-    file.relative_to(boundary)
+    if ".." in file.relative_to(boundary).parts:
+        raise ValueError("快照资产路径不能越界：%s" % file)
     for part in (file, *file.parents):
         if part.is_symlink():
             raise ValueError("快照资产不能含符号链接：%s" % part)
         if part == boundary:
             break
-    if not file.is_file() or file.stat().st_size == 0:
+    if not file.is_file() or (nonempty and file.stat().st_size == 0):
         raise ValueError("缺少非空常规文件：%s" % file)
     return file
 
@@ -259,9 +284,24 @@ def assets(profile, home, root, capture_dir=None):
                 raise ValueError("缺少普通资产目录：%s" % target)
         files = [agent / "AGENTS.md", agent / "settings.json",
                  home / ".config/cortexkit/magic-context.jsonc"]
+        storage = at(agent / "magic-context-storage")
+        if not any((storage / name).is_file() and not (storage / name).is_symlink()
+                   and (storage / name).stat().st_size for name in ("context.db", "state.sqlite")):
+            raise ValueError("MC 缺少非空常规状态库 context.db 或 state.sqlite")
+        for file in sorted(storage.rglob("*")):
+            if file.is_symlink():
+                raise ValueError("MC 状态文件不能含符号链接：%s" % file)
+            if not file.is_file() and not file.is_dir():
+                raise ValueError("MC 存储含不支持的文件类型：%s" % file)
+            if file.is_file():
+                files.append(Path("/") / file.relative_to(root) if root != Path("/") else file)
+        config(at(agent / "settings.json"))
     else:
         knowledge(at(kb))
         files = [kb / "knowledge.db"]
+        for suffix in ("-wal", "-shm"):
+            if at(kb / ("knowledge.db" + suffix)).exists():
+                files.append(kb / ("knowledge.db" + suffix))
         for file in vectors(at(kb)):
             files.append(Path(file) if root == Path("/") else Path("/") / Path(file).relative_to(root))
         settings = agent / "settings.json"
@@ -276,7 +316,9 @@ def assets(profile, home, root, capture_dir=None):
         else:
             pin(at(settings))
             files.append(settings)
-    return {str(p): {"sha256": digest(regular(at(p), root)),
+    return {str(p): {"sha256": digest(regular(at(p), root,
+                     nonempty=not p.is_relative_to(agent / "magic-context-storage"))),
+                     "size": at(p).stat().st_size,
                      "mode": stat.S_IMODE(at(p).stat().st_mode)} for p in files}
 
 
@@ -341,13 +383,16 @@ def target_check(target):
         raise ValueError("配置目标必须是普通文件，拒绝目录与符号链接：%s" % target)
     if target.parent.resolve() != target.parent.absolute():
         raise ValueError("配置目标父目录不能含符号链接")
+    for path in (target.parent, target) if target.exists() else (target.parent,):
+        if any(name.startswith("system.posix_acl_") for name in os.listxattr(path)):
+            raise ValueError("配置目标或父目录带 ACL；不支持保留 ACL，请先人工处理：%s" % path)
     return target
 
 
-def restore_config(source, target, boundary=None):
+def restore_config(source, target, boundary=None, validate=config):
     source, target = Path(source), target_check(target)
     regular(source, Path(boundary) if boundary else source.parent)
-    pin(source)
+    validate(source)
     mode = stat.S_IMODE(source.stat().st_mode) & 0o777
     original = target.stat() if target.exists() else None
     if original:
@@ -359,7 +404,7 @@ def restore_config(source, target, boundary=None):
             stream.write(source.read_bytes())
             stream.flush()
             os.fsync(stream.fileno())
-        pin(temporary)
+        validate(temporary)
         target_check(target)
         current = target.stat() if target.exists() else None
         if current != original:
@@ -368,6 +413,69 @@ def restore_config(source, target, boundary=None):
     finally:
         if os.path.lexists(temporary):
             os.unlink(temporary)
+
+
+def doctor_report():
+    parent = Path.home() / "tmp"
+    parent.mkdir(exist_ok=True)
+    fd, file = tempfile.mkstemp(prefix=time.strftime("doctor-%Y%m%dT%H%M%S-"), suffix=".json", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            subprocess.run(["node", str(Path(__file__).resolve().with_name("pi-doctor.mjs")), "--json"],
+                           stdout=stream, check=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not isinstance(json.loads(regular(Path(file), parent).read_text()), dict):
+            raise ValueError("体检报告必须是 JSON 对象")
+    except BaseException:
+        os.unlink(file)
+        raise
+    print("体检报告：%s" % file)
+
+
+def knowledge_production():
+    resolved = subprocess.check_output(["node", "--input-type=module", "-e",
+        'import { getDefaultKnowledgeDir } from "./npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js"; '
+        'console.log(getDefaultKnowledgeDir())'], cwd=Path(__file__).resolve().parents[1], text=True).strip()
+    if resolved != str(Path.home() / ".pi/knowledge"):
+        raise ValueError("知识库目录不符：%s" % resolved)
+    print("知识库目录已核对：%s" % resolved)
+
+
+def sync_config(source, target):
+    source, target = regular(Path(source), Path(source).parent), target_check(target)
+    if target.exists() and source.samefile(target):
+        print("配置是同一个文件，无需同步")
+        return
+    restore_config(source, target, validate=lambda _: None)
+
+
+def nix_check(profile="/nix/var/nix/profiles", active=None):
+    profile = Path(profile)
+    try:
+        match = re.fullmatch(r"system-(\d+)-link", Path(os.readlink(profile / "system")).name)
+        current = int(match[1]) if match else None
+    except OSError:
+        current = None
+    generations = [int(m[1]) for p in profile.glob("system-*-link")
+                   if (m := re.fullmatch(r"system-(\d+)-link", p.name))]
+    if current is None or current not in generations:
+        raise ValueError("无法读出代际编号或当前代际不存在")
+    print("current=%s highest=%s" % (current, max(generations)))
+    if active is None:
+        if current != max(generations):
+            raise ValueError("当前不是最高代；请显式选择 GEN")
+        return
+    others = set(generations) - {current}
+    if not others:
+        raise ValueError("找不到非当前的代际")
+    if not Path(active).is_symlink() or not Path(active).exists():
+        raise ValueError("读不到 %s" % active)
+    want = (profile / ("system-%s-link" % max(others))).resolve(strict=True)
+    actual = Path(active).resolve(strict=True)
+    print("active=%s want=%s" % (actual, want))
+    if actual != want:
+        raise ValueError("激活的不是上一代（非当前代际里 id 最大的那一代）")
 
 
 def git_rollback(repo, action, selected):
@@ -387,6 +495,9 @@ def git_rollback(repo, action, selected):
 
 def archive_check(directory, *files):
     directory = Path(directory).resolve(strict=True)
+    planned = []
+    if len(set(files)) != len(files):
+        raise ValueError("归档文件不能重复")
     for name in files:
         file = directory / name
         file.relative_to(directory)
@@ -397,16 +508,84 @@ def archive_check(directory, *files):
             raise ValueError("归档原名与 .bak 同时存在，拒绝覆盖")
         selected = file if os.path.lexists(file) else backup
         regular(selected, directory)
-        if selected == file:
-            os.rename(file, backup)
-        regular(backup, directory)
+        planned.append((file, backup, selected == file))
+    completed = []
+    try:
+        for file, backup, needed in planned:
+            if needed:
+                os.rename(file, backup)
+                completed.append((file, backup))
+            regular(backup, directory)
+    except BaseException:
+        for file, backup in reversed(completed):
+            os.rename(backup, file)
+        raise
     print("归档重命名与存在性检查通过")
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def exclusive_db(directory):
+    file = regular(Path(directory) / "knowledge.db", Path(directory))
+    con = sqlite3.connect(file.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
+    try:
+        con.execute("BEGIN EXCLUSIVE")
+    except sqlite3.DatabaseError:
+        con.close()
+        raise ValueError("知识库仍被占用；退出所有 Pi 与索引进程后重试")
+    return con
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def recover_knowledge(home, journal):
+    record = json.loads(regular(journal, home / ".pi").read_text())
+    suffix = record["suffix"]
+    if not re.fullmatch(r"[a-f0-9]{32}", suffix):
+        raise ValueError("恢复日志后缀无效；保留现场并人工恢复")
+    live, settings = home / ".pi/knowledge", target_check(home / ".pi/agent/settings.json")
+    old = Path(str(live) + ".pre-restore." + suffix)
+    config_old = Path(str(settings) + ".pre-restore." + suffix)
+    with uninterrupted(), contextlib.ExitStack() as locks:
+        if old.exists():
+            if live.exists():
+                locks.enter_context(contextlib.closing(exclusive_db(live)))
+            with contextlib.closing(exclusive_db(old)):
+                if live.exists():
+                    os.rename(live, Path(str(live) + ".failed-restore." + suffix))
+                os.rename(old, live)
+        if config_old.exists():
+            os.rename(config_old, settings)
+        elif not record["settings_existed"] and settings.exists():
+            settings.unlink()
+        sync_directory(live.parent)
+        sync_directory(settings.parent)
+        journal.unlink()
+        sync_directory(journal.parent)
+    print("已按日志恢复升级后的库与配置；确认退出 Pi 后重新执行回滚", file=sys.stderr)
 
 
 def restore_knowledge(args):
     home = Path(args.home).absolute()
     live, settings = home / ".pi/knowledge", home / ".pi/agent/settings.json"
     target_check(settings)  # All target failures must precede moving the live database.
+    journal = home / ".pi/knowledge-restore.json"
+    if os.path.lexists(journal):
+        recover_knowledge(home, journal)
+        raise ValueError("已恢复上次未完成事务；本次未开始新回滚")
     if live.is_symlink() or not live.is_dir():
         raise ValueError("现用知识库必须是普通目录")
     suffix = uuid.uuid4().hex
@@ -415,20 +594,43 @@ def restore_knowledge(args):
         _, capture_dir = verify_snapshot(args.repo, args.id, "knowledge", home, target)
         restored = Path(target) / str(live).lstrip("/")
         config = Path(target) / str(Path(capture_dir) / "settings.json" if capture_dir else settings).lstrip("/")
+        pin(config)  # Only knowledge rollback requires the old package pin.
+        # Fold snapshot WAL into the restored DB before activating a new path.
+        with contextlib.closing(sqlite3.connect(restored / "knowledge.db")) as con:
+            if con.execute("pragma wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise ValueError("快照 WAL 无法 checkpoint；拒绝回滚")
+            con.execute("pragma journal_mode=DELETE")
         for path in (old, settings_old):
             if os.path.lexists(path):
                 raise ValueError("回滚备份目标已占用")
-        if settings.exists():
-            shutil.copy2(settings, settings_old, follow_symlinks=False)
-        os.rename(live, old)
-        try:
-            os.rename(restored, live)
-            restore_config(config, settings, target)
-        except BaseException:
-            if live.exists():
-                os.rename(live, Path(str(live) + ".failed-restore." + suffix))
-            os.rename(old, live)
-            raise
+        with uninterrupted():
+            try:
+                with contextlib.closing(exclusive_db(live)):
+                    existed = settings.exists()
+                    if existed:
+                        shutil.copy2(settings, settings_old, follow_symlinks=False)
+                        with settings_old.open("rb") as stream:
+                            os.fsync(stream.fileno())
+                        sync_directory(settings.parent)
+                    with journal.open("x", encoding="utf-8") as stream:
+                        os.fchmod(stream.fileno(), 0o600)
+                        json.dump({"suffix": suffix, "settings_existed": existed}, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    sync_directory(journal.parent)
+                    os.rename(live, old)
+                    sync_directory(live.parent)
+                    os.rename(restored, live)
+                    sync_directory(live.parent)
+                    restore_config(config, settings, target)
+                    sync_directory(live.parent)
+                    sync_directory(settings.parent)
+                    journal.unlink()
+                    sync_directory(journal.parent)
+            except BaseException:
+                if journal.exists():
+                    recover_knowledge(home, journal)
+                raise
     print("回滚完成；验收后清理：%s %s" % (old, settings_old))
 
 
@@ -490,7 +692,9 @@ def main():
                 "vectors": vectors, "vector-plan": vector_plan, "members": members,
                 "capture": capture, "captured": captured, "capture-path": capture_path,
                 "knowledge": knowledge, "truncate": truncate, "truncate-isolated": truncate_isolated,
-                "archive-check": archive_check}
+                "archive-check": archive_check, "sync-config": sync_config,
+                "nix-check": nix_check, "nix-active": lambda profile, active: nix_check(profile, active),
+                "knowledge-production": knowledge_production, "doctor-report": doctor_report}
     modern = {"backup", "snapshot", "restore-config", "git-rollback", "restore-knowledge"}
     if len(sys.argv) < 2 or sys.argv[1] not in set(commands) | modern:
         sys.exit("usage: pi-upgrade-gates.py <command> [args]")
@@ -498,7 +702,8 @@ def main():
         if sys.argv[1] in modern:
             cli(sys.argv[1], sys.argv[2:])
         else:
-            commands[sys.argv[1]](*sys.argv[2:])
+            with uninterrupted():
+                commands[sys.argv[1]](*sys.argv[2:])
     except (OSError, ValueError, KeyError, TypeError, IndexError, sqlite3.DatabaseError, subprocess.CalledProcessError) as error:
         sys.exit("闸门失败：%s" % error)
 
