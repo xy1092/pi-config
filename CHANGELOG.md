@@ -1,5 +1,17 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - 第八轮复审文档项：知识库回滚真校验、配置失败回退、截断闸门规范化、单路径按时刻选快照、Nix 空代际与运行时验收
+
+- 证据（知识库回滚接受不可用库与错误配置）修前：一个 512 字节伪库（16 字节头正确、后面是零）能过闸门，回滚块走完两次 `mv` 与一次 `cp` 并退出 0，而 SQLite 打开时报 `file is not a database`；把旧版本字符串只放在 `note` 字段、或把包版本设成 `0.12.0-beta.1`，也能过那个 `grep -qF`。修后闸门用 `python3 - "$db"` 真打开一次（`mode=ro&immutable=1` + `select … from sqlite_master` + `pragma quick_check` + 至少一张表），`settings.json` 用 `json.load` 判 `packages` 列表里恰好有 `npm:pi-knowledge@0.12.0`；四类新负例（512 字节伪库、`note` 字段、`0.12.0-beta.1`、另一个版本）都退出 1，live 库与 live `settings.json` 均未动。
+- 证据（复制配置失败仍部分生效）修前用记录桩令 `cp -a` 返回 1：桩显示库已换过两次路径、脚本退出 1、旧库停在 `.pre-restore` 没有搬回。修后 `cp` 失败时把新库退到 `~/.pi/knowledge.failed-restore.<时间>` 并把旧库搬回；新用例确认 live `knowledge.db` 仍是旧内容、没有 `.pre-restore` 残留、新库被留下供检查。
+- 证据（向量截断闸门可绕过）修前 `PI_KNOWLEDGE_DIR=/tmp/kb-probe-…/../../<库>` 只做字符串前缀 `case`，记录桩实测 `truncate -s 32 …/vectors/prod.bin` 真被调用。修后先 `realpath -m` 规范化再判 `/tmp/kb-probe-*`，并对 `$HOME/.pi/knowledge` 再做一次包含关系检查；遍历与直指两个负例都 `refusing:` 退出 1、`truncate` 一次未调，合法隔离库照常通过（同一个用例里两种方向都跑）。
+- 证据（单路径快照查询按字符串排序 + 时差写错）修前 `rows.sort(key=lambda row: row["time"])`：用 `18:30+09:00`（= 09:30Z）与 `13:40Z` 两条输入，它打印较旧的 `old-zone`。修后两份文档的三处选快照都按 `datetime.fromisoformat(…).astimezone(timezone.utc)` 排序，新用例断言 `13:40Z` 胜出；时差例子改成 `17:00+09:00` = `08:00Z`，比 `16:00Z` 早 8 小时（原文写“早一小时”）。
+- 证据（通用备份块吞掉实际备份与选 ID 的失败）修前块内没有 `set -e`：备份退出 11 后仍打印旧 ID 并退出 0；没有匹配快照时 python `assert` 失败，整块仍然退出 0。修后加 `set -euo pipefail` 与 `: "${SNAP:?…}"`，并新增粘贴规则（跑 `restic … backup` 的块必须有 `set -euo pipefail`；选了 `$SNAP` 就必须有非空检查）带三个负例。
+- 证据（配置同步复制到自身）本机 `stat -L -c '%d:%i'` 两处同为 `66309:28578829`、`test -ef` 成立，照文档执行 `cp` 得到 `cp: '…' 与 '…' 为同一文件` 并退出 1。修后先 `[ "$SRC" -ef "$DST" ]`，同一文件就跳过复制。
+- 证据（Nix 预检两查询同时失败仍退 0、验收读错来源）修前 `case "$CUR$TOP" in *[!0-9]*)` 对空串不匹配，打印 `current= highest=` 并退出 0；修后先判空再判非数字，空 profile 的沙箱负例退出 1。`test --rollback` 后的验收改成比对 `/run/current-system`（`test` 不改 system profile，旧写法永远看不到变化），两个沙箱用例分别是“激活到上一代 → 0”与“什么都没激活 → 1”。
+- 变更（历史计数）`scripts/docs-commands.test.mjs` 的文件头不再手写用例数，并把“旧扫描覆盖 5/8”更正为 `2/5`（`grep -c '^```bash'` = 2，`/^\s*```bash/` = 5）；`docs/pi-upgrade.md` 的用例表按本轮脚本输出重排，`== discovery` 的描述改成“多余即失败”。
+- 数字（`node scripts/pi-doc-numbers.mjs`，本轮运行）：doctor default 28 项（24 PASS / 4 WARN / 0 FAIL，退出 0）、core 22（19/3/0）、memory 5（4/1/0）、magpie 1（1/0/0）；测试 8 个文件 128/128（`pi-doctor` 60、`docs-commands` 14、`pi-doc-numbers` 16、`pi-approval` 19、`resident-memory` 8、`compact-tools-config` 4、`magic-context-home` 4、`magic-context-overflow` 3）；`bash -n` 围栏 `docs/pi-upgrade.md` 22/22、`docs/pi-knowledge-validation.md` 5/5、`docs/*.md` + `AGENTS.md` 共 44 块全过。
+
 ## 2026-11-21 - 第八轮复审代码项：C4 百分号编码凭据、C6 prerelease 双向、C13 未跑完的测试、Node 发现规则
 
 - 基线（复审原文第一项不是代码缺陷）：实际 HEAD 是 `5bb7799`，`b074f5e` 在它之前三个提交（`git log --oneline b074f5e..HEAD` = `ee06df5`、`268d4a3`、`5bb7799`），`git ls-tree b074f5e scripts/run-tests.sh` 输出为空（那个提交根本没有测试入口），HEAD 有。复审在 `b074f5e` 上得到的裸测 `107/107` 与脚本 `98/98` 是那个提交的事实；当前 HEAD 的数字见文末。

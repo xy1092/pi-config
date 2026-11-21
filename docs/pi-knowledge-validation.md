@@ -33,6 +33,10 @@
 
 ```bash
 export PI_KNOWLEDGE_DIR=/tmp/kb-probe-$(date +%s)/knowledge   # 隔离库，不碰生产
+# 立刻规范化：展开 `..` 与符号链接。后面所有块都基于这个绝对值，路径花样（
+# `../..`）不会再把写/截断带到隔离库外面去。
+PI_KNOWLEDGE_DIR=$(realpath -m -- "$PI_KNOWLEDGE_DIR")
+export PI_KNOWLEDGE_DIR
 mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
 ```
 
@@ -57,11 +61,18 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" /tmp/kb-probe-src
    # last n snapshots for each host and path`）。只写 `--latest 1` 会把别的路径的最新快照也
    # 列出来；只加 `--path ~/.pi/knowledge` 也不行——后面「升级步骤」还会把知识库与
    # settings.json 一起备一次，那是另一个路径对，同标签下就是第二组（实测 2 条）。
+   # time 是带时区的 RFC3339，必须按**时刻**排，不按字符串：`18:30+09:00`（= 09:30Z）
+   # 字符串上排在 `13:40Z` 后面，实际却早 4 小时 10 分，按字符串会拿到更旧的那条。
    restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --json | python3 -c '
 import json, sys
+from datetime import datetime, timezone
+
+def at(row):
+    return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
+
 want = ["/home/xy/.pi/knowledge"]
 rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
-rows.sort(key=lambda row: row["time"])
+rows.sort(key=at)
 assert rows, "no snapshot with exactly " + str(want)
 print(rows[-1]["short_id"], rows[-1]["time"])'
    ```
@@ -105,10 +116,19 @@ print(rows[-1]["short_id"], rows[-1]["time"])'
    ```bash
    # 必须指向上面「验证环境」里的隔离库，不碰生产 ~/.pi/knowledge/vectors/
    : "${PI_KNOWLEDGE_DIR:?先执行「验证环境」里的 export PI_KNOWLEDGE_DIR=...}"
-   case "$PI_KNOWLEDGE_DIR" in
+   # 先规范化再判：`/tmp/kb-probe-x/../../home/xy/.pi/knowledge` 的前缀是 `/tmp/kb-probe-*`，
+   # 只做字符串 `case` 会放行，解析后却是生产库（记录桩实测：这一支会拿生产向量文件调
+   # `truncate`）。`realpath -m` 展开 `..` 与符号链接，库还不存在时也能解析。
+   KB=$(realpath -m -- "$PI_KNOWLEDGE_DIR")
+   PROD=$(realpath -m -- "$HOME/.pi/knowledge")
+   case "$KB" in
      /tmp/kb-probe-*) ;;
-     *) echo "refusing: $PI_KNOWLEDGE_DIR 不是隔离验证库" >&2; exit 1 ;;
+     *) echo "refusing: $KB 不是隔离验证库（必须在 /tmp/kb-probe-* 下）" >&2; exit 1 ;;
    esac
+   case "$KB" in
+     "$PROD"|"$PROD"/*) echo "refusing: $KB 解析后落在生产库 $PROD" >&2; exit 1 ;;
+   esac
+   PI_KNOWLEDGE_DIR=$KB
    VEC=$(ls "$PI_KNOWLEDGE_DIR"/vectors/*.bin 2>/dev/null | head -1)   # 换成实际向量文件
    # 先确认文件存在再 stat：旧写法直接 `stat` 一个不存在的路径，得到空值后算术展开报“/ 2”错误
    if [ -z "$VEC" ] || [ ! -f "$VEC" ]; then
@@ -170,8 +190,8 @@ REPO=/run/media/xy/shandisk/restic-nixos
 #    取 time 最新的一条。不靠 `--latest 1`：它按 host+paths 分组，先单独备一次知识库、
 #    再备知识库+settings.json，同标签下就是两组（实测 2 条）。
 #    也不加 `--group-by`：0.18.1 带它时 `--json` 输出的是 [{group_key, snapshots:[…]}]。
-#    time 是带时区的 RFC3339，按**时刻**排序，不按字符串：`17:00:00+09:00` 字符串上排在
-#    `16:00:00Z` 后面，实际却早一小时，按字符串会选中更旧的数据。
+#    time 是带时区的 RFC3339，按**时刻**排序，不按字符串：`17:00:00+09:00`（= 08:00Z）字符串上排在
+#    `16:00:00Z` 后面，实际却早了 8 小时，按字符串会选中更旧的数据。
 SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --json | python3 -c '
 import json, sys
 from datetime import datetime, timezone
@@ -194,16 +214,42 @@ TMPROOT=$(mktemp -d)
 restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
 restored="$TMPROOT/home/xy/.pi/knowledge"
 restored_settings="$TMPROOT/home/xy/.pi/agent/settings.json"
-# 4. 所有闸门都在**动生产目录之前**跑：目录非空、数据库是完整 SQLite 头（16 字节，末尾是 NUL）、
-#    settings.json 存在且确实是 0.12.0。旧写法只对 15 字节的 'SQLite format 3' 做 grep，一个
-#    15 字节的假文件就能过闸门（SQLite 打开时才报 file is not a database）；settings.json 的
-#    两项没查，缺失或版本不对时已经旧库移走、新库启用完才退出 1。
+# 4. 所有闸门都在**动生产目录之前**跑：目录存在、库能被 SQLite 真正打开且有表、settings.json
+#    存在且 packages 里确实钉着 0.12.0。旧写法只查 16 字节头 + 512 字节，一个 512 字节的伪库
+#    （头正确、内容是垃圾）能过闸门，SQLite 打开时才报 file is not a database；settings.json
+#    用的是字符串 grep，`note` 字段里恰好写着这个版本号、或者实际是 0.12.0-beta.1 都能过。
 test -d "$restored"
 test -s "$restored/knowledge.db"
 test "$(stat -c %s "$restored/knowledge.db")" -ge 512
-python3 -c 'import sys; d = open(sys.argv[1], "rb").read(16); sys.exit(0 if d == b"SQLite format 3\x00" else 1)' "$restored/knowledge.db"
+python3 - "$restored/knowledge.db" <<'PY'
+# `mode=ro&immutable=1`：只读地真打开一次，不建 -shm/-wal（备份前已退出 Pi，快照里没有 WAL）。
+# 伪库在这里就会报错：头对、内容不对的文件得到 `file is not a database` 或 `database disk image is malformed`。
+import sqlite3, sys
+try:
+    con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro&immutable=1", uri=True)
+    tables = [row[0] for row in con.execute("select name from sqlite_master where type = 'table'")]
+    verdict = con.execute("pragma quick_check").fetchone()[0]
+except sqlite3.DatabaseError as error:
+    sys.exit("回滚中止：%s 不是可用的 SQLite 库（%s）" % (sys.argv[1], error))
+if verdict != "ok":
+    sys.exit("回滚中止：%s 的 quick_check 是 %r" % (sys.argv[1], verdict))
+if not tables:
+    sys.exit("回滚中止：%s 里没有任何表（空库不能当回滚点）" % sys.argv[1])
+print("knowledge.db 可用，表：" + ", ".join(tables))
+PY
 test -s "$restored_settings"
-grep -qF 'npm:pi-knowledge@0.12.0' "$restored_settings"
+python3 - "$restored_settings" <<'PY'
+import json, sys
+want = "npm:pi-knowledge@0.12.0"
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except ValueError as error:
+    sys.exit("回滚中止：%s 不是合法 JSON（%s）" % (sys.argv[1], error))
+packages = data.get("packages") if isinstance(data, dict) else None
+if not isinstance(packages, list) or want not in packages:
+    sys.exit("回滚中止：%s 的 packages 里没有 %s（实际是 %r）" % (sys.argv[1], want, packages))
+print("settings.json 的 packages 钉着 " + want)
+PY
 # 5. 旧库先挪到一个**本次新建**的备份名：固定的 .pre-restore 若已存在，mv 会按目录语义
 #    把旧库塞到它里面（实测 .pre-restore/knowledge/knowledge.db），回滚点就不是你以为的那个路径。
 #    第二步失败时把旧库搬回去，不留“库已经不在了”的中间态。
@@ -213,16 +259,30 @@ mv ~/.pi/knowledge "$OLD"
 if ! mv "$restored" ~/.pi/knowledge; then mv "$OLD" ~/.pi/knowledge; exit 1; fi
 # 6. settings.json 也从**同一条快照**里恢复（上面第 4 步已经验过它确实是 0.12.0），不用 git：升级版本可能已经提交或暂存，
 #    `git checkout -- settings.json` 会成功退出却把升级版留在工作树里。
-cp -a "$restored_settings" ~/.pi/agent/settings.json
-grep -F 'npm:pi-knowledge@0.12.0' ~/.pi/agent/settings.json   # 确认回到 0.12.0
+#    这一步失败就把库换回去：否则库已换、配置还是升级版（记录桩实测：旧写法 `cp -a` 返回 1 后
+#    库已经换过两次路径、脚本退出 1，旧库没有搬回）。
+if ! cp -a "$restored_settings" ~/.pi/agent/settings.json; then
+  FAILED=~/.pi/knowledge.failed-restore.$(date +%Y%m%dT%H%M%S)
+  mv ~/.pi/knowledge "$FAILED" && mv "$OLD" ~/.pi/knowledge
+  echo "settings.json 恢复失败，已把旧库搬回 ~/.pi/knowledge（新库留在 $FAILED）" >&2
+  exit 1
+fi
+python3 - "$HOME/.pi/agent/settings.json" <<'PY'
+import json, sys
+packages = json.load(open(sys.argv[1], encoding="utf-8")).get("packages")
+assert isinstance(packages, list) and "npm:pi-knowledge@0.12.0" in packages, packages
+print("settings.json 已回到 npm:pi-knowledge@0.12.0")
+PY
 # 重启 Pi；确认新的 ~/.pi/knowledge 能搜到已知关键词后再删 "$OLD"
 ```
 
 旧版这段是 `rm -rf ~/.pi/knowledge && mv ...`：restore 失败、`$SNAP` 为空或还原出来的是
 空目录时，`rm -rf` 先把生产库删了才轮到 `mv` 失败，旧库同时消失。现在删/移都在
-`set -e` + 五道校验之后（目录、非空库、≥512 字节、16 字节 SQLite 头、快照里的 settings.json
-确实是 `npm:pi-knowledge@0.12.0`），旧库留成一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；
-第二步 `mv` 失败会把旧库搬回去再 `exit 1`。`settings.json` 与知识库来自同一条快照，
+`set -e` + 五道闸门之后（目录存在、库非空且≥512 字节、库能被 SQLite 打开且 `quick_check` 为
+`ok` 且有表、`settings.json` 存在且 `packages` 里确实钉着 `npm:pi-knowledge@0.12.0`），旧库留成
+一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；第二步 `mv` 失败会把旧库搬回去再 `exit 1`；
+`settings.json` 的 `cp` 失败也把新库退到 `~/.pi/knowledge.failed-restore.<时间>` 并把旧库搬回，
+不留“库已换、配置没换”的中间态。`settings.json` 与知识库来自同一条快照，
 所以“回到 0.12.0”不再依赖 git 索引当时的状态。
 
 `$SNAP`、`$TMPROOT`、`$OLD`、`$restored` 都是变量，不是占位符：写成 `restore <快照 ID>` 这类尖括号

@@ -10,13 +10,20 @@
 //      never touches the live database when the restore is bad, and puts the old one back when
 //      the swap fails halfway;
 //   3. the snapshot selection in both rollback blocks picks by exact path set AND by instant
-//      (restic writes RFC3339 with offsets, so `17:00:00+09:00` sorts after `16:00:00Z` as a
-//      string while being an hour older);
+//      (restic writes RFC3339 with offsets, so `17:00:00+09:00` - which is 08:00Z - sorts after
+//      `16:00:00Z` as a string while being eight hours older);
 //   4. rules about pasted commands that a syntax check cannot see: one block never runs two
-//      rollback mechanisms, a restore target is always a fresh `mktemp -d`, and `--ready`'s exit
-//      code is checked instead of ignored.
+//      rollback mechanisms, a restore target is always a fresh `mktemp -d`, `--ready`'s exit
+//      code is checked instead of ignored, a backup block never swallows its own failures, and
+//      the vector-truncation gate canonicalises the path before matching it;
+//   5. the rollback block's own gates: the restored database must be one SQLite opens (a file
+//      with a correct 16-byte header and garbage after it is not), the snapshot's settings.json
+//      must really pin 0.12.0 in `packages` (not in a `note`, not `0.12.0-beta.1`), and a failed
+//      `cp` must not leave a swapped-in database behind.
 //
-// Inventory - 8 cases. Nothing here needs the real Restic repository or root.
+// Inventory - `node --test scripts/docs-commands.test.mjs` prints the count; the number is not
+// written here (a hand-maintained total claimed 8 while 9 cases existed).
+// Nothing here needs the real Restic repository or root.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -31,9 +38,10 @@ const DOCS = path.join(AGENT, 'docs');
 /**
  * Every ```bash block of a markdown file, with the line number it starts on.
  *
- * Fences may be indented: docs/pi-knowledge-validation.md puts three `bash` blocks inside
- * numbered list items, and the old `/^```/` scanner stepped over them without a word, so the
- * "every bash fence parses" claim covered 5 of 8 blocks there.
+ * Fences may be indented: docs/pi-knowledge-validation.md puts three `bash` blocks inside numbered
+ * list items, and the old `/^```/` scanner stepped over them without a word, so the "every bash
+ * fence parses" claim covered 2 of the 5 blocks in that file (`grep -c '^```bash'` = 2,
+ * `/^\s*```bash/` = 5).
  */
 function bashFences(file) {
   const lines = fs.readFileSync(file, 'utf8').split('\n');
@@ -151,6 +159,25 @@ function readyGuardProblem(text) {
   return 'calls --ready without checking its exit code';
 }
 
+/**
+ * A block that runs a real backup but keeps going (and exits 0) when it fails.
+ *
+ * The review's negative case: `restic backup` exits 11, the block still prints the previous
+ * `SNAP` value and exits 0; with no matching snapshot the python `assert` fails and the block
+ * still exits 0. Checking `--ready` was not enough - the backup and the selection are the steps
+ * that produce the data.
+ */
+function backupFailureProblem(text) {
+  if (!/restic .*backup/.test(text)) return '';
+  if (!/set -euo pipefail/.test(text)) {
+    return 'runs `restic backup` without `set -euo pipefail`; a failed backup would not stop the block';
+  }
+  if (/SNAP=/.test(text) && !/: "\$\{SNAP:\?/.test(text)) {
+    return 'selects $SNAP without a non-empty check; an empty ID would be printed like a good one';
+  }
+  return '';
+}
+
 test('a pasted block never mixes rollback mechanisms or ignores a preflight exit code', () => {
   // Negative cases first: each rule must flag the shape the review found.
   assert.equal(rollbackMechanisms('git restore -- AGENTS.md\ngit revert --no-edit HEAD'), true);
@@ -162,6 +189,12 @@ test('a pasted block never mixes rollback mechanisms or ignores a preflight exit
   assert.equal(readyGuardProblem('~/.pi/agent/scripts/backup-restic.sh --ready'),
     'calls --ready without checking its exit code');
   assert.equal(readyGuardProblem('if ! ~/.pi/agent/scripts/backup-restic.sh --ready; then exit 1; fi'), '');
+  assert.match(backupFailureProblem('REPO=/r\nrestic -r "$REPO" backup ~/.pi --tag t'),
+    /set -euo pipefail/);
+  assert.match(backupFailureProblem('set -euo pipefail\nrestic -r "$R" backup ~/.pi --tag t\nSNAP=$(x)\necho "$SNAP"'),
+    /non-empty check/);
+  assert.equal(backupFailureProblem('set -euo pipefail\nrestic -r "$R" backup ~/.pi --tag t\n'
+    + 'SNAP=$(x)\n: "${SNAP:?none}"\necho "$SNAP"'), '');
 
   // And the shipped docs must pass every rule.
   const problems = [];
@@ -173,6 +206,8 @@ test('a pasted block never mixes rollback mechanisms or ignores a preflight exit
       if (target) problems.push(where + ' ' + target);
       const ready = readyGuardProblem(fence.text);
       if (ready) problems.push(where + ' ' + ready);
+      const backup = backupFailureProblem(fence.text);
+      if (backup) problems.push(where + ' ' + backup);
     }
   }
   assert.deepEqual(problems, []);
@@ -197,6 +232,33 @@ function selectionProgram(file) {
 
 const runSelection = (program, rows) => spawnSync('python3', ['-c', program], {
   input: JSON.stringify(rows), encoding: 'utf8',
+});
+
+test('the single-path backup query in the knowledge doc also sorts by instant', () => {
+  // The seventh review's input: `18:30+09:00` is 09:30Z and `13:40Z` is later, but as strings
+  // `13:40Z` sorts first, so `rows[-1]` printed the OLDER snapshot (`old-zone`). The query is the
+  // one after the backup step: it prints `short_id time` and has no `restore` in the fence.
+  const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
+    .find((entry) => entry.text.includes('snapshots --tag') && entry.text.includes('python3 -c')
+      && !entry.text.includes('restore'));
+  assert.ok(fence, 'no single-path snapshot query in docs/pi-knowledge-validation.md');
+  const marker = "python3 -c '";
+  const at = fence.text.indexOf(marker);
+  const program = fence.text.slice(at + marker.length, at + marker.length + fence.text.slice(at + marker.length).indexOf("'"));
+
+  const rows = [
+    { short_id: '11111111', time: '2026-11-20T18:30:00+09:00', paths: ['/home/xy/.pi/knowledge'] },
+    { short_id: '22222222', time: '2026-11-20T13:40:00Z', paths: ['/home/xy/.pi/knowledge'] },
+  ];
+  const picked = runSelection(program, rows);
+  assert.equal(picked.status, 0, picked.stderr);
+  assert.match(picked.stdout, /^22222222 2026-11-20T13:40:00Z$/m,
+    'the later instant (13:40Z) must win, not the string-later 18:30+09:00');
+
+  // Still fail-closed when no snapshot has that exact path.
+  const missing = runSelection(program, [{ ...rows[0], paths: ['/elsewhere'] }]);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /no snapshot with exactly/);
 });
 
 test('snapshot selection takes the newest exact path set, never --latest 1', () => {
@@ -267,12 +329,35 @@ function realCommand(name) {
 const SQLITE_HEADER = 'SQLite format 3\u0000';
 
 /**
+ * A real, openable SQLite database with one table - what a restic snapshot of a live library
+ * contains. The gates now ask SQLite, so a header-shaped fake cannot stand in for it.
+ */
+function realSqliteDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-rollback-db-'));
+  const file = path.join(dir, 'knowledge.db');
+  const created = spawnSync('python3', ['-c', [
+    'import sqlite3, sys',
+    'con = sqlite3.connect(sys.argv[1])',
+    "con.execute('create table chunks(id integer primary key, body text)')",
+    "con.execute(\"insert into chunks(body) values ('known answer')\")",
+    'con.commit(); con.close()',
+  ].join('\n'), file], { encoding: 'utf8' });
+  if (created.status !== 0) {
+    throw new Error('python3 could not build the fixture database: ' + (created.stderr || created.error));
+  }
+  const bytes = fs.readFileSync(file);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return bytes;
+}
+
+/**
  * The bytes the stub restore writes as knowledge.db.
  *
- * A real database is at least 512 bytes and starts with `SQLite format 3` plus a NUL. The
- * scenarios steer the header and the size: the review's fake file was 15 bytes (the header
- * without the NUL), which a `head -c 15 | grep -q` gate accepted while SQLite said
- * "file is not a database".
+ * A real database starts with `SQLite format 3` plus a NUL; these buffers only look like one. The
+ * scenarios steer the header and the size: the review's first fake was 15 bytes (the header
+ * without the NUL, which a `head -c 15 | grep -q` gate accepted), the second was a full 512 bytes
+ * with a correct 16-byte header and zeros after it - a header check passes, SQLite answers
+ * "file is not a database" (or "database disk image is malformed") on the first query.
  */
 function restoredDbBytes(options) {
   const header = options.restoredDbHeader === undefined ? SQLITE_HEADER : options.restoredDbHeader;
@@ -333,7 +418,7 @@ function rollbackSandbox(options) {
     options.snapshotHasDb === false
       ? '    mkdir -p "$target/home/xy/.pi/knowledge"'
       : '    mkdir -p "$target/home/xy/.pi/knowledge"\n    printf %s '
-        + shQuote(restoredDbBytes(options).toString('base64'))
+        + shQuote((options.dbBytes || restoredDbBytes(options)).toString('base64'))
         + ' | base64 -d > "$target/home/xy/.pi/knowledge/knowledge.db"',
     '    ;;',
     '  *) exit 2 ;;',
@@ -351,8 +436,20 @@ function rollbackSandbox(options) {
     'fi',
     'exec "' + realCommand('mv') + '" "$@"',
   ].join('\n'));
+  // Stub cp: the scenario can make the settings.json restore fail. The review's case: `cp -a`
+  // returned 1 after both library moves, so the rollback exited 1 with the new library in place.
+  fs.writeFileSync(path.join(bin, 'cp'), [
+    '#!/usr/bin/env bash',
+    'printf "%s\\n" "$*" >> "' + path.join(root, 'cp-log') + '"',
+    'if [ "' + (options.failCp ? '1' : '0') + '" = "1" ]; then',
+    '  echo "stub cp: refusing to write settings.json" >&2',
+    '  exit 1',
+    'fi',
+    'exec "' + realCommand('cp') + '" "$@"',
+  ].join('\n'));
   fs.chmodSync(path.join(bin, 'restic'), 0o755);
   fs.chmodSync(path.join(bin, 'mv'), 0o755);
+  fs.chmodSync(path.join(bin, 'cp'), 0o755);
 
   const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
     .find((entry) => entry.text.includes('set -euo pipefail') && entry.text.includes('restic'));
@@ -377,12 +474,14 @@ function rollbackSandbox(options) {
  */
 function nixGuardSandbox(currentGeneration) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nix-profiles-'));
-  for (const generation of [1, 2, 3, 4]) {
-    // Dangling links are enough: the block only reads link names (`readlink`, `ls -d`).
-    fs.symlinkSync('/nix/store/fake-generation-' + generation,
-      path.join(profile, 'system-' + generation + '-link'));
+  if (currentGeneration !== null) {
+    for (const generation of [1, 2, 3, 4]) {
+      // Dangling links are enough: the block only reads link names (`readlink`, `ls -d`).
+      fs.symlinkSync('/nix/store/fake-generation-' + generation,
+        path.join(profile, 'system-' + generation + '-link'));
+    }
+    fs.symlinkSync(path.join(profile, 'system-' + currentGeneration + '-link'), path.join(profile, 'system'));
   }
-  fs.symlinkSync(path.join(profile, 'system-' + currentGeneration + '-link'), path.join(profile, 'system'));
 
   const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))
     .find((entry) => entry.text.includes('current=$CUR highest=$TOP'));
@@ -392,6 +491,77 @@ function nixGuardSandbox(currentGeneration) {
   const result = spawnSync('bash', [script], { encoding: 'utf8' });
   return { profile, result };
 }
+
+test('the nix generation guard fails when both generation queries return nothing', () => {
+  // The review's case: no `system` link and no `system-N-link` at all (profile missing, `ls`
+  // matching nothing, or permission denied). Both substitutions are empty, `case "$CUR$TOP" in
+  // *[!0-9]*)` does not match the empty string, so the old block printed `current= highest=` and
+  // exited 0 - the next line was `sudo nixos-rebuild test --rollback`.
+  const { profile, result } = nixGuardSandbox(null);
+  try {
+    assert.notEqual(result.status, 0, 'an unreadable generation state must stop the block');
+    assert.doesNotMatch(result.stdout, /current= highest=/,
+      'the block must not print an empty comparison as if it had compared something');
+    assert.match(result.stdout + result.stderr, /无法读出代际编号|无法从代际链接解析编号/);
+  } finally {
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Run the post-`test --rollback` acceptance block against fake profile and /run trees.
+ *
+ * `nixos-rebuild test` activates a generation but leaves `/nix/var/nix/profiles/system` alone, so
+ * the generation that is actually running is only visible in `/run/current-system`. The review's
+ * point: an acceptance step that reads the system profile cannot tell whether the rollback
+ * happened at all.
+ */
+function nixAcceptanceSandbox({ current, active }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nix-accept-'));
+  const profile = path.join(root, 'profiles');
+  const store = path.join(root, 'store');
+  fs.mkdirSync(profile, { recursive: true });
+  for (const generation of [1, 2, 3, 4]) {
+    // Real directories: `readlink -f` has to resolve them, unlike the guard's name-only links.
+    fs.mkdirSync(path.join(store, 'generation-' + generation), { recursive: true });
+    fs.symlinkSync(path.join(store, 'generation-' + generation),
+      path.join(profile, 'system-' + generation + '-link'));
+  }
+  fs.symlinkSync(path.join(profile, 'system-' + current + '-link'), path.join(profile, 'system'));
+  fs.mkdirSync(path.join(root, 'run'), { recursive: true });
+  fs.symlinkSync(path.join(store, 'generation-' + active), path.join(root, 'run', 'current-system'));
+
+  const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))
+    .find((entry) => entry.text.includes('/run/current-system'));
+  assert.ok(fence, 'no post-`test --rollback` generation check in docs/pi-upgrade.md');
+  const script = path.join(root, 'accept.sh');
+  fs.writeFileSync(script, fence.text
+    .split('/nix/var/nix/profiles').join(profile)
+    .split('/run/current-system').join(path.join(root, 'run', 'current-system')) + '\n');
+  const result = spawnSync('bash', [script], { encoding: 'utf8' });
+  return { root, result, store };
+}
+
+test('the acceptance step reads the running system, not the system profile', () => {
+  // `test --rollback` from generation 4 activates generation 3 and leaves profile -> 4.
+  const active = nixAcceptanceSandbox({ current: 4, active: 3 });
+  try {
+    assert.equal(active.result.status, 0, active.result.stderr);
+    assert.match(active.result.stdout, /active=.*generation-3/);
+  } finally {
+    fs.rmSync(active.root, { recursive: true, force: true });
+  }
+
+  // Negative control: the profile still says 4 and `/run/current-system` is still 4, i.e. the
+  // test activation did not happen. A profile-only check would have "passed" here.
+  const stale = nixAcceptanceSandbox({ current: 4, active: 4 });
+  try {
+    assert.notEqual(stale.result.status, 0, 'the acceptance step must notice nothing was activated');
+    assert.match(stale.result.stdout + stale.result.stderr, /激活的不是上一代/);
+  } finally {
+    fs.rmSync(stale.root, { recursive: true, force: true });
+  }
+});
 
 test('the nix generation guard refuses to roll back from a non-highest generation', () => {
   const mismatched = nixGuardSandbox(2);
@@ -419,10 +589,11 @@ const backupsAt = (home) => fs.readdirSync(path.join(home, '.pi'))
   .filter((name) => name.startsWith('knowledge.pre-restore.'));
 
 test('the rollback block swaps in a verified restore and keeps the old database', () => {
-  const { root, home, result } = rollbackSandbox({});
+  const bytes = realSqliteDb();
+  const { root, home, result } = rollbackSandbox({ dbBytes: bytes });
   try {
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(fs.readFileSync(dbAt(home)).subarray(0, 16).toString('binary'), SQLITE_HEADER,
+    assert.ok(fs.readFileSync(dbAt(home)).equals(bytes),
       'the restored database must be the one the snapshot held');
     const backups = backupsAt(home);
     assert.equal(backups.length, 1, 'the old database must be kept, not deleted');
@@ -437,16 +608,33 @@ test('the rollback block swaps in a verified restore and keeps the old database'
 });
 
 test('an unverifiable snapshot aborts before the live database is moved', () => {
-  // Three shapes the old gate let through, each of which used to exit 1 only after the swap:
+  // Shapes the old gate let through, each of which used to exit 1 only after the swap:
   //   - the review's 15-byte fake header (`SQLite format 3`, no NUL, no page);
   //   - a 512-byte file whose 16th byte is wrong (looks like a database, SQLite says it is not);
-  //   - a snapshot with no settings.json, and one whose settings.json holds another version.
+  //   - a 512-byte file with the RIGHT header and garbage after it (header check passes, SQLite
+  //     refuses to open it);
+  //   - a snapshot with no settings.json, with the version only in a `note`, with `0.12.0-beta.1`,
+  //     and with another version.
   const scenarios = [
     ['a 15-byte fake database', { restoredDbHeader: 'SQLite format 3', restoredDbSize: 15 }],
     ['a 512-byte file with no NUL after the header', { restoredDbHeader: 'SQLite format 3 ' }],
+    // The seventh review's file: 512 bytes, the correct 16-byte header, zeros after it. Every
+    // header check passes; SQLite answers `file is not a database` / `database disk image is
+    // malformed` and the old block still ran both `mv`s and the `cp` and exited 0.
+    ['a 512-byte fake with a correct 16-byte header', { dbBytes: restoredDbBytes({}) }],
     ['a snapshot without settings.json', { snapshotSettings: false }],
+    // A version string that is only mentioned in a `note` field used to satisfy the `grep -F`.
+    ['settings.json that only mentions the version in a note', {
+      dbBytes: realSqliteDb(),
+      snapshotSettings: JSON.stringify({ note: 'npm:pi-knowledge@0.12.0', packages: ['npm:pi-knowledge@0.15.0'] }),
+    }],
+    // `grep -F 'npm:pi-knowledge@0.12.0'` also matches this longer prerelease string.
+    ['settings.json pinned to 0.12.0-beta.1', {
+      dbBytes: realSqliteDb(),
+      snapshotSettings: JSON.stringify({ packages: ['npm:pi-knowledge@0.12.0-beta.1'] }),
+    }],
     ['a snapshot whose settings.json is another version',
-      { snapshotSettings: JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }) }],
+      { dbBytes: realSqliteDb(), snapshotSettings: JSON.stringify({ packages: ['npm:pi-knowledge@0.15.0'] }) }],
   ];
   for (const [name, options] of scenarios) {
     const { root, home, result } = rollbackSandbox(options);
@@ -488,4 +676,85 @@ test('a failed swap puts the old database back', () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a failed settings restore puts the old database back too', () => {
+  // The seventh review's case: `cp -a` of settings.json returned 1. The old block had already run
+  // both library `mv`s, so it exited 1 with the new library live and the old one parked; nothing
+  // put the old database back.
+  const { root, home, result } = rollbackSandbox({ dbBytes: realSqliteDb(), failCp: true });
+  try {
+    assert.notEqual(result.status, 0, 'a failed settings restore is an error');
+    assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n',
+      'the old database must be back in place, not the restored one');
+    assert.deepEqual(backupsAt(home), [], 'no half-swap may be left in the backup name');
+    const parked = fs.readdirSync(path.join(home, '.pi')).filter((name) => name.startsWith('knowledge.failed-restore.'));
+    assert.equal(parked.length, 1, 'the restored library is kept for inspection, not deleted');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the vector-truncation gate resolves the path before it matches /tmp/kb-probe-*', (t) => {
+  // The review's bypass: `/tmp/kb-probe-x/../../home/xy/.pi/knowledge` passes a textual prefix
+  // check and resolves into the production library. A recording `truncate` stub shows whether the
+  // block reached the point of truncating anything.
+  const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
+    .find((entry) => entry.text.includes('truncate -s') && entry.text.includes('PI_KNOWLEDGE_DIR'));
+  assert.ok(fence, 'no vector-truncation block in docs/pi-knowledge-validation.md');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-truncate-'));
+  const probeTag = 'kb-probe-' + process.pid;
+  const probeRoot = path.join('/tmp', probeTag);
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(probeRoot, { recursive: true, force: true });
+  });
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const log = path.join(root, 'truncate.log');
+  fs.writeFileSync(path.join(bin, 'truncate'),
+    '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "' + log + '"\nexit 0\n');
+  fs.chmodSync(path.join(bin, 'truncate'), 0o755);
+
+  // A library outside /tmp/kb-probe-* holding one vector file - the thing the gate protects.
+  const outside = path.join(root, 'outside', 'knowledge');
+  fs.mkdirSync(path.join(outside, 'vectors'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'vectors', 'prod.bin'), Buffer.alloc(64));
+  // And a legitimate isolated library.
+  const isolated = path.join(probeRoot, 'knowledge');
+  fs.mkdirSync(path.join(isolated, 'vectors'), { recursive: true });
+  fs.writeFileSync(path.join(isolated, 'vectors', 'x.bin'), Buffer.alloc(64));
+
+  const runFence = (dir) => {
+    if (fs.existsSync(log)) fs.rmSync(log);
+    const script = path.join(root, 'truncate.sh');
+    fs.writeFileSync(script, fence.text + '\n');
+    const result = spawnSync('bash', [script], {
+      encoding: 'utf8',
+      env: { PATH: bin + ':' + process.env.PATH, HOME: root, PI_KNOWLEDGE_DIR: dir },
+    });
+    return {
+      status: result.status,
+      stderr: result.stderr,
+      calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim() : '',
+    };
+  };
+
+  // `/tmp/kb-probe-<pid>` -> `/` -> back down into the library that is not a probe library.
+  const traversal = '/tmp/' + probeTag + '/' + '../'.repeat(2) + path.relative('/', outside);
+  assert.equal(path.resolve(traversal), outside, 'the traversal must reach the outside library');
+  const refused = runFence(traversal);
+  assert.notEqual(refused.status, 0, 'the traversal must be refused');
+  assert.match(refused.stderr, /refusing/);
+  assert.equal(refused.calls, '', 'nothing may be truncated outside the isolated library');
+
+  const direct = runFence(outside);
+  assert.notEqual(direct.status, 0, 'a library outside /tmp/kb-probe-* must be refused');
+  assert.equal(direct.calls, '');
+
+  // Control: a real isolated library still works, so the gate is not refusing everything.
+  const allowed = runFence(isolated);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.match(allowed.calls, /-s 32 .*vectors\/x\.bin$/);
 });
