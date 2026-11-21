@@ -22,10 +22,10 @@ node scripts/pi-doctor.mjs --modules memory | tail -1
 
 ## 验收：一次跑完全部负例
 
-doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里有 8 个 `*.test.mjs`，`git ls-files '*.test.mjs'` 可对账，`scripts/docs-commands.test.mjs` 会断言这份清单与仓库一致）：
+doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里有 9 个 `*.test.mjs`，`git ls-files '*.test.mjs'` 可对账，`scripts/docs-commands.test.mjs` 会断言这份清单与仓库一致）：
 
 ```bash
-cd ~/.pi/agent && bash scripts/run-tests.sh          # 显式入口：只取 git 跟踪的 8 个测试文件
+cd ~/.pi/agent && bash scripts/run-tests.sh          # 显式入口：只取 git 跟踪的 9 个测试文件
 ```
 
 同一个清单展开写（与 `run-tests.sh` 等价，方便单独跑某一个）：
@@ -34,22 +34,19 @@ cd ~/.pi/agent && bash scripts/run-tests.sh          # 显式入口：只取 git
 cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs \
   extensions/resident-memory.test.mjs scripts/magic-context-home.test.mjs \
   scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs \
-  scripts/docs-commands.test.mjs scripts/pi-doc-numbers.test.mjs
+  scripts/docs-commands.test.mjs scripts/pi-doc-numbers.test.mjs scripts/pi-upgrade-gates.test.mjs
 ```
 
 **跑测试用 `bash scripts/run-tests.sh`；不要把不带参数的 `node --test` 当验收命令。**
 Node 24 的测试发现不看 `.gitignore`（只跳过 `node_modules` 与点目录），所以 `backups/` 里的
 归档也会被扫进去。那个归档里的 `magic-context-overflow.test.mjs` 引用了备份时没带上的 vendor
 chunk，裸跑会以 `ERR_MODULE_NOT_FOUND` 退出 1；另一个归档测试能跑通，但会把它的用例算进总数：
-两种情况下报出来的数字都与本仓库的 8 个测试文件无关（当时实测 121 通过 / 1 失败，
+两种情况下报出来的数字都与本仓库当前的测试文件无关（当时实测 121 通过 / 1 失败，
 其中 14 条来自归档）。
-本轮把归档里这两个测试文件重命名为 `*.test.mjs.bak`（只改名字，内容一字未动，仍是完整的恢复资产）：
+归档重命名使用下面的幂等闸门；已有 `.bak` 且原名已消失时重复执行成功。执行前须确认归档原名与 `.bak` 没有冲突，以下仅是操作命令，本轮没有改动既有归档：
 
 ```bash
-cd ~/.pi/agent/backups/pi-baseline-20261113-143834
-for f in scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs; do
-  test -f "$f" && mv "$f" "$f.bak"
-done
+python3 scripts/pi-upgrade-gates.py archive-check "$HOME/.pi/agent/backups/pi-baseline-20261113-143834" scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs
 ```
 
 现在裸 `node --test` 与 `run-tests.sh` 跑的是同一批文件、同一份总数；`node scripts/pi-doc-numbers.mjs`
@@ -83,7 +80,8 @@ worker 的标记，继承它会打印 `skipping running files` 并退出 0。最
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
 | `scripts/docs-commands.test.mjs` | 34 | 文档源码及渲染后的 Bash 语法、粘贴规则、真实 Git HEAD/索引恢复、Node 环境与过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS/向量与三处包 pin 闸门、配置原子替换、向量隔离、报告独立存档与生产目录清理 | review-3 原负例；review-sol-2：NODE_TEST_CONTEXT、零汇总、PYTHONOPTIMIZE、部分路径、缺失/短读/错配向量、同秒报告与隔离变量遗留；review-sol-3：快照向量成员、链接配置捕获与篡改、缺 MC 文件和报告生成失败 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
-| **合计** | **151** | | |
+| `scripts/pi-upgrade-gates.test.mjs` | 16 | 集中快照/配置/Git/归档闸门，真 Restic 每次先 init，固定成员/SHA256/模式、链接捕获、事务故障注入与隔离截断 | review-sol-4 的备份/还原/Git/归档负例 |
+| **合计** | **167** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -161,73 +159,44 @@ node scripts/pi-doctor.mjs          # 期望 0 FAIL
 
 判据：doctor 的 `judge config vs AGENTS.md`（AGENTS.md 描述的 judge 必须等于 `extensions/pi-approval/config.json`）、`APPEND_SYSTEM.md budget`（≤800 字符，约 200 token/轮）、`subagent roles`（每个角色都有 `model:` 且能在 `models.json` 解析）、`subagent config`（`extensions/subagent/config.json` 的数值键合法，非法值会让 pi-subagents 加载失败而不是回退默认）、`placeholders resolved` 全部 PASS。
 
-**回滚**：用变量指文件，不要写尖括号占位（`<file>` 会被 shell 当成输入重定向，命令根本跑不起来）。下面两段是**二选一**，不要连着粘贴：第一段只丢未提交的改动，第二段会多回退一条提交。
+下面的 Git 闸门从仓库根目录执行。先用 `git -C "$HOME/.pi/agent" diff --stat` 或
+`git -C "$HOME/.pi/agent" show --stat HEAD` 核对范围，再把 `--selected` 换成目标文件或提交。
+脚本在指定仓库内运行 Git，拒绝不存在的目录或属于其他仓库的子目录，并清除继承的 `GIT_*` 定位变量。
+两段二选一：
 
 未提交的改动（工作树回到索引里的版本）：
 
 ```bash
-cd ~/.pi/agent
-git diff --stat                          # 先看改了哪些
-FILE=AGENTS.md                           # 换成要回滚的那个文件
-git status --short -- "$FILE"
-git restore -- "$FILE"
+python3 scripts/pi-upgrade-gates.py git-rollback --repo "$HOME/.pi/agent" --action restore --selected AGENTS.md
 ```
 
 已提交的改动（以 commit 为回滚单位；不在会话里手改回来）：
 
 ```bash
-cd ~/.pi/agent
-SHA=HEAD                                 # 换成要回退的那次提交
-git show --stat "$SHA"                   # 先确认这条提交只含要回滚的改动
-git revert --no-edit "$SHA"
+python3 scripts/pi-upgrade-gates.py git-rollback --repo "$HOME/.pi/agent" --action revert --selected HEAD
 ```
 
 不要写 `git checkout -- <path>`：尖括号同样会失效，用 `git restore -- "$FILE"`。
 
 ## Restic 快照
 
-升级前对状态目录做一次带标签的快照。仓库路径是 `/run/media/xy/shandisk/restic-nixos`（与 `scripts/backup-restic.sh` 里的 `$RESTIC_REPOSITORY` 同一处），命令必须显式带 `-r`：交互 shell 里没有 `RESTIC_REPOSITORY`，省略它 restic 只会报 `Fatal: Please specify repository location (-r or --repository-file)`（实测 restic 0.18.1）。备份盘没挂载时先用脚本的 `--ready` 判一下。
+以下闸门从仓库根目录 `~/.pi/agent` 执行；`--repo` 显式指定磁盘仓库。
+`backup` 在任何预检或 Restic 失败时非零退出，完整验证后才输出可用于回滚的 ID。
 
 ```bash
-# 任何一步失败就停：旧版没有这个，`restic backup` 非零退出后整块仍打印旧 ID、退出 0；
-# Python 闸门失败时立即停止；PYTHONOPTIMIZE 不会关闭这些显式检查。
-set -euo pipefail
-REPO=/run/media/xy/shandisk/restic-nixos
-# `--ready` 失败（介质没人、仓库不可用）时显式退出：旧版把它的退出码丢了，预检失败仍然接着跑
-# `restic backup`，看到的是 restic 自己的 Fatal 而不是“备份盘没挂”。
-if ! ~/.pi/agent/scripts/backup-restic.sh --ready; then
-  echo "备份盘未挂载或仓库不可用，先处理介质再备份" >&2
-  exit 1
-fi
-# 取本次 backup 的 summary，不能重新查询“最新”：旧快照的时间可能偏到未来。
+# 候选 ID 只有在快照元数据、成员、内容与权限都通过后才输出。
 unset SNAP
-GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
-for source in "$HOME/.pi/agent" "$HOME/.config/cortexkit"; do
-  test -d "$source" || { echo "缺少备份源：$source" >&2; exit 1; }
-done
-test -s "$HOME/.config/cortexkit/magic-context.jsonc" || { echo "缺少非空 Magic Context 配置" >&2; exit 1; }
-BACKUP_SNAP=$(restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade --json | python3 "$GATES" summary)
-# backup 退出 3（源文件读取不全）仍可能生成不完整快照和 summary；pipefail 使赋值失败并停止。
-# 退出 11 表示仓库被锁，同样停止；不能只靠“出现 summary”判定成功。
-# 空 ID 会让后面的 restore 用错快照（Python 已显式拒绝，这里再防一次变量为空）
-: "${BACKUP_SNAP:?没有拿到本次完整备份的 ID}"
-restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F 'pre-upgrade' >/dev/null
-restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F '/home/xy/.pi/agent' >/dev/null
-restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$(hostname)" >/dev/null
-restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$(hostname)" pre-upgrade "$BACKUP_SNAP" "$HOME/.pi/agent" "$HOME/.config/cortexkit" >/dev/null
-SNAP=$BACKUP_SNAP
-: "${SNAP:?没有完成本次备份}"
+SNAP=$(python3 scripts/pi-upgrade-gates.py backup --repo /run/media/xy/shandisk/restic-nixos --profile general) || exit "$?"
 echo "$SNAP"
 ```
 
 标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
 
-备份前要求两处源目录都存在，且 `~/.config/cortexkit/magic-context.jsonc` 是非空文件；
-还原后也逐文件核对这份配置，目录名存在不能证明配置已保存。备份后用 JSON 校验本次 ID 的完整路径集、host 和 tag，
-全部通过后才发布 `$SNAP`。Restic 对部分缺失路径可能只打印 `does not exist, skipping`
-却退出成功，单靠退出码和 agent 路径命中不足以证明双路径备份完整。
-共享闸门源码是 `scripts/pi-upgrade-gates.py`，所有判断都用显式 `if` 与 `sys.exit`，
-`PYTHONOPTIMIZE=1` 下仍拒绝错误 ID、`latest`、host、tag 与路径；Bash 块中不嵌入 Python。
+备份前要求两处源目录及 `magic-context-storage/` 都存在，`AGENTS.md`、`settings.json`、
+`magic-context.jsonc` 都是非空常规文件；文件和父目录均拒绝符号链接。
+共享 `backup` 闸门固定预检文件成员、SHA256 与模式，完成本次备份后按唯一 ID 在 `~/tmp` 全新目录还原，
+再检查 host/tag/精确路径与全部资产。任何缺失、类型变更、内容或模式变化都不会发布 `$SNAP`。
+Restic 非零退出（包括带 summary 的 3）直接失败，闸门在 `PYTHONOPTIMIZE=1` 下仍有效。
 
 `--latest 1` 单独用会返回**多条**：restic 默认按 host+paths 分组，`/home/xy/.pi/agent` 与
 `~/.pi/agent/magic-context-storage`、`~/.pi/knowledge` 这些路径各成一组，每组都给你一条。实测
@@ -258,31 +227,19 @@ git -C ~/.pi/agent status        # 两处副本一致后再升级（上一行成
 回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
 
 ```bash
-set -euo pipefail                      # 任何一步失败就停，下面的替换不会带着半成品执行
-REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；交互 shell 里没有 $RESTIC_REPOSITORY
-# 保留备份块已经确认的本次 ID。缺失时中止；不能重新挑一个时间更晚的旧快照。
-: "${SNAP:?先执行备份块；换 shell 时填入该块退出 0 后保存的成功 ID}"
-GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
-restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" snapshot "$(hostname)" pre-upgrade "$SNAP" /home/xy/.pi/agent /home/xy/.config/cortexkit
-: "${SNAP:?没有本次成功 ID}"
-echo "$SNAP"
-# 复核这条快照自己的 tags、paths 与 host（不是根据分组名猜的；0.18.1 里查单条是 snapshots ID，
-# 没有 `snapshot` 这个子命令，输出带 Host 列）
-restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-upgrade'
-restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/agent'
-restic -r "$REPO" snapshots "$SNAP" | grep -F "$(hostname)"
-# 还原到一个**本次新建的空目录**：restic restore 不删除目标里快照没有的文件，固定用
-# /tmp/restore 时上一次还原留下的文件会冒充这一次的产物，再用 `ls` 看目录名就更容易被骗。
+set -euo pipefail
+: "${SNAP:?先保存备份闸门成功公布的 ID}"
 mkdir -p "$HOME/tmp"
 TMPROOT=$(mktemp -d "$HOME/tmp/pi-restore.XXXXXX")
-restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
-# 逐个**文件**证明产物存在，不看 `ls` 的目录列表：
-test -s "$TMPROOT/home/xy/.pi/agent/AGENTS.md"
-test -s "$TMPROOT/home/xy/.pi/agent/settings.json"
-test -s "$TMPROOT/home/xy/.config/cortexkit/magic-context.jsonc"
-test -d "$TMPROOT/home/xy/.pi/agent/magic-context-storage"
+python3 scripts/pi-upgrade-gates.py snapshot --repo /run/media/xy/shandisk/restic-nixos --profile general --id "$SNAP" --target "$TMPROOT"
 echo "还原到 $TMPROOT，核对完再覆盖原位；$TMPROOT 用完确认后再删"
 cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
+```
+
+确认暂存产物后，单独恢复 `settings.json` 可调用同一个配置闸门（目标必须是常规文件；现有权限不会扩大）：
+
+```bash
+python3 scripts/pi-upgrade-gates.py restore-config --source "${TMPROOT:?先完成快照核对}$HOME/.pi/agent/settings.json" --target "$HOME/.pi/agent/settings.json" --boundary "$TMPROOT"
 ```
 
 `$SNAP` 是变量，不是占位符：写成 `restore 快照的短 ID` 一类的尖括号占位会被 shell 当成输入重定向。

@@ -61,62 +61,20 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    时块里仍然打印上一轮留下的那条 `preexisting` 快照 ID 并退出 0——那个 ID 什么也没有证明。
 
    ```bash
-   set -euo pipefail            # `restic backup` 退出非 0 就停，不再打印任何“看起来成功”的 ID
-   REPO=/run/media/xy/shandisk/restic-nixos
-   TAG=pre-knowledge-upgrade    # `--tag` 是精确匹配，不要拼日期
-   KB=$HOME/.pi/knowledge
-   HOST=$(hostname)             # 外机用同路径同标签备份过，host 是唯一能把它们分开的字段
-   # ID 取这次 backup 的 --json 汇总，且要求 backup 自己退出 0。
-   # 退出 3 时仍可能有不完整快照和 summary，pipefail 会让赋值失败；11 是仓库被锁。
-   unset SNAP                 # 失败后不能沿用上一轮的成功 ID
-   SETTINGS=$HOME/.pi/agent/settings.json
-   GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
-   for source in "$KB" "$SETTINGS"; do
-     test -e "$source" || { echo "缺少备份源：$source" >&2; exit 1; }
-   done
-   # 固定预检时的向量清单，扫描后逐文件核对；不能重读已变化的源目录来推导清单。
-   VECTOR_PLAN=$(python3 "$GATES" vector-plan "$KB")
-   CAPTURE_SOURCES=()
-   if [ -L "$SETTINGS" ]; then
-     mkdir -p "$HOME/tmp"
-     CAPTURE=$(mktemp -d "$HOME/tmp/knowledge-settings.XXXXXX")
-     python3 "$GATES" capture "$SETTINGS" "$CAPTURE" >/dev/null
-     CAPTURE_SOURCES=("$CAPTURE")
-   fi
-   BACKUP_SNAP=$(restic -r "$REPO" backup "$KB" "$SETTINGS" "${CAPTURE_SOURCES[@]}" --tag "$TAG" --json | python3 "$GATES" summary)
-   : "${BACKUP_SNAP:?没有拿到本次备份的快照 ID}"
-   # 后置核对成功后才公布 SNAP；回滚只使用这次成功备份的 ID，不重新选择最新快照。
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$TAG" >/dev/null
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$HOST" >/dev/null
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$KB" >/dev/null
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$SETTINGS" >/dev/null
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$HOST" "$TAG" "$BACKUP_SNAP" "$KB" "$SETTINGS" "${CAPTURE_SOURCES[@]}" >/dev/null
-   restic -r "$REPO" ls "$BACKUP_SNAP" --json | python3 "$GATES" members "$VECTOR_PLAN"
-   if [ "${#CAPTURE_SOURCES[@]}" -ne 0 ]; then
-     for file in settings.json manifest.json; do
-       restic -r "$REPO" dump "$BACKUP_SNAP" "$CAPTURE/$file" | cmp - "$CAPTURE/$file"
-     done
-   fi
-   SNAP=$BACKUP_SNAP
-   : "${SNAP:?没有完成双路径备份}"
-   echo "$SNAP 已落盘（tag=$TAG host=$HOST paths=$KB,$SETTINGS）"
+   unset SNAP
+   SNAP=$(python3 scripts/pi-upgrade-gates.py backup --repo /run/media/xy/shandisk/restic-nixos --profile knowledge) || exit "$?"
+   echo "$SNAP 已落盘"
    ```
 
-   打印出一条 ID，且精确路径集、tag、host 与 `restic ls ID --json` 里的计划向量文件均通过核对，
-   才说明本次备份成功。向量清单固定在预检时；预检后文件消失也会被后置闸门拒绝。
+   以下命令从仓库根目录 `~/.pi/agent` 执行。只有完整验证成功后才输出 ID。
+   `backup` 固定预检的 knowledge.db、每个向量与配置的 SHA256/模式，按本次 summary ID
+   在 `~/tmp` 全新目录实际还原，复核 host/tag/精确路径与全部文件成员，再重跑 SQLite/schema/FTS/向量/版本闸门。
+   预检后文件被删除、向量被截断或内容变化、常规配置被替换为链接，都不会发布成功 ID。
    所有 Pi 进程必须已退出，防止备份期间 SQLite/WAL 与向量并发变化。
-   `scripts/pi-upgrade-gates.py vectors` 按已装 0.12.0 的 `engine.js:vectorPathFor` 和
-   `embedding/vectors.js` 校验每个非空 KB 的 `<id>.bin`：chunk_count、数据库条目数、
-   向量头的 count/dimension 和实际文件长度必须一致。缺失/短读/错配都在备份前停止；
-   回滚的 `knowledge` 闸门还会对还原产物重做同一检查，失败时不执行任何生产目录移动。
-   若 `settings.json` 是符号链接，额外把内容捕获到 `~/tmp/knowledge-settings.*` 的常规文件，
-   manifest 记录原始 `readlink` 目标与内容 SHA256；这个目录作为同一次备份的额外源，
-   并用 `restic dump` 逐字节核对快照内的配置和 manifest，全部通过才公布 ID。
-   回滚从已验证快照的 paths 定位捕获目录，只校验还原出的常规副本与 SHA256，
-   不读取原链接的当前目标。旧的双路径快照若只存了配置链接，会在移动当前库前拒绝。
-   捕获目录在确认备份块成功后可删除；回滚按快照中的路径还原，不依赖源目录仍存在。
-   Python 判断均为显式 `if` + `sys.exit`，不会被 `PYTHONOPTIMIZE=1` 关闭。
-   Bash 围栏调用独立脚本，渲染页面整块复制后可执行。
+   链接配置捕获到私有 `~/tmp/knowledge-settings.*` 的常规文件，manifest 记录原始路径、
+   readlink 目标、SHA256 与目标文件模式。快照中的链接必须与 manifest 一致，恢复只读同快照副本，
+   不读取外部链接当前目标。捕获目录自动清理；仅存链接的旧快照会被拒绝。
+   非零 Restic 退出、缺失 ID、错误成员均失败关闭；`PYTHONOPTIMIZE=1` 不会绕过检查。
    保存该成功 ID；同标签可能还有 exit 3 留下的不完整快照，不能据标签或时间推断完整性。
    不要用 `--latest 1` 选“最新那条”：它按 host+paths 分组
    （`snapshots --help`：`--latest n  only show the last n snapshots for each host and path`），
@@ -158,42 +116,7 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    只截断**隔离库**里的向量：生产库是 `~/.pi/knowledge/vectors/`，指向那里就是毁数据：
 
    ```bash
-   # 必须指向上面「验证环境」里的隔离库，不碰生产 ~/.pi/knowledge/vectors/
-   : "${PI_KNOWLEDGE_DIR:?先执行「验证环境」里的 export PI_KNOWLEDGE_DIR=...}"
-   # 先规范化再判：`$HOME/tmp/kb-probe-x/../../.pi/knowledge` 的字符串前缀
-   # 匹配 `$HOME/tmp/kb-probe-*`，解析后却是生产库。`/tmp/kb-probe-x/...` 不匹配
-   # 当前 HOME 前缀。`realpath -m` 展开 `..` 与符号链接，库不存在时也能解析。
-   KB=$(realpath -m -- "$PI_KNOWLEDGE_DIR")
-   PROD=$(realpath -m -- "$HOME/.pi/knowledge")
-   case "$KB" in
-     "$HOME"/tmp/kb-probe-*) ;;
-     *) echo "refusing: $KB 不是隔离验证库（必须在 $HOME/tmp/kb-probe-* 下）" >&2; exit 1 ;;
-   esac
-   case "$KB" in
-     "$PROD"|"$PROD"/*) echo "refusing: $KB 解析后落在生产库 $PROD" >&2; exit 1 ;;
-   esac
-   PI_KNOWLEDGE_DIR=$KB
-   VEC=$(ls "$PI_KNOWLEDGE_DIR"/vectors/*.bin 2>/dev/null | head -1)   # 换成实际向量文件
-   # 先确认文件存在再 stat：旧写法直接 `stat` 一个不存在的路径，得到空值后算术展开报“/ 2”错误
-   if [ -z "$VEC" ] || [ ! -f "$VEC" ]; then
-     echo "no vector file under $PI_KNOWLEDGE_DIR/vectors/；先建好隔离库再试" >&2
-     exit 1
-   fi
-   # 文件本身也要解析再判：库根在隔离区不等于这个文件也在。`vectors/x.bin` 可以是指向库外的
-   # 符号链接（`-f` 会跟着链接说“存在”，`ls` 只看名字），记录桩实测这一支把库外一个普通文件
-   # 交给了 `truncate` 并退出 0；换文件名、换子目录、用链接都挡不住。`realpath -m` 解析到底，
-   # 解析后必须仍是本库 `vectors/` 下的文件，且不能落进生产库。
-   VEC=$(realpath -m -- "$VEC")
-   case "$VEC" in
-     "$KB"/vectors/*) ;;
-     *) echo "refusing: $VEC 解析后不在 $KB/vectors/ 下（符号链接出界）" >&2; exit 1 ;;
-   esac
-   case "$VEC" in
-     "$PROD"|"$PROD"/*) echo "refusing: $VEC 解析后落在生产库 $PROD" >&2; exit 1 ;;
-   esac
-   # 对实际打开的 inode 检查硬链接数，再通过同一 fd 截断；路径解析看不出硬链接。
-   # O_NOFOLLOW 拒绝检查后被换成的符号链接，fstat/ftruncate 避免重新按路径打开。
-   python3 "$HOME/.pi/agent/scripts/pi-upgrade-gates.py" truncate "$VEC"
+   python3 scripts/pi-upgrade-gates.py truncate-isolated "${PI_KNOWLEDGE_DIR:?先执行验证环境的隔离库设置}"
    ```
 
 3. 再搜
@@ -251,105 +174,17 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
 ## 回滚
 
 ```bash
-set -euo pipefail        # 任何一步失败就停：下面的替换不会在“半成品”上执行
-cd ~/.pi/agent
-REPO=/run/media/xy/shandisk/restic-nixos
-HOST=$(hostname)         # 外机用同路径同标签备份过，host 是唯一能把它分开的字段
-# 1. 只复用完整备份块成功公布的 ID；缺失时停止，禁止按标签/时间回退到不完整快照。
-: "${SNAP:?先执行双路径备份块；换 shell 时填入该块退出 0 后保存的成功 ID}"
-GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
-CAPTURE=$(restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" capture-path "$HOME" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json)
-CAPTURE_SOURCES=()
-if [ -n "$CAPTURE" ]; then CAPTURE_SOURCES=("$CAPTURE"); fi
-restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" snapshot "$HOST" pre-knowledge-upgrade "$SNAP" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json "${CAPTURE_SOURCES[@]}"
-: "${SNAP:?没有本次成功 ID}"
-echo "$SNAP"
-# 2. 复核这条快照自己的标签、路径与 host（不根据分组名猜；0.18.1 查单条是 `snapshots ID`，
-#    没有 `snapshot` 子命令，输出带 Host 列）
-restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-knowledge-upgrade'
-restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/knowledge'
-restic -r "$REPO" snapshots "$SNAP" | grep -F "$HOST"
-# 3. 还原到**一个全新的空目录**：restic restore 不删除目标里快照没有的文件，
-#    复用 /tmp/restore 时上一次的 knowledge.db 会留着，下面第 4 步的 test -s 就被旧文件骗过。
-mkdir -p "$HOME/tmp"
-TMPROOT=$(mktemp -d "$HOME/tmp/knowledge-restore.XXXXXX")
-restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
-restored="$TMPROOT/home/xy/.pi/knowledge"
-restored_settings="$TMPROOT/home/xy/.pi/agent/settings.json"
-if [ -n "$CAPTURE" ]; then
-  python3 "$GATES" captured "$TMPROOT$CAPTURE"
-  restored_settings="$TMPROOT$CAPTURE/settings.json"
-fi
-# 4. 所有闸门都在**动生产目录之前**跑：目录存在、库能被 SQLite 真正打开且是知识库、settings.json
-#    存在且 packages 里恰好钉着 0.12.0。旧写法只查 16 字节头 + 512 字节，一个 512 字节的伪库
-#    （头正确、内容是垃圾）能过闸门，SQLite 打开时才报 file is not a database；settings.json
-#    用的是字符串 grep，`note` 字段里恰好写着这个版本号、或者实际是 0.12.0-beta.1 都能过。
-test -d "$restored"
-test -s "$restored/knowledge.db"
-test "$(stat -c %s "$restored/knowledge.db")" -ge 512
-python3 "$GATES" knowledge "$restored"
-test -s "$restored_settings"
-python3 "$GATES" pin "$restored_settings"
-# 5. 旧库先挪到一个**本次新建**的备份名：固定的 .pre-restore 若已存在，mv 会按目录语义
-#    把旧库塞到它里面（实测 .pre-restore/knowledge/knowledge.db），回滚点就不是你以为的那个路径。
-#    第二步失败时把旧库搬回去，不留“库已经不在了”的中间态。
-OLD=~/.pi/knowledge.pre-restore.$(date +%Y%m%dT%H%M%S)
-SETTINGS=~/.pi/agent/settings.json
-SETTINGS_OLD=$SETTINGS.pre-restore.$(date +%Y%m%dT%H%M%S)
-NEW=$SETTINGS.new.$$
-FAILED=~/.pi/knowledge.failed-restore.$(date +%Y%m%dT%H%M%S)
-# 所有名字先判冲突；含悬空符号链接也算已占用。失败时生产库和配置尚未移动。
-for destination in "$OLD" "$SETTINGS_OLD" "$NEW" "$FAILED"; do
-  if [ -e "$destination" ] || [ -L "$destination" ]; then
-    echo "回滚中止：备份/临时目标已存在：$destination" >&2
-    exit 1
-  fi
-done
-mv ~/.pi/knowledge "$OLD"
-if ! mv "$restored" ~/.pi/knowledge; then mv "$OLD" ~/.pi/knowledge; exit 1; fi
-# 6. settings.json 也从**同一条快照**里恢复（上面第 4 步已经验过它确实是 0.12.0），不用 git：升级版本可能已经提交或暂存，
-#    `git restore -- settings.json` 会成功退出却把升级版留在工作树里。
-#    写法是“备份旧文件 → 写同目录临时文件 → 校验 → 原子 mv”，**不是**直接 `cp` 到目标上：
-#    记录桩实测 `cp` 把目标写坏后返回 11 时，块退出 1、旧库也搬回了，但目标 settings.json 留在
-#    truncated 状态——配置只剩半截，Pi 起不来，而且后面没有任何一步会把它修回来。
-#    库换完之后的任何失败都走 settings_bail：把新库退到 .failed-restore、旧库搬回。
-settings_bail() {
-  rm -f "$NEW"
-  mv ~/.pi/knowledge "$FAILED"
-  mv "$OLD" ~/.pi/knowledge
-  echo "$1：已把旧库搬回 ~/.pi/knowledge（新库留在 $FAILED，settings.json 未改动）" >&2
-  exit 1
-}
-cp -a "$SETTINGS" "$SETTINGS_OLD" || settings_bail "settings.json 备份失败"
-cp -aL "$restored_settings" "$NEW" || settings_bail "settings.json 临时副本写入失败"
-if ! python3 "$GATES" pin "$NEW"; then
-  settings_bail "settings.json 临时文件校验失败"
-fi
-# 同目录 rename：目标要么是旧的整份、要么是新的整份，不会出现“写了一半”的文件
-mv -f "$NEW" "$SETTINGS" || settings_bail "settings.json 原子替换失败"
-python3 "$GATES" pin "$SETTINGS"
-# 重启 Pi；确认新的 ~/.pi/knowledge 能搜到已知关键词后再删 "$OLD" 与 "$SETTINGS_OLD"
-
+python3 scripts/pi-upgrade-gates.py restore-knowledge --repo /run/media/xy/shandisk/restic-nixos --id "${SNAP:?先保存完整备份闸门成功公布的 ID}"
 ```
 
-旧版这段是 `rm -rf ~/.pi/knowledge && mv ...`：restore 失败、`$SNAP` 为空或还原出来的是
-空目录时，`rm -rf` 先把生产库删了才轮到 `mv` 失败，旧库同时消失。现在删/移都在
-`set -e` + 五道闸门之后（目录存在、库非空且≥512 字节、库能被 SQLite 打且 `quick_check` 为
-`ok` **且具备 0.12.0 的表、必需列、schema 版本、关联 chunks 的 FTS、完整索引与增改删同步，
-以及每个非空 KB 对应的向量文件（头部 count/dimension 与数据库一致、长度完整）**、`settings.json` 存在且
-`packages` 里 pi-knowledge **恰好一条**且正是 `npm:pi-knowledge@0.12.0`），旧库留成
-一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；第二步 `mv` 失败会把旧库搬回去再 `exit 1`。
-`settings.json` 用“暂存→校验→原子 `mv`”，**不**直接写目标：旧写法 `cp -a` 把目标写坏后返回 11，
-库搬回了、配置却留在 truncated 状态（半生效）。现在库换完之后的任何一步失败（备份/临时副本/
-校验/`mv`）都走 `settings_bail`：新库退到 `~/.pi/knowledge.failed-restore.<时间>`、旧库搬回、
-`settings.json` 保持旧内容。`settings.json` 与知识库来自同一条快照，所以“回到 0.12.0”
-不再依赖 git 索引当时的状态。配置闸门要求常规文件；链接配置通过同快照捕获副本恢复为
-常规文件，并核对 manifest 的 SHA256。仅含符号链接而无捕获副本的旧快照会被拒绝。
-
-`$SNAP`、`$TMPROOT`、`$OLD`、`$restored`、`$SETTINGS_OLD` 都是变量，不是占位符：写成
-`restore <快照 ID>` 这类尖括号形式会被 shell 当成输入重定向。先还原到 `$TMPROOT` 核对，再动
-`~/.pi/knowledge`。`$TMPROOT` 确认没用后才 `rm -rf "$TMPROOT"`；`$OLD` 与 `$SETTINGS_OLD`
-要等新库搜得到已知关键词、Pi 能正常启动后再删。
+`restore-knowledge` 在任何生产目录移动前核对同一 ID 的 host/tag/精确路径、文件成员、
+SQLite/schema/FTS/向量与配置版本；配置目标若是目录或符号链接立即拒绝。
+配置通过 `restore-config` 同目录暂存、校验与 `os.replace`，模式取快照与现有文件权限的交集，
+不会把 0600 扩成 0644。失败时把新库留作诊断并搬回旧库；配置始终是完整文件。
+旧库与旧配置保留在输出的唯一 `.pre-restore.*` 路径，验收搜索与 Pi 启动通过后再清理。
+链接配置必须有同快照捕获副本，核对原始链接目标、SHA256 与模式后读取常规副本；
+现用配置若为链接，需要先由操作者明确处理为常规文件，再执行回滚。
+`$SNAP` 只填完整备份闸门成功公布的 ID；所有临时还原与捕获目录均在 `~/tmp`，由脚本清理。
 
 ## 闸门
 
