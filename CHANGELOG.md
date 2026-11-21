@@ -1,5 +1,11 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-sol-2 收尾代码：限制 discovery 探针并发
+
+- discovery oracle 显式限制 Node 并发，避免多套验证重叠时耗尽线程；允许已观测的探针退出码 0/7，但仍以完整发现集合为闸门，并显式拒绝 pthread/resource 错误。此容忍仅限 discovery 探针，验收 runner 的零用例拒绝不变。
+- `runNode` 原本已有 300000 毫秒 timeout，数字脚本测试原本使用微型 fixture；oracle 也统一为该 timeout，并重命名以纳入指定 discovery 过滤复跑。之前并发验证出现 pthread_create 资源错误和 timeout，核对夹具 cwd 后已清理本轮遗留进程。
+- `TMPDIR=/home/xy/tmp timeout 600 node --test --test-name-pattern='discovery' scripts/pi-doc-numbers.test.mjs`：2/2；`TMPDIR=/home/xy/tmp timeout 600 bash scripts/run-tests.sh`：150/150，退出 0。
+
 ## 2026-11-21 - review-sol-2 文档修复：渲染围栏、完整快照、优化不绕过、生产目录与独立报告
 
 - 复审原文的全部 BLOCKER 均已复现并修复；唯一清单未列出新增 NIT。证据与可复跑脚本在 `~/tmp/akis-pi-review/exp-sol2/`，不提交实验产物，不触碰既有生产快照。
