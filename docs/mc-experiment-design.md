@@ -41,8 +41,22 @@ doctor 的 `magic context thresholds` 项校验两份一致）：
 
 ## 唯一要 A/B 的假设
 
-**假设**：在 1M 窗口模型上，把比例阈值（60% ≈ 600k token）换成绝对阈值 400000 token，
+**假设**：在长窗口模型上，把比例阈值（60%）换成绝对阈值 400000 token，
 压缩更早触发，单轮成本下降而召回质量不降。
+
+“长窗口”不是“1M 窗口”：本机 `models.json` 里这两个模型的 `contextWindow` 分别是 1,048,576 与
+1,000,000，而 Magic Context 还要先扣掉输出预留（`min(maxTokens, 25% × context)`，见已装
+`window-geometry.ts` 的 `deriveWindowGeometry` / `OUTPUT_RESERVE_CAP_RATIO`），真正参与阈值的
+可用窗口和 60% 基准分别是：
+
+| 模型 | contextWindow | 输出预留 | 可用窗口 | 本机 60% 阈值 |
+|---|---|---|---|---|
+| `magpie/auto/deepseek-v4-pro` | 1,048,576 | 262,144 | 786,432 | 471,859 |
+| `deepseek/deepseek-v4-pro` | 1,000,000 | 131,072 | 868,928 | 521,357 |
+
+这四个数字由 `node scripts/pi-doc-numbers.mjs` 的 `== usable window` 一节从 `models.json` 与已装
+bundle 算出，不要手算。旧文把这两个模型按 `1,000,000 × 60% ≈ 600k` 记，而 600k 是"合成可用窗口
+恰为 1,000,000"时的值：对比基线整体偏大，实验组的提前量会被算错。
 
 不做的事：不动 3k/16k 注入预算、不动 Dreamer 与自动晋升、不动 Git 索引、
 不测多 profile（本机只有一份配置）。
@@ -81,8 +95,9 @@ doctor 的 `magic context thresholds` 项校验两份一致）：
   | 128,000 | 115,200 | 76,800 | 对照组 |
   | 1,000,000 | 900,000 | 600,000 | 实验组（400,000 不被 clamp） |
 
+  这张表只看“窗口 → 比例”的换算（窗口是输入值），不是上面那两个模型的真实可用窗口；真实值见
+  「唯一要 A/B 的假设」一节的两行数字。它只说明为什么不能写 `default`，不影响长窗口上的 A/B。
   所以“写到小窗口上实验组与对照组没区别”是错的：区别存在，但是**反向**的（实验组更晚压缩）。
-  这份表格只对小窗口模型说明为什么不能写 `default`，不影响 1M 窗口上的 A/B。
 
   注意：不要写成 `"thresholds": { ... }` 这种嵌套形状。schema 里没有这个键，
   且 `MagicContextConfigSchema` 不是 strict object：多写的键会被**静默丢掉**

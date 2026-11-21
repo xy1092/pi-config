@@ -100,10 +100,18 @@ print(rows[-1]["short_id"], rows[-1]["time"])'
 2. 把 `vectors/` 里对应的向量文件截断一半（`truncate` 不接受百分比：
    `truncate -s 50% "$VEC"` 会报 `truncate: 无效的数字: ‘50%’` 并退出 1；
    `truncate -s 50% <file>` 这种尖括号写法连 `bash -n` 都过不了，尖括号是输入重定向）
+   只截断**隔离库**里的向量：生产库是 `~/.pi/knowledge/vectors/`，指向那里就是毁数据：
 
    ```bash
-   VEC=~/.pi/knowledge/vectors/00000000-0000-0000-0000-000000000000.bin   # 换成实际向量文件
-   test -f "$VEC"
+   # 必须指向上面「验证环境」里的隔离库，不碰生产 ~/.pi/knowledge/vectors/
+   : "${PI_KNOWLEDGE_DIR:?先执行「验证环境」里的 export PI_KNOWLEDGE_DIR=...}"
+   case "$PI_KNOWLEDGE_DIR" in
+     /tmp/kb-probe-*) ;;
+     *) echo "refusing: $PI_KNOWLEDGE_DIR 不是隔离验证库" >&2; exit 1 ;;
+   esac
+   VEC=$(ls "$PI_KNOWLEDGE_DIR"/vectors/*.bin 2>/dev/null | head -1)   # 换成实际向量文件
+   # 先确认文件存在：旧写法直接 `stat` 一个不存在的路径，得到空值后算术展开报“/ 2”错误
+   test -n "$VEC" && test -f "$VEC"
    truncate -s $(( $(stat -c %s "$VEC") / 2 )) "$VEC" && stat -c %s "$VEC"
    ```
 
@@ -132,7 +140,7 @@ print(rows[-1]["short_id"], rows[-1]["time"])'
 
 ### 6. 回滚快照可用
 
-1. 从 restic 还原 `~/.pi/knowledge` 到 `/tmp/restore-test`
+1. 从 restic 还原 `~/.pi/knowledge` 到一个**新目录**（`mktemp -d`，不要复用固定路径）
 2. 用 0.12.0 指向它搜索已知关键词
 
 - 判据：旧版本能正常读还原出来的库（否则"能升级"就等于"不能回滚"）
@@ -157,13 +165,20 @@ set -euo pipefail        # 任何一步失败就停：下面的替换不会在�
 REPO=/run/media/xy/shandisk/restic-nixos
 # 1. 选 ID：按标签筛出候选，再要求路径集合**完全等于这次备份的那一对**（知识库 + settings.json），
 #    取 time 最新的一条。不靠 `--latest 1`：它按 host+paths 分组，先单独备一次知识库、
-#    再备知识库+settings.json，同标签下就是两组，`assert len(rows)==1` 会直接失败（实测 2 条）。
+#    再备知识库+settings.json，同标签下就是两组（实测 2 条）。
 #    也不加 `--group-by`：0.18.1 带它时 `--json` 输出的是 [{group_key, snapshots:[…]}]。
+#    time 是带时区的 RFC3339，按**时刻**排序，不按字符串：`17:00:00+09:00` 字符串上排在
+#    `16:00:00Z` 后面，实际却早一小时，按字符串会选中更旧的数据。
 SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --json | python3 -c '
 import json, sys
+from datetime import datetime, timezone
+
+def at(row):
+    return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
+
 want = sorted(["/home/xy/.pi/knowledge", "/home/xy/.pi/agent/settings.json"])
 rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
-rows.sort(key=lambda row: row["time"])
+rows.sort(key=at)
 assert rows, "no snapshot with exactly " + str(want)
 print(rows[-1]["short_id"])')
 echo "$SNAP"
@@ -175,10 +190,17 @@ restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/knowledge'
 TMPROOT=$(mktemp -d)
 restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
 restored="$TMPROOT/home/xy/.pi/knowledge"
-# 4. 校验成功才动生产目录：目录非空 + 是一个 SQLite 文件（本机没有 sqlite3 二进制，直接看文件头）
+restored_settings="$TMPROOT/home/xy/.pi/agent/settings.json"
+# 4. 所有闸门都在**动生产目录之前**跑：目录非空、数据库是完整 SQLite 头（16 字节，末尾是 NUL）、
+#    settings.json 存在且确实是 0.12.0。旧写法只对 15 字节的 'SQLite format 3' 做 grep，一个
+#    15 字节的假文件就能过闸门（SQLite 打开时才报 file is not a database）；settings.json 的
+#    两项没查，缺失或版本不对时已经旧库移走、新库启用完才退出 1。
 test -d "$restored"
 test -s "$restored/knowledge.db"
-head -c 15 "$restored/knowledge.db" | grep -q 'SQLite format 3'
+test "$(stat -c %s "$restored/knowledge.db")" -ge 512
+python3 -c 'import sys; d = open(sys.argv[1], "rb").read(16); sys.exit(0 if d == b"SQLite format 3\x00" else 1)' "$restored/knowledge.db"
+test -s "$restored_settings"
+grep -qF 'npm:pi-knowledge@0.12.0' "$restored_settings"
 # 5. 旧库先挪到一个**本次新建**的备份名：固定的 .pre-restore 若已存在，mv 会按目录语义
 #    把旧库塞到它里面（实测 .pre-restore/knowledge/knowledge.db），回滚点就不是你以为的那个路径。
 #    第二步失败时把旧库搬回去，不留“库已经不在了”的中间态。
@@ -186,16 +208,17 @@ OLD=~/.pi/knowledge.pre-restore.$(date +%Y%m%dT%H%M%S)
 test ! -e "$OLD"
 mv ~/.pi/knowledge "$OLD"
 if ! mv "$restored" ~/.pi/knowledge; then mv "$OLD" ~/.pi/knowledge; exit 1; fi
-# 6. settings.json 也从**同一条快照**里恢复，不用 git：升级版本可能已经提交或暂存，
+# 6. settings.json 也从**同一条快照**里恢复（上面第 4 步已经验过它确实是 0.12.0），不用 git：升级版本可能已经提交或暂存，
 #    `git checkout -- settings.json` 会成功退出却把升级版留在工作树里。
-cp -a "$TMPROOT/home/xy/.pi/agent/settings.json" ~/.pi/agent/settings.json
+cp -a "$restored_settings" ~/.pi/agent/settings.json
 grep -F 'npm:pi-knowledge@0.12.0' ~/.pi/agent/settings.json   # 确认回到 0.12.0
 # 重启 Pi；确认新的 ~/.pi/knowledge 能搜到已知关键词后再删 "$OLD"
 ```
 
 旧版这段是 `rm -rf ~/.pi/knowledge && mv ...`：restore 失败、`$SNAP` 为空或还原出来的是
 空目录时，`rm -rf` 先把生产库删了才轮到 `mv` 失败，旧库同时消失。现在删/移都在
-`set -e` + 四道 `test` 之后，旧库留成一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；
+`set -e` + 五道校验之后（目录、非空库、≥512 字节、16 字节 SQLite 头、快照里的 settings.json
+确实是 `npm:pi-knowledge@0.12.0`），旧库留成一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；
 第二步 `mv` 失败会把旧库搬回去再 `exit 1`。`settings.json` 与知识库来自同一条快照，
 所以“回到 0.12.0”不再依赖 git 索引当时的状态。
 

@@ -1,5 +1,17 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-20 - 第六轮复审文档项：restic 时刻排序、知识库回滚闸门与隔离、配置回滚拆分、Nix 代际闸门、测试清单
+
+- 证据（C9 时间戳按字符串排）修前两个选择器都是 `rows.sort(key=lambda row: row["time"])`。用同一对路径、`17:00:00+09:00`（= 08:00Z）与 `16:00:00Z` 两条快照复跑：字符串序选中 `17:00:00+09:00`，实际更新的是 `16:00:00Z`，复制回滚命令会选到更旧的数据。修后两个文档都改用 `datetime.fromisoformat(...).astimezone(timezone.utc)` 按时刻排；`scripts/docs-commands.test.mjs` 的新用例喂这两条快照，两个选择器都返回 `22222222`（16:00Z）。
+- 证据（C9 知识库回滚仍有部分生效路径）修前用记录桩执行原块：缺 `settings.json`、`settings.json` 版本不对两个负例都在旧库已移走、新库已启用**之后**才 `exit 1`（`cp -a` 那时才失败）；另用 15 字节假库（`SQLite format 3`，无 NUL）复跑，旧闸门退出 0，SQLite 打开才报 `file is not a database`。修后五道闸门（目录存在、库非空、≥512 字节、16 字节 `SQLite format 3\0` 头、快照内 `settings.json` 确为 `npm:pi-knowledge@0.12.0`）全部在下 `mv` 之前，四个负例（15 字节假库、512 字节错头、缺 settings、版本错）都 `exit 1`，live 库与 live `settings.json` 均未动、没有任何 `.pre-restore` 目录。
+- 证据（通用 Restic 还原/预检）修前还原固定写到 `/tmp/restore` 且只用 `ls` 核对（restic 不删除目标里快照未覆盖的文件，上一次的产物会被当成本次结果）；备份入口也没接住 `--ready` 的退出码，预检失败后仍调用 `restic backup`。修后 `TMPROOT=$(mktemp -d)` + 逐文件 `test -s`/`test -d`，备份入口 `if ! … --ready; then exit 1; fi`；新增的粘贴规则用例对两种形状都有负例。
+- 证据（知识库短读验的数据库选错）修前截断块把 `VEC` 指向生产 `~/.pi/knowledge/vectors/…`（本机无此目录，缺文件负例得到 `/ 2` 的算术错误；照着注释选真实文件就是截生产向量）。修后先要求 `PI_KNOWLEDGE_DIR` 属于 `/tmp/kb-probe-*`（否则 `exit 1`）、从隔离库取向量文件、先 `test -f` 再 `stat`。
+- 证据（配置回滚一次跑两种）修前整段粘贴依次执行 `git restore -- AGENTS.md` 与 `git revert --no-edit HEAD`，只想撤未提交改动的操作者会继续回退最新提交。修后拆成两段并写明二选一；`docs-commands` 新增规则：同一个 bash 块不得同时出现 `git restore` 与 `git revert`（带负例）。
+- 证据（Nix 代际无闸门、示例代际错）修前预检之后无条件跑两条 `--rollback`，示例称本机当前 188（实查 `readlink /nix/var/nix/profiles/system` = `system-189-link`）。修后：`CUR`/`TOP` 比较块（`1, 2*, 3, 4` → `current=2 highest=4`、`exit 1`、提示改用 `$GEN`；本机 `189/189` → 退出 0）、`test --rollback` 与 `switch --rollback` 各成一段并夹验收点、`GEN=188` 的注释改为“本机当前是 189”。
+- 证据（测试清单与围栏扫描）修前文档称 7 个 `*.test.mjs`（`git ls-files '*.test.mjs'` 实为 8，漏 `scripts/pi-doc-numbers.test.mjs` 的 12 条），且扫描器只匹配行首围栏，漏掉知识库文档 3 个缩进块。修后清单 8 个文件并与 `git ls-files` 对账（新增用例），扫描器支持缩进；`bash -n` 覆盖 `docs/pi-upgrade.md` 21/21、`docs/pi-knowledge-validation.md` 5/5、`docs/*.md` + `AGENTS.md` 共 43 块全过。
+- 证据（600k）修前把两个 1M 级模型按 `1,000,000 × 60% ≈ 600k` 记。用已装窗口函数（`window-geometry.ts` 的 `deriveWindowGeometry`，预留上限 25%）与文档点名的模型参数复跑：可用窗口 786,432 / 868,928，60% 为 471,859 / 521,357（`node scripts/pi-doc-numbers.mjs` 的 `== usable window`）；文档改为这两行，并说明 `600k` 只是“合成可用窗口恰为 1,000,000”时的值。
+- 数字（`node scripts/pi-doc-numbers.mjs`，本轮运行）：doctor default 28 项（24 PASS / 4 WARN / 0 FAIL，退出 0）、core 22、memory 5、magpie 1；测试 8 个文件 118/118（`pi-doctor` 59、`docs-commands` 9、`pi-doc-numbers` 12、`pi-approval` 19、`resident-memory` 8、`compact-tools-config` 4、`magic-context-home` 4、`magic-context-overflow` 3）。
+
 ## 2026-11-20 - 第六轮复审代码项：脱敏补片段与路径、magpie 协议、prerelease、角色名；数字脚本 fail-closed、显式测试入口
 
 - 证据（C4 脱敏两例漏网）修前：`--modules magpie --json` 配 `baseUrl` 为 `http://127.0.0.1:3425/v1#access_token=<合成值>` 时 `PASS`，detail 原样输出 `#access_token=<合成值>`；`http:/127.0.0.1:3425/v1/alice:<合成值>@x`（少一个斜杠，userinfo 落进 path）与 `?next=/alice:<合成值>@x` 也原样输出。修后三例 detail 分别为 `…/v1#%3Credacted%3E`、`…/v1/<redacted>@x`、`?next=/<redacted>@x`，stdout/stderr/detail 都不含合成值（`scripts/pi-doctor.test.mjs` 的 `C4: an OAuth fragment …`）。做法：`redactUrl` 丢掉整段 fragment，并对**整串**（不只 `//` 之后）做 `name:secret@` → `<redacted>@` 的清洗；fragment 不是请求 URL 的一部分，不保留内容。

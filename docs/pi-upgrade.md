@@ -16,29 +16,50 @@ node scripts/pi-doctor.mjs --modules memory | tail -1
 
 ## 验收：一次跑完全部负例
 
-doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里就这 7 个 `*.test.mjs`）：
+doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里有 8 个 `*.test.mjs`，`git ls-files '*.test.mjs'` 可对账，`scripts/docs-commands.test.mjs` 会断言这份清单与仓库一致）：
+
+```bash
+cd ~/.pi/agent && bash scripts/run-tests.sh          # 显式入口：只取 git 跟踪的 8 个测试文件
+```
+
+同一个清单展开写（与 `run-tests.sh` 等价，方便单独跑某一个）：
 
 ```bash
 cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs \
   extensions/resident-memory.test.mjs scripts/magic-context-home.test.mjs \
   scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs \
-  scripts/docs-commands.test.mjs
+  scripts/docs-commands.test.mjs scripts/pi-doc-numbers.test.mjs
 ```
 
-文档里“多少项、多少条”这类数字一律不手写：`node scripts/pi-doc-numbers.mjs` 会把 doctor 四种模式的
-检查项数（及 PASS/WARN/FAIL）与每个测试文件的实跑用例数打印出来，下面的表就是它的输出。
-改了检查项或用例就重跑它，而不是改这里的数字。
+**跑测试用 `bash scripts/run-tests.sh`；不要把不带参数的 `node --test` 当验收命令。**
+Node 24 的测试发现不看 `.gitignore`（只跳过 `node_modules` 与点目录），所以 `backups/` 里的
+归档也会被扫进去。那个归档里的 `magic-context-overflow.test.mjs` 引用了备份时没带上的 vendor
+chunk，裸跑会以 `ERR_MODULE_NOT_FOUND` 退出 1；另一个归档测试能跑通，但会把它的用例算进总数：
+两种情况下报出来的数字都与本仓库的 8 个测试文件无关（当时实测 121 通过 / 1 失败，
+其中 14 条来自归档）。
+本轮把归档里这两个测试文件重命名为 `*.test.mjs.bak`（只改名字，内容一字未动，仍是完整的恢复资产）：
+
+```bash
+cd ~/.pi/agent/backups/pi-baseline-20261113-143834
+for f in scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs; do
+  test -f "$f" && mv "$f" "$f.bak"
+done
+```
+
+现在裸 `node --test` 与 `run-tests.sh` 跑的是同一批文件、同一份总数；`node scripts/pi-doc-numbers.mjs`
+的 `== discovery` 一节会继续保持这个事实可查（出现多余文件时它会把路径列出来）。
 
 | 文件 | 用例数 | 覆盖的检查 | 负例来源 |
 |---|---|---|---|
-| `scripts/pi-doctor.test.mjs` | 55 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10 与 C2/C4–C7 的 BLOCKER 矩阵 |
+| `scripts/pi-doctor.test.mjs` | 59 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10、C2/C4–C7 与第六轮四项 BLOCKER 的矩阵 |
 | `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗/预算/截断/IO | F2（budget=1/3、emoji 码点）、F3（注释与 frontmatter 交错）、C1（budget=86/109、空 frontmatter） |
 | `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析 + 真 Pi 加载 | F16（`subagents_enable` 必须在排除名单里） |
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
-| `scripts/docs-commands.test.mjs` | 5 | 文档里全部 bash 围栏的语法 + 知识库回滚块的执行 + 选快照逻辑 | C3/C8/C9（不可粘贴命令、`--latest 1` 分组、回滚丢旧库） |
-| **合计** | **98** | | |
+| `scripts/docs-commands.test.mjs` | 9 | 文档里全部 bash 围栏（含缩进在列表里的）的语法 + 测试清单与入口对账 + 粘贴规则（单一回滚机制、`mktemp -d` 还原目标、`--ready` 退出码） + Nix 代际闸门 + 知识库回滚块的执行 + 选快照逻辑 | C3/C8/C9（不可粘贴命令、`--latest 1` 分组、回滚丢旧库、时间戳按字符串排、非最高代回滚） |
+| `scripts/pi-doc-numbers.test.mjs` | 12 | 数字脚本本身：TAP 汇总、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置仍退出 0） |
+| **合计** | **118** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -116,20 +137,28 @@ node scripts/pi-doctor.mjs          # 期望 0 FAIL
 
 判据：doctor 的 `judge config vs AGENTS.md`（AGENTS.md 描述的 judge 必须等于 `extensions/pi-approval/config.json`）、`APPEND_SYSTEM.md budget`（≤800 字符，约 200 token/轮）、`subagent roles`（每个角色都有 `model:` 且能在 `models.json` 解析）、`subagent config`（`extensions/subagent/config.json` 的数值键合法，非法值会让 pi-subagents 加载失败而不是回退默认）、`placeholders resolved` 全部 PASS。
 
-**回滚**：用变量指文件，不要写尖括号占位（`<file>` 会被 shell 当成输入重定向，命令根本跑不起来）：
+**回滚**：用变量指文件，不要写尖括号占位（`<file>` 会被 shell 当成输入重定向，命令根本跑不起来）。下面两段是**二选一**，不要连着粘贴：第一段只丢未提交的改动，第二段会多回退一条提交。
+
+未提交的改动（工作树回到索引里的版本）：
 
 ```bash
 cd ~/.pi/agent
 git diff --stat                          # 先看改了哪些
 FILE=AGENTS.md                           # 换成要回滚的那个文件
-SHA=HEAD                                 # 换成要回退的那次提交
 git status --short -- "$FILE"
-git restore -- "$FILE"                   # 未提交的改动：丢回索引里的版本
-git revert --no-edit "$SHA"              # 已提交的改动：以 commit 为回滚单位
+git restore -- "$FILE"
 ```
 
-已提交的改动以 commit 为回滚单位（`git revert`），不在会话里手改回来；`git checkout -- <path>`
-的写法同样会因尖括号失效，用 `git restore -- "$FILE"`。
+已提交的改动（以 commit 为回滚单位；不在会话里手改回来）：
+
+```bash
+cd ~/.pi/agent
+SHA=HEAD                                 # 换成要回退的那次提交
+git show --stat "$SHA"                   # 先确认这条提交只含要回滚的改动
+git revert --no-edit "$SHA"
+```
+
+不要写 `git checkout -- <path>`：尖括号同样会失效，用 `git restore -- "$FILE"`。
 
 ## Restic 快照
 
@@ -137,21 +166,33 @@ git revert --no-edit "$SHA"              # 已提交的改动：以 commit 为�
 
 ```bash
 REPO=/run/media/xy/shandisk/restic-nixos
-~/.pi/agent/scripts/backup-restic.sh --ready          # 介质与仓库可用才继续
+# `--ready` 失败（介质没人、仓库不可用）时显式退出：旧版把它的退出码丢了，预检失败仍然接着跑
+# `restic backup`，看到的是 restic 自己的 Fatal 而不是“备份盘没挂”。
+if ! ~/.pi/agent/scripts/backup-restic.sh --ready; then
+  echo "备份盘未挂载或仓库不可用，先处理介质再备份" >&2
+  exit 1
+fi
 restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade
 # 查询：`--latest 1` 是「每个 host+paths 分组各取最新一条」，不是全局最新一条
 # （restic 0.18.1 的 `snapshots --help`：`--latest n  only show the last n snapshots
 # for each host and path`）。只加 `--path` 不够：它只筛掉不含该路径的快照，分组还是按
 # host+paths，同一对路径被另一台机器用同标签备份过就会给出两条（实测：两份快照、不同
 # host、同路径对 → `--latest 1 --json` 返回 2 条）。`--group-by ''` 也关不掉分组（实测同样 2 条）。
-# 所以取「路径集合完全相等、time 最新」的那一条：
-restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
+# 所以取「路径集合完全相等、time 最新」的那一条；time 是带时区的 RFC3339，**必须按时刻比**，
+# 不能按字符串：`17:00:00+09:00` 排在 `16:00:00Z` 后面，但它实际早一小时。
+SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
 import json, sys
+from datetime import datetime, timezone
+
+def at(row):
+    return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
+
 want = sorted(["/home/xy/.pi/agent", "/home/xy/.config/cortexkit"])
 rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
-rows.sort(key=lambda row: row["time"])
+rows.sort(key=at)
 assert rows, "no snapshot with exactly " + str(want)
-print(rows[-1]["short_id"])'
+print(rows[-1]["short_id"])')
+echo "$SNAP"
 ```
 
 标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
@@ -179,11 +220,18 @@ REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；�
 # 选 ID：按标签筛出候选，再要求路径集合**完全等于这次备份的那一对**，取 time 最新的一条。
 #    不靠 `--latest 1`：它按 host+paths 分组，同一对路径被别的机器备份过就会给两条（实测 2 条）；
 #    也不加 `--group-by`：0.18.1 带它时 `--json` 输出的是 [{group_key, snapshots:[…]}] 分组结构。
+#    time 是带时区的 RFC3339，按**时刻**排，不按字符串：`17:00:00+09:00` 在字符串序上排在
+#    `16:00:00Z` 后面，实际却早一小时，旧写法会选中更旧的数据。
 SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
 import json, sys
+from datetime import datetime, timezone
+
+def at(row):
+    return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
+
 want = sorted(["/home/xy/.pi/agent", "/home/xy/.config/cortexkit"])
 rows = [row for row in json.load(sys.stdin) if sorted(row["paths"]) == want]
-rows.sort(key=lambda row: row["time"])
+rows.sort(key=at)
 assert rows, "no snapshot with exactly " + str(want)
 print(rows[-1]["short_id"])')
 echo "$SNAP"
@@ -191,8 +239,15 @@ echo "$SNAP"
 # 没有 `snapshot` 这个子命令）
 restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-upgrade'
 restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/agent'
-restic -r "$REPO" restore "$SNAP" --target /tmp/restore
-ls /tmp/restore/home/xy/.pi/agent
+# 还原到一个**本次新建的空目录**：restic restore 不删除目标里快照没有的文件，固定用
+# /tmp/restore 时上一次还原留下的文件会冒充这一次的产物，再用 `ls` 看目录名就更容易被骗。
+TMPROOT=$(mktemp -d)
+restic -r "$REPO" restore "$SNAP" --target "$TMPROOT"
+# 逐个**文件**证明产物存在，不看 `ls` 的目录列表：
+test -s "$TMPROOT/home/xy/.pi/agent/AGENTS.md"
+test -s "$TMPROOT/home/xy/.pi/agent/settings.json"
+test -d "$TMPROOT/home/xy/.pi/agent/magic-context-storage"
+echo "还原到 $TMPROOT，核对完再覆盖原位；$TMPROOT 用完确认后再删"
 cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
 ```
 
@@ -211,17 +266,44 @@ nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | 
 
 **回上一代（`--rollback`）**
 
+先**只做比较**，不改系统；这一步不过就不要跑后面的 `--rollback`：
+
 ```bash
-sudo nixos-rebuild list-generations | tail -5        # 先看清当前是第几代
 readlink /nix/var/nix/profiles/system                # 当前代际，例如 system-189-link
 ls -d /nix/var/nix/profiles/system-[0-9]*-link | sort -V | tail -1   # 最高代的链接
-sudo nixos-rebuild test --rollback      # 第一步只试：切当前系统，不写 boot 默认项
-# 复核：pi --version、node ~/.pi/agent/scripts/pi-doctor.mjs、关键服务
+CUR=$(readlink /nix/var/nix/profiles/system | sed 's|.*system-\([0-9]\{1,\}\)-link|\1|')
+TOP=$(ls -d /nix/var/nix/profiles/system-[0-9]*-link | sed 's|.*system-\([0-9]\{1,\}\)-link|\1|' | sort -n | tail -1)
+case "$CUR$TOP" in
+  *[!0-9]*) echo "无法从代际链接解析编号（CUR=$CUR TOP=$TOP）" >&2; exit 1 ;;
+esac
+echo "current=$CUR highest=$TOP"
+if [ "$CUR" != "$TOP" ]; then
+  echo "当前不是最高代：test --rollback 会跳到 $TOP 而不是上一代，改用下面的 GEN 写法" >&2
+  exit 1
+fi
+```
+
+比较过了才跑第一步（`test` 只切当前系统，不写 boot 默认项）：
+
+```bash
+sudo nixos-rebuild test --rollback
+```
+
+这一步之后必须**停下来验收**，通过后再落盘：
+
+```bash
+pi --version
+node ~/.pi/agent/scripts/pi-doctor.mjs      # 期望 0 FAIL
+readlink /nix/var/nix/profiles/system       # 确认真的到了上一代
+# 再确认关键服务，没问题才执行下一段
+```
+
+```bash
 sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
 ```
 
-两行 `readlink` 与 `ls -d | sort -V | tail -1` 要指向同一个编号，否则当前不是最高代；
-不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：
+两行 `readlink` 与 `ls -d | sort -V | tail -1` 要指向同一个编号，否则当前不是最高代（上面那段
+`test "$CUR" != "$TOP"` 就是这个闸门）。不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：
 `system -> …` 这一行排在名称序第一位，`tail -3` 会把它截掉（实测只输出
 `system-187-link`、`system-188-link`、`system-189-link`，看不到指向当前代际的链接）。
 
@@ -255,14 +337,20 @@ sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是�
 
 ```bash
 ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'   # 代际列表（每行是 system-编号-link → /nix/store/...）
-GEN=188         # 示例：本机当前是 188（system -> system-188-link），换成你要回到的那一代编号
+GEN=188         # 示例：本机当前是 189（system -> system-189-link），这里回到 188
 # 1. 只试：直接激活那一代自己的 switch-to-configuration，不动 profile（与 test --rollback 同一机制）
 sudo "/nix/var/nix/profiles/system-$GEN-link/bin/switch-to-configuration" test
-# 2. 验收通过后再把它固定成新的系统代际（新建一代，指向旧系统）
-sudo nixos-rebuild switch --store-path "$(readlink -f "/nix/var/nix/profiles/system-$GEN-link")"
 ```
 
 `$GEN` 是变量：写成带尖括号的占位符会被 shell 当成输入重定向，命令直接不执行。
+
+第 1 步之后同样是验收点：`pi --version`、`node ~/.pi/agent/scripts/pi-doctor.mjs`、关键服务都正常，
+再做第 2 步。把验收插在两段之间，不要整段粘贴：
+
+```bash
+# 2. 验收通过后，再把它固定成新的系统代际（新建一代，指向旧系统）
+sudo nixos-rebuild switch --store-path "$(readlink -f "/nix/var/nix/profiles/system-$GEN-link")"
+```
 
 第 2 步是 `nixos-rebuild-ng` 支持的路径：`switch --store-path X` 会先 `nix-env -p /nix/var/nix/profiles/system --set X` 再激活（`services.py:230` 的 `nix.set_profile` + `nix.py:634` 的 `set_profile`），所以它会成为一代真正的回退点。注意 `--store-path` 与 `--rollback` 互斥（`__init__.py:303` 直接报 `--store-path and --rollback are mutually exclusive`），不要两个一起写。
 
