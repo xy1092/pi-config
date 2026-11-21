@@ -394,10 +394,19 @@ export function judge({ doctor, tests, withTests, clamp, windows, discovery }) {
  * run on this machine: `tmp/probe.test.mjs`, `scripts/test-probe.js` and `scripts/test/plain.cjs`
  * all execute under a bare `node --test`, and the old walker (only `*.test.mjs`, `tmp/` skipped,
  * compared against `git ls-files '*.test.mjs'`) named none of them.
+ *
+ * Two details of the REAL globs on this machine (Node v24.21.0, `process.features.typescript` =
+ * `strip`, measured file by file with `NODE_OPTIONS=--test-name-pattern=zzz node --test`):
+ *   - with type stripping on, the extension set is `js, cjs, mjs, ts, mts, cts`, not just the
+ *     three JS ones. A walker limited to JS named 16 of the 33 files in the probe directory and
+ *     missed every `.ts/.mts/.cts` test;
+ *   - `test-*` is a glob, not `test-?`: `test-.mjs` and `test-a.b.mjs` are both discovered, and
+ *     the old `test-.+` alternative required a character after the dash and therefore missed
+ *     `test-.mjs`. `.jsx`/`.tsx` are NOT discovered, so they stay out of the set.
  */
-const DISCOVERED_TEST_FILE = /^(?:.*\.test|.*-test|.*_test|test-.+|test)\.(?:js|cjs|mjs)$/;
-/** The `**\/test/**\/*.{js,cjs,mjs}` rule: any JS file below a directory named `test`. */
-const JS_FILE = /\.(?:js|cjs|mjs)$/;
+const DISCOVERED_TEST_FILE = /^(?:.*\.test|.*-test|.*_test|test-.*|test)\.(?:js|cjs|mjs|ts|mts|cts)$/;
+/** The `**\/test/**\/*` rule: any file with one of those extensions below a directory named `test`. */
+const JS_FILE = /\.(?:js|cjs|mjs|ts|mts|cts)$/;
 
 /** Every test file a bare `node --test` in this repo would run, relative to the agent dir. */
 export function discoveredTestFiles(root = AGENT) {

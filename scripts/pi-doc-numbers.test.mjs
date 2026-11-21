@@ -323,6 +323,68 @@ test('discovery covers every shape a bare node --test runs, and fails on an unli
   assert.match(missing.discoveryFailures[0], /would not discover/);
 });
 
+test('the walker names exactly the files a real `node --test` enumerates', (t) => {
+  // The oracle, not another copy of the same regular expression: Node is asked which files it
+  // discovers, and the walker has to answer the same list. The eighth review's gap was invisible
+  // to the hand-written list above because both the walker and the test agreed on the same wrong
+  // extension set: on Node v24.21.0 (`process.features.typescript` = `strip`) the default globs
+  // also cover `.ts/.mts/.cts`, and `test-*` is a glob, so `test-.mjs` counts too. Measured on a
+  // probe directory earlier: the old walker named 16 of 33 files, the fix names 33 of 33.
+  //
+  // Enumeration trick: with a name pattern that matches nothing, Node reports each discovered FILE
+  // as its own top-level entry, so the `ok`/`not ok` lines are the file list.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-numbers-oracle-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const write = (rel) => {
+    const file = path.join(root, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'export const probe = 1;\n');
+    return rel;
+  };
+
+  const expected = [];
+  for (const ext of ['js', 'cjs', 'mjs', 'ts', 'mts', 'cts']) {
+    for (const stem of ['a.test', 'a-test', 'a_test', 'test-a', 'test']) expected.push(write(stem + '.' + ext));
+  }
+  expected.push(write('test-.mjs'));       // `test-*` with an empty tail: the old regex missed it
+  expected.push(write('test-.cjs'));
+  expected.push(write('test-a.b.mjs'));    // a dot in the tail is fine, it is still `test-*`
+  expected.push(write('nested/test/deep/x.cjs'));
+  expected.push(write('nested/test/deep/x.ts'));
+  for (const ignored of [
+    'a.test.mjs.bak',    // renamed out of every pattern (the archived operator tests)
+    'a.test.d.mts',      // the extension must follow `.test` directly
+    'plain.js',          // no pattern, no extension match
+    'plain.ts',
+    'a.test.jsx',        // jsx/tsx are NOT discovered, with or without type stripping
+    'a.test.tsx',
+    'notatest/y.js',     // only a directory named exactly `test` triggers the `test/**` rule
+    'TEST.mjs',          // case sensitive
+    '.hidden/a.test.mjs',
+    'node_modules/pkg/a.test.mjs',
+    'a.test.d.mts.bak',
+  ]) write(ignored);
+
+  const native = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
+    cwd: root, encoding: 'utf8', timeout: 120000,
+    // NODE_TEST_CONTEXT is inherited when this file itself runs under `node --test`; a child that
+    // sees it switches to the parent-runner protocol and prints NO TAP at all (it warns "run() is
+    // being called recursively within a test file. skipping running files"). Dropping it makes the
+    // enumeration identical whether the file is started by hand or by the runner.
+    env: { ...process.env, NODE_TEST_CONTEXT: undefined,
+      NODE_OPTIONS: '--test-name-pattern=zzz-no-match-in-this-directory' },
+  });
+  const discovered = [...new Set((String(native.stdout).match(/^(?:not )?ok \d+ - (.+)$/gm) || [])
+    .map((line) => line.replace(/^(?:not )?ok \d+ - /, '')))].sort();
+  assert.ok(discovered.length > 20, 'the probe directory must be non-trivial: ' + discovered.length);
+
+  assert.deepEqual(discoveredTestFiles(root), expected.sort(),
+    'the walker must name exactly what `node --test` discovered');
+  // And the oracle itself is not empty: without this the deepEqual above could pass on two
+  // equally wrong lists (which is exactly how the extension set rotted).
+  assert.deepEqual(discovered, expected.sort(), 'Node and the fixture disagree: ' + discovered.join(', '));
+});
+
 test('the shipped list is exactly what bare node --test discovers', () => {
   // The claim the docs make, checked against the real repository: no file inside Node's patterns
   // is missing from the list, and no listed file is outside them. A new test file must be added

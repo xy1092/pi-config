@@ -1110,6 +1110,54 @@ test('C4: an OAuth fragment and a one-slash userinfo path never echo the credent
   }
 });
 
+test('C4: a malformed percent escape does not disarm the path redaction', (t) => {
+  // The eighth review's shape: percent-encoded userinfo in the PATH plus one malformed escape
+  // (`%ZZ`) somewhere else in the same path. `decodeURIComponent` throws on `%ZZ`,
+  // `decodeRepeatedly` returned the input unchanged on that throw, so `hidesUserinfo` said "no
+  // credential here" and the line printed `%2F%2Fsynthetic-user%3Asynthetic-pw%40remote.example`
+  // while the check reported PASS.
+  const dir = fixture(t);
+  const user = 'synthetic-user';
+  const fake = 'synthetic' + '-pw' + '-4f1e';
+  const models = path.join(dir, 'models.json');
+  const config = JSON.parse(fs.readFileSync(models, 'utf8'));
+  config.providers.magpie.apiKey = '$HOME';
+  const providerEntry = (result) => result.report.results.find((item) => item.label === 'magpie provider');
+  const encoded = '%2F%2F' + user + '%3A' + fake + '%40remote.example';
+
+  for (const path of [
+    '/' + encoded + '/%ZZ/v1',
+    '/' + encoded + '/%G1',
+    '/bad%ZZ/' + encoded,
+    // Encoded twice and then broken: the strict decoder gives up on the `%ZZ` too.
+    '/' + encoded.replace(/%/g, '%25') + '/%ZZ',
+    // A valid multi-byte sequence next to the broken one (the lenient decoder works byte by byte).
+    '/%E4%B8%AD%25ZZ/' + encoded,
+  ]) {
+    config.providers.magpie.baseUrl = 'http://127.0.0.1:3425' + path;
+    fs.writeFileSync(models, JSON.stringify(config, null, 2));
+    const result = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+    const entry = providerEntry(result);
+    assert.equal(entry.status, 'PASS', 'loopback host, so the verdict stays PASS: ' + path);
+    for (const needle of [user, fake]) {
+      assert.equal(result.stdout.includes(needle), false,
+        'no diagnostic may echo ' + needle + ' for ' + JSON.stringify(path) + ': ' + entry.detail);
+    }
+    // The invariant: a path that cannot be proven clean becomes the placeholder whole.
+    assert.match(entry.detail, /%3Credacted%3E/, 'the path is replaced, not printed: ' + entry.detail);
+    assert.doesNotMatch(entry.detail, /%2F%2F|%3A%2F/i, 'no encoded userinfo survives: ' + entry.detail);
+  }
+
+  // Control: a path with no credential shape is still printed, so the placeholder is not the
+  // answer to everything.
+  config.providers.magpie.baseUrl = 'http://127.0.0.1:3425/v1/%E4%B8%AD';
+  fs.writeFileSync(models, JSON.stringify(config, null, 2));
+  const control = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+  const shown = providerEntry(control);
+  assert.equal(shown.status, 'PASS');
+  assert.match(shown.detail, /^http:\/\/127\.0\.0\.1:3425\/v1\//, 'a plain encoded path is kept: ' + shown.detail);
+});
+
 test('C9 protocol: a non-http magpie baseUrl fails instead of passing on its hostname', (t) => {
   // The review set providers.magpie.baseUrl to `ftp://127.0.0.1/v1`: loopback hostname, so the
   // old host-only test returned true and the doctor printed PASS for an endpoint that cannot
@@ -1215,6 +1263,54 @@ test('C6: without semver the prerelease rules match semver.satisfies in both dir
     assert.equal(fallback.status, expected,
       'without semver: ' + installed + ' vs ' + range + ' (exit ' + fallback.exit + ')');
   });
+});
+
+test('C6: without semver the version grammar is npm\'s, leading zeros and build metadata included', (t) => {
+  // The eighth review's two shapes. The fallback matched `x.y.z` plus a loose `[-+]…` tail, so:
+  //   - `0.49.12-rc.01` (a numeric identifier with a leading zero, which semver.org §9 forbids)
+  //     was read as `rc.1` and passed `^0.49.12-rc.1`, while `semver.satisfies` answers false;
+  //   - `^0.49.12-rc.1+build` (build metadata is legal, §10) was rejected as an invalid range,
+  //     while the installed semver accepts it.
+  const dir = fixture(t);
+  const name = '@cortexkit/pi-magic-context';
+  const lockOf = (version) => JSON.stringify({
+    lockfileVersion: 3, packages: { ['node_modules/' + name]: { version } },
+  });
+  const statusFor = (installed, range) => {
+    fakeVendor(dir, { installed, lock: lockOf(installed) });
+    fs.writeFileSync(path.join(dir, 'vendor', 'package.json'),
+      JSON.stringify({ dependencies: { [name]: range } }));
+    const result = run(['--json', '--agent-dir', dir, '--modules', 'memory']);
+    const entry = result.report.results.find((item) => item.label === 'vendor packages');
+    return { status: entry.status, detail: entry.detail, exit: result.status };
+  };
+
+  const cases = [
+    // semver.valid() says null for the first two: a numeric prerelease identifier may not have a
+    // leading zero, and a core number may not either.
+    ['0.49.12-rc.01', '^0.49.12-rc.1', 'FAIL'],
+    ['0.049.12', '^0.49.12', 'FAIL'],
+    // A valid range with build metadata, and a prerelease that really is inside it.
+    ['0.49.12-rc.1', '^0.49.12-rc.1+build', 'PASS'],
+    ['0.49.12-rc.4', '^0.49.12-rc.1+build', 'PASS'],
+    ['0.49.12-rc.0', '^0.49.12-rc.1+build', 'FAIL'],
+  ];
+  // The installed semver answers first; the fallback has to agree with it case by case.
+  const withSemver = cases.map(([installed, range]) => statusFor(installed, range));
+  fs.unlinkSync(path.join(dir, 'npm'));
+  cases.forEach(([installed, range, expected], index) => {
+    assert.equal(withSemver[index].status, expected,
+      'semver is the reference for ' + installed + ' vs ' + range + ': ' + withSemver[index].detail);
+    const fallback = statusFor(installed, range);
+    assert.equal(fallback.status, expected,
+      'without semver: ' + installed + ' vs ' + range + ' -> ' + fallback.detail);
+    assert.equal(fallback.exit, expected === 'PASS' ? 0 : 1, fallback.detail);
+  });
+
+  // The invalid-version FAIL names the reason, so a reader knows it is the grammar and not the
+  // range: both branches use the same sentence.
+  const invalid = statusFor('0.49.12-rc.01', '^0.49.12-rc.1');
+  assert.match(invalid.detail, /is not a semver version/);
 });
 
 test('C7: the loader name decides, so a second empty name: fails', (t) => {

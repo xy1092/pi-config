@@ -394,6 +394,29 @@ function decodeRepeatedly(value) {
 const USERINFO_IN_TEXT = /\/\/[^/?#\s]*@|[A-Za-z0-9._~%+-]+:[^\s/?#@]*@/;
 
 /**
+ * Decode every VALID percent escape and leave the rest literal - the decoder that cannot be
+ * disarmed.
+ *
+ * `decodeURIComponent` throws on a single malformed escape, and `decodeRepeatedly` answers with
+ * the input unchanged when that happens. One bad escape anywhere in the string therefore switched
+ * the whole credential test off: `/%2F%2Falice%3Apw%40host/%ZZ/v1` printed its encoded userinfo in
+ * the magpie line while the check reported PASS. This pass turns `%2F` into `/` whether or not
+ * `%ZZ` exists, so a malformed sequence costs nothing.
+ *
+ * It works byte by byte (`String.fromCharCode`), not as UTF-8: the shapes being looked for -
+ * `:`, `@`, `/` - are ASCII, and a multi-byte sequence can only produce extra bytes to scan.
+ */
+function decodePercentLeniently(value) {
+  let current = String(value === undefined || value === null ? '' : value);
+  for (let round = 0; round < 3; round += 1) {
+    const next = current.replace(/%([0-9A-Fa-f]{2})/g, (match, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (next === current) return current;
+    current = next;
+  }
+  return current;
+}
+
+/**
  * Does this text hide a `user:secret@` behind percent-encoding?
  *
  * A credential written as `%2F%2Falice%3Apw%40host` has no literal `:` or `@` for
@@ -401,11 +424,16 @@ const USERINFO_IN_TEXT = /\/\/[^/?#\s]*@|[A-Za-z0-9._~%+-]+:[^\s/?#@]*@/;
  * synthetic password reached --json while the magpie line stayed PASS. The `decoded !== raw` guard
  * also keeps the output shape for a literal `name:secret@` in a path: `scrubUserinfo` turns just
  * that run into `<redacted>@`, while only a credential invisible until decoded drops the segment.
+ *
+ * Two decoders, both required: the strict one (which is what a reader of the URL would get) and
+ * the lenient one (which survives a malformed escape that makes the strict decoder give up).
  */
 function hidesUserinfo(value) {
   const raw = String(value === undefined || value === null ? '' : value);
   const decoded = decodeRepeatedly(raw);
-  return decoded !== raw && USERINFO_IN_TEXT.test(decoded);
+  if (decoded !== raw && USERINFO_IN_TEXT.test(decoded)) return true;
+  const loose = decodePercentLeniently(raw);
+  return loose !== raw && USERINFO_IN_TEXT.test(loose);
 }
 
 function redactUrl(value) {
@@ -483,8 +511,23 @@ function redactUrlText(message, url, shown) {
     .replace(/#[^\s"'`]*=[^\s"'`]*/g, '#<redacted>');
 }
 
+/**
+ * The semver 2.0.0 grammar in one regex, used by the fallback (no `semver` package) path.
+ *
+ * The old fallback only asked for `x.y.z` plus an optional `[-+]anything` tail, so it accepted
+ * versions npm rejects and rejected ranges npm accepts:
+ *   - `0.49.12-rc.01` is NOT a version (a numeric prerelease identifier may not have a leading
+ *     zero, semver.org §9), yet the fallback read it as `rc.1` and answered PASS where the
+ *     installed `semver.satisfies` answers false;
+ *   - `^0.49.12-rc.1+build` IS a valid range (build metadata is allowed, §10), yet the fallback's
+ *     `(?:[-+][0-9A-Za-z.-]+)?` tail could not span `-rc.1+build` and called the range invalid.
+ * Both rules are in the grammar, so the fallback stops guessing: prerelease and build metadata
+ * are separate optional groups, and numeric identifiers must be `0` or start with 1-9.
+ */
+const SEMVER_STRICT = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
 function parseVersionParts(value) {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value === undefined ? '' : value).trim());
+  const match = SEMVER_STRICT.exec(String(value === undefined ? '' : value).trim());
   if (!match) return undefined;
   return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] };
 }
@@ -555,7 +598,9 @@ function satisfiesRange(version, range, semver) {
   }
   const installedParts = parseVersionParts(version);
   if (!installedParts) {
-    return { checked: true, ok: false, why: 'installed version ' + JSON.stringify(version) + ' is not x.y.z' };
+    // Same wording as the semver branch above: the fallback has to reach the same verdict for
+    // a version npm calls invalid (`0.49.12-rc.01`), not a PASS and not a "cannot compare".
+    return { checked: true, ok: false, why: 'installed version ' + JSON.stringify(version) + ' is not a semver version' };
   }
   const v = installedParts.core;
   const specParts = parseVersionParts(spec.replace(/^(?:\^|~|>=)\s*/, ''));
@@ -691,7 +736,8 @@ function rangeSyntaxProblem(range, semver) {
   if (semver) return semver.validRange(spec) === null ? 'is not a valid semver range' : '';
   // No semver package: accept exactly the four forms satisfiesRange can compare, and call
   // anything else invalid rather than "unverified" (that is how the bug above got through).
-  if (/^(?:\^|~|>=)?\s*\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(spec)) return '';
+  // The version part is the full semver grammar, so `^0.49.12-rc.1+build` is valid here too.
+  if (SEMVER_STRICT.test(spec.replace(/^(?:\^|~|>=)\s*/, ''))) return '';
   return 'is not a valid semver range (without the semver package only x.y.z, ^x.y.z, ~x.y.z and >=x.y.z are accepted)';
 }
 

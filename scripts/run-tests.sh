@@ -9,8 +9,29 @@
 # matches the list `node scripts/pi-doc-numbers.mjs` reports.
 #
 # Usage: bash scripts/run-tests.sh [extra node --test flags]
+#
+# A flag that hides cases is refused: this script is the acceptance command, and a run that
+# executed nothing must not look green. `NODE_OPTIONS=--test-name-pattern=review-probe-no-match
+# bash scripts/run-tests.sh` printed `8/8` and exited 0 - with no matching case Node reports each
+# FILE as one passing case, so the totals described 8 files that ran zero cases. `--test-only` is
+# the same shape (`only`-marked cases run, everything else is skipped, and with none marked
+# nothing runs), and `--test-skip-pattern` is a filter pointed the other way. The filter flags are
+# therefore rejected here instead of being forwarded; to run a subset, name the files or add a
+# second explicit entry point, and do not quote its number as the suite's.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+for hidden in --test-name-pattern --test-skip-pattern --test-only; do
+  for source in "NODE_OPTIONS=${NODE_OPTIONS:-}" "arguments=$*"; do
+    case " ${source#*=} " in
+      *" $hidden"*|*" $hidden="*)
+        echo "run-tests: $hidden (from ${source%%=*}) hides test cases, so a green run would" >&2
+        echo "run-tests: not mean the suite passed; refusing to run. Name the files instead." >&2
+        exit 2
+        ;;
+    esac
+  done
+done
 
 mapfile -t files < <(git ls-files -- '*.test.mjs' | sort)
 if [ "${#files[@]}" -eq 0 ]; then
