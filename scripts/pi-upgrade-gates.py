@@ -393,7 +393,7 @@ def archive_check(directory, *files):
         if ".." in Path(name).parts or Path(name).is_absolute():
             raise ValueError("归档文件必须在指定目录内")
         backup = Path(str(file) + ".bak")
-        if file.exists() and backup.exists():
+        if os.path.lexists(file) and os.path.lexists(backup):
             raise ValueError("归档原名与 .bak 同时存在，拒绝覆盖")
         selected = file if os.path.lexists(file) else backup
         regular(selected, directory)

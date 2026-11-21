@@ -167,7 +167,9 @@ test('git-rollback confines restore and revert to the specified repository and a
     assert.equal(fs.readFileSync(path.join(repo, 'file'), 'utf8'), 'dirty');
   }
   fs.mkdirSync(path.join(repo, 'sub')); assert.notEqual(rollback(path.join(repo, 'sub'), 'restore').status, 0);
+  f.env.GIT_DIR = path.join(f.root, 'missing-git'); f.env.GIT_WORK_TREE = f.root;
   assert.equal(rollback(repo, 'restore').status, 0); assert.equal(fs.readFileSync(path.join(repo, 'file'), 'utf8'), 'first');
+  delete f.env.GIT_DIR; delete f.env.GIT_WORK_TREE;
   write(path.join(repo, 'file'), 'second'); git('add', 'file'); git('commit', '-qm', 'second');
   const reverted = rollback(repo, 'revert'); assert.equal(reverted.status, 0, reverted.stderr);
   assert.equal(fs.readFileSync(path.join(repo, 'file'), 'utf8'), 'first');
@@ -183,6 +185,11 @@ test('archive-check is idempotent with already renamed files and rejects ambiguo
   fs.unlinkSync(path.join(dir, 'one.test.mjs')); fs.unlinkSync(path.join(dir, 'one.test.mjs.bak'));
   fs.mkdirSync(path.join(dir, 'one.test.mjs.bak')); assert.notEqual(check().status, 0);
   assert.notEqual(f.gate('archive-check', dir, '../escape').status, 0);
+  fs.rmdirSync(path.join(dir, 'one.test.mjs.bak'));
+  fs.symlinkSync(path.join(dir, 'missing'), path.join(dir, 'one.test.mjs.bak'));
+  write(path.join(dir, 'one.test.mjs'), 'keep'); assert.notEqual(check().status, 0);
+  assert.equal(fs.readFileSync(path.join(dir, 'one.test.mjs'), 'utf8'), 'keep');
+  assert.equal(fs.lstatSync(path.join(dir, 'one.test.mjs.bak')).isSymbolicLink(), true);
 });
 
 test('restore-knowledge rejects a directory or symlink config before touching live data', (t) => {
