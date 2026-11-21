@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read-only upgrade gates shared by the documented backup/restore commands."""
+"""Upgrade gates and isolated settings capture used by documented backup/restore commands."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,8 @@ def snapshot(host, tag, selected, *paths):
 
 
 def pin(file):
+    if Path(file).is_symlink() or not Path(file).is_file():
+        sys.exit("settings.json 必须是快照内的常规文件，不能是符号链接")
     data = json.loads(Path(file).read_text(encoding="utf-8"))
     packages = data.get("packages") if isinstance(data, dict) else None
     if not isinstance(packages, list):
@@ -48,12 +51,52 @@ def pin(file):
     print("settings.json 已回到 npm:pi-knowledge@0.12.0")
 
 
+def capture(file, directory):
+    source, dest = Path(file), Path(directory)
+    link = os.readlink(source) if source.is_symlink() else None
+    content = source.read_bytes()
+    # Exclusive creation in a fresh private directory; the saved copy is never a link.
+    with (dest / "settings.json").open("xb") as stream:
+        stream.write(content)
+    record = {"source": file, "link_target": link,
+              "sha256": hashlib.sha256(content).hexdigest()}
+    with (dest / "manifest.json").open("x", encoding="utf-8") as stream:
+        json.dump(record, stream)
+    captured(directory)
+
+
+def captured(directory):
+    dest = Path(directory)
+    if dest.is_symlink() or not dest.is_dir():
+        sys.exit("配置捕获目录不能是符号链接")
+    for name in ("manifest.json", "settings.json"):
+        if (dest / name).is_symlink() or not (dest / name).is_file():
+            sys.exit("配置捕获必须是快照内的常规文件")
+    record = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
+    if hashlib.sha256((dest / "settings.json").read_bytes()).hexdigest() != record["sha256"]:
+        sys.exit("快照 settings.json SHA256 不符")
+    pin(dest / "settings.json")
+
+
+def capture_path(home, *paths):
+    rows = json.load(sys.stdin)
+    if len(rows) != 1:
+        sys.exit("捕获路径需要唯一快照")
+    extras = set(rows[0]["paths"]) - set(paths)
+    if not extras:
+        return  # Legacy snapshots are usable only when settings.json is a regular file.
+    if len(extras) != 1 or not re.fullmatch(re.escape(home) + r"/tmp/knowledge-settings\.[A-Za-z0-9]+", next(iter(extras))):
+        sys.exit("快照配置捕获路径不符")
+    print(next(iter(extras)))
+
+
 def open_db(root):
     # The backup instructions require all Pi processes to exit first (no live WAL).
     return sqlite3.connect((Path(root) / "knowledge.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
 
 
 def vectors(root):
+    planned = []
     with open_db(root) as con:
         rows = con.execute("select id,chunk_count,embedding_dimension from knowledge_bases").fetchall()
         for kb_id, stored_count, dimension in rows:
@@ -73,6 +116,22 @@ def vectors(root):
                 sys.exit("向量闸门：count/dimension 不符：%s" % file)
             if not dimension or file.stat().st_size != 8 + count * dimension * 4:
                 sys.exit("向量闸门：向量文件长度不符：%s" % file)
+            planned.append(str(file))
+    return planned
+
+
+def vector_plan(root):
+    print(json.dumps(vectors(root)))
+
+
+def members(planned):
+    expected = set(json.loads(planned))
+    actual = {row.get("path") for row in map(json.loads, filter(str.strip, sys.stdin))
+              if row.get("type") == "file"}
+    missing = expected - actual
+    if missing:
+        sys.exit("快照缺少计划向量文件：" + ", ".join(sorted(missing)))
+
 
 def knowledge(root):
     required = {
@@ -149,9 +208,11 @@ def truncate(file):
 
 def main():
     commands = {"summary": summary, "snapshot": snapshot, "pin": pin,
-                "vectors": vectors, "knowledge": knowledge, "truncate": truncate}
+                "vectors": vectors, "vector-plan": vector_plan, "members": members,
+                "capture": capture, "captured": captured, "capture-path": capture_path,
+                "knowledge": knowledge, "truncate": truncate}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
-        sys.exit("usage: pi-upgrade-gates.py summary|snapshot|pin|vectors|knowledge|truncate [args]")
+        sys.exit("usage: pi-upgrade-gates.py <command> [args]")
     try:
         commands[sys.argv[1]](*sys.argv[2:])
     except (OSError, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as error:

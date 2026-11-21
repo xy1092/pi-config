@@ -141,7 +141,7 @@ test('doctor archives retain distinct reports even when run in the same second',
   fs.mkdirSync(path.join(root, 'tmp'));
   fs.writeFileSync(path.join(root, 'node'), '#!/usr/bin/env bash\nprintf \'{"report":true}\\n\'\n', { mode: 0o755 });
   const fence = bashFences(path.join(DOCS, 'pi-upgrade.md'))[0].text;
-  const snippet = fence.split('\n').filter(line => /^(REPORT=|node .*--json >|printf)/.test(line)).join('\n');
+  const snippet = fence.split('\n').filter(line => /^(set |REPORT=|node .*--json >|test -s|printf)/.test(line)).join('\n');
   const env = { ...process.env, HOME: root, PATH: root + ':' + process.env.PATH };
   const first = spawnSync('bash', ['-euc', snippet], { encoding: 'utf8', timeout: 10000, env });
   assert.equal(first.status, 0, first.stderr);
@@ -152,6 +152,12 @@ test('doctor archives retain distinct reports even when run in the same second',
   assert.equal(second.status, 0, second.stderr);
   assert.equal(fs.readdirSync(path.join(root, 'tmp')).length, 2);
   assert.deepEqual(fs.readFileSync(path.join(root, 'tmp', original[0])), bytes);
+  for (const body of ['exit 7', 'exit 0']) {
+    fs.writeFileSync(path.join(root, 'node'), '#!/usr/bin/env bash\n' + body + '\n', { mode: 0o755 });
+    const failed = spawnSync('bash', ['-c', snippet], { encoding: 'utf8', timeout: 10000, env });
+    assert.notEqual(failed.status, 0, 'failed or empty doctor output must fail');
+    assert.doesNotMatch(failed.stdout, /体检报告/);
+  }
 });
 
 test('knowledge production startup clears every installed directory override', () => {
@@ -396,6 +402,8 @@ function backupSandbox(t, options = {}) {
     fs.writeFileSync(path.join(home, '.pi/knowledge/vectors/kb.bin'), options.vectorBytes);
   }
   fs.mkdirSync(path.join(home, '.config', 'cortexkit'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config/cortexkit/magic-context.jsonc'), '{}');
+  if (options.missingConfig) fs.rmSync(path.join(home, '.config/cortexkit/magic-context.jsonc'));
   installGates(home);
   fs.writeFileSync(path.join(home, '.pi', 'agent', 'settings.json'), '{}');
   if (options.missingSource) fs.rmSync(path.join(home, '.config', 'cortexkit'), { recursive: true });
@@ -424,6 +432,10 @@ function backupSandbox(t, options = {}) {
         + '    echo "stub restic: backup failed" >&2\n    exit ' + options.backupExit
       : '    :',
     summary === null ? '' : "    printf '%s\\n' " + shQuote(summary),
+    '    ;;',
+    '  *ls*--json*)',
+    '    printf "%s\\n" ' + shQuote(JSON.stringify({ type: 'file', path: options.missingSnapshotVector
+      ? '/unrelated.bin' : path.join(home, '.pi/knowledge/vectors/kb.bin') })),
     '    ;;',
     '  *snapshots*--json*)',
     '    printf "%s\\n" ' + shQuote(JSON.stringify([{ id: 'a1b2c3d4e5f60718',
@@ -668,6 +680,10 @@ function rollbackSandbox(options) {
       ? '    :'
       : '    printf %s ' + shQuote(Buffer.from(restoredSettings, 'utf8').toString('base64'))
         + ' | base64 -d > "$target/home/xy/.pi/agent/settings.json"',
+    options.snapshotSettingsLink
+      ? '    mv "$target/home/xy/.pi/agent/settings.json" ' + shQuote(path.join(root, 'outside.json'))
+        + '\n    ln -s ' + shQuote(path.join(root, 'outside.json')) + ' "$target/home/xy/.pi/agent/settings.json"'
+      : '    :',
     options.snapshotHasDb === false
       ? '    mkdir -p "$target/home/xy/.pi/knowledge"'
       : '    mkdir -p "$target/home/xy/.pi/knowledge"\n    printf %s '
@@ -928,6 +944,7 @@ test('an unverifiable snapshot aborts before the live database is moved', () => 
     // malformed` and the old block still ran both `mv`s and the `cp` and exited 0.
     ['a 512-byte fake with a correct 16-byte header', { dbBytes: restoredDbBytes({}) }],
     ['a snapshot without settings.json', { snapshotSettings: false }],
+    ['a snapshot containing an external settings link', { dbBytes: realSqliteDb(), snapshotSettingsLink: true }],
     // A version string that is only mentioned in a `note` field used to satisfy the `grep -F`.
     ['settings.json that only mentions the version in a note', {
       dbBytes: realSqliteDb(),
@@ -1280,6 +1297,10 @@ test('knowledge backup and rollback reject missing or mismatched vectors before 
   const valid = Buffer.alloc(16); valid.writeUInt32LE(1); valid.writeUInt32LE(2, 4);
   const wrongCount = Buffer.from(valid); wrongCount.writeUInt32LE(2);
   const wrongDim = Buffer.from(valid); wrongDim.writeUInt32LE(3, 4);
+  const race = backupSandbox(t, { dbBytes, vectorBytes: valid, missingSnapshotVector: true });
+  assert.notEqual(race.result.status, 0, 'a missing planned vector in restic ls must fail');
+  assert.match(race.result.stderr, /快照缺少计划向量文件/);
+  assert.equal(race.result.stdout, '', 'do not publish a candidate ID');
   for (const vectorBytes of [undefined, valid.subarray(0, 4), valid.subarray(0, 12), wrongCount, wrongDim, valid]) {
     const good = vectorBytes === valid;
     const backup = backupSandbox(t, { dbBytes, vectorBytes });
@@ -1294,6 +1315,37 @@ test('knowledge backup and rollback reject missing or mismatched vectors before 
         assert.equal(fs.readFileSync(dbAt(restored.home), 'utf8'), 'SQLite format 3 live\n');
       }
     } finally { fs.rmSync(restored.root, { recursive: true, force: true }); }
+  }
+});
+
+test('settings capture freezes linked content and rejects tampered or linked restored copies', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'settings-capture-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'settings.json'), target = path.join(root, 'outside.json');
+  const dest = path.join(root, 'capture'); fs.mkdirSync(dest);
+  const original = JSON.stringify({ packages: ['npm:pi-knowledge@0.12.0'], note: 'snapshot' });
+  fs.writeFileSync(target, original); fs.symlinkSync(target, source);
+  const gate = (...args) => spawnSync('python3', [GATES, ...args], { encoding: 'utf8', timeout: 10000,
+    env: { ...process.env, PYTHONOPTIMIZE: '1' } });
+  assert.notEqual(gate('pin', source).status, 0);
+  assert.equal(gate('capture', source, dest).status, 0);
+  const record = JSON.parse(fs.readFileSync(path.join(dest, 'manifest.json'), 'utf8'));
+  assert.equal(record.link_target, target); assert.match(record.sha256, /^[a-f0-9]{64}$/);
+  fs.writeFileSync(target, original.replace('snapshot', 'AFTER SNAPSHOT'));
+  assert.equal(gate('captured', dest).status, 0);
+  assert.equal(fs.readFileSync(path.join(dest, 'settings.json'), 'utf8'), original);
+  assert.equal(fs.lstatSync(path.join(dest, 'settings.json')).isSymbolicLink(), false);
+  fs.writeFileSync(path.join(dest, 'settings.json'), fs.readFileSync(target));
+  assert.notEqual(gate('captured', dest).status, 0);
+  fs.rmSync(path.join(dest, 'settings.json')); fs.symlinkSync(target, path.join(dest, 'settings.json'));
+  assert.notEqual(gate('captured', dest).status, 0);
+  const linkedDirectory = path.join(root, 'capture-link'); fs.symlinkSync(dest, linkedDirectory);
+  assert.notEqual(gate('captured', linkedDirectory).status, 0);
+  for (const [paths, good] of [[PAIR, true], [[...PAIR, '/home/xy/tmp/knowledge-settings.abc123'], true],
+    [[...PAIR, '/outside'], false], [[...PAIR, '/home/xy/tmp/knowledge-settings.abc/../outside'], false]]) {
+    const r = spawnSync('python3', [GATES, 'capture-path', '/home/xy', ...PAIR], {
+      input: JSON.stringify([{ paths }]), encoding: 'utf8', timeout: 10000 });
+    assert.equal(r.status === 0, good, r.stderr);
   }
 });
 
@@ -1397,6 +1449,10 @@ test('both backup blocks reject exit 3 even with a summary, exit 11, and missing
     assert.equal(happy.result.status, 0, happy.result.stderr);
     assert.match(happy.result.stdout, /a1b2c3d4e5f60718/);
     if (document === 'pi-upgrade.md') {
+      const configMissing = backupSandbox(t, { document, missingConfig: true });
+      assert.notEqual(configMissing.result.status, 0);
+      assert.equal(configMissing.result.stdout, '');
+      assert.match(configMissing.result.stderr, /缺少非空 Magic Context 配置/);
       const missing = backupSandbox(t, { document, missingSource: true });
       assert.notEqual(missing.result.status, 0);
       assert.match(missing.result.stderr, /缺少备份源/);
@@ -1473,6 +1529,6 @@ test('MC baseline claims and knowledge step references match their documented ch
   assert.match(mc, /du -sb ~\/\.pi\/agent\/magic-context-storage/);
   const knowledge = fs.readFileSync(path.join(DOCS, 'pi-knowledge-validation.md'), 'utf8');
   assert.match(knowledge, /与前置步骤 3 的已知答案对照表/);
-  assert.match(knowledge, /下方回滚块的 `want`/);
-  assert.doesNotMatch(knowledge, /与步骤 0 的对照表|上面选 ID 里的 `want`/);
+  assert.match(knowledge, /回滚会复核同一知识库、配置与可选配置捕获路径/);
+  assert.doesNotMatch(knowledge, /与步骤 0 的对照表|`want`/);
 });

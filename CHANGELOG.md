@@ -1,5 +1,9 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-sol-3 代码修复：快照成员与链接配置捕获闸门
+
+- 固定预检向量清单并核对 Restic 文件成员；配置 pin 拒绝符号链接，新增常规配置捕获、readlink 目标与 SHA256 记录、还原副本核对和捕获路径验证。扩展文档命令回归，覆盖扫描前丢向量、链接产物、捕获篡改、缺 MC 配置、doctor 失败与空报告；实验对照在 `~/tmp/akis-pi-review/exp-sol3/`。`TMPDIR=/home/xy/tmp timeout 600 bash scripts/run-tests.sh` 与裸 `node --test` 均为 151/151、退出 0；文档接线在后续独立提交。
+
 ## 2026-11-21 - review-sol-2 收尾文档：完整路径核对前不输出候选 ID
 
 - 两份备份块将冗余的 `snapshots | grep` 输出重定向到 `/dev/null`；候选快照必须先通过全部 JSON 闸门，才发布成功 ID。本轮追加收尾提交，不改既有历史。
