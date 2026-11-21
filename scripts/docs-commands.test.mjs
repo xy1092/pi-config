@@ -11,10 +11,9 @@
 //      0), and the pi-knowledge rollback block, run against a sandboxed $HOME and stub
 //      `restic`/`mv`/`cp`, never touches the live database when the restore is bad, puts the old
 //      one back when the swap fails halfway, and never leaves a half-written settings.json;
-//   3. the snapshot selection in both documents picks by exact path set AND by host AND by instant
-//      (restic writes RFC3339 with offsets, so `17:00:00+09:00` - which is 08:00Z - sorts after
-//      `16:00:00Z` as a string while being eight hours older; and a snapshot of the same paths and
-//      tag written by another machine - a later `time` - used to win, the review's `foreign`);
+//   3. both rollback blocks require the successful backup's recorded ID, then verify its exact
+//      path set, host and tag. They never reselect by time: an incomplete exit-3 snapshot or an
+//      older backup with a future clock must not replace the confirmed rollback point;
 //   4. rules about pasted commands that a syntax check cannot see: one block never runs two
 //      rollback mechanisms, a restore target is always a fresh `mktemp -d`, `--ready`'s exit
 //      code is checked instead of ignored, a backup block never swallows its own failures, and
@@ -306,17 +305,15 @@ function pythonPrograms(text) {
 }
 
 /**
- * The rollback selector: the `python3 -c` program of the fence that restores from a snapshot.
- *
- * It takes `host` and the expected paths as argv. That is the eighth review's point - the filter
- * used to be "tag + path set", and a snapshot of the same paths and tag written by another machine
- * (a later `time`) won the sort, so the rollback restored someone else's data (`foreign`).
+ * The rollback metadata verifier: the python3 -c program of the restore fence.
+ * Its argv is host, tag, recorded successful ID, and the exact expected path set.
+ * The snapshot list is already restricted to that ID by restic; there is no history fallback.
  */
 function selectionProgram(file) {
-  const fence = bashFences(file).find((entry) => entry.text.includes('snapshots --tag')
+  const fence = bashFences(file).find((entry) => entry.text.includes('snapshots "$SNAP" --json')
     && entry.text.includes('python3 -c') && entry.text.includes('restore'));
-  assert.ok(fence, 'no snapshot-selection fence in ' + file);
-  const program = pythonPrograms(fence.text).find((text) => text.includes('rows[-1]["short_id"]'));
+  assert.ok(fence, 'no snapshot-validation fence in ' + file);
+  const program = pythonPrograms(fence.text).find((text) => text.includes('selected, *paths'));
   assert.ok(program, 'no selector program in ' + file + ':' + fence.start);
   return program;
 }
@@ -353,7 +350,8 @@ function backupSandbox(t, options = {}) {
     ? HOST + ' pre-upgrade /home/xy/.pi/agent /home/xy/.config/cortexkit'
     : options.snapshotHost
     ? options.snapshotHost + '  pre-knowledge-upgrade  ' + path.join(home, '.pi', 'knowledge')
-    : HOST + '  pre-knowledge-upgrade  ' + path.join(home, '.pi', 'knowledge');
+    : HOST + '  pre-knowledge-upgrade  ' + path.join(home, '.pi', 'knowledge')
+      + '  ' + path.join(home, '.pi', 'agent', 'settings.json');
 
   fs.writeFileSync(path.join(bin, 'restic'), [
     '#!/usr/bin/env bash',
@@ -416,81 +414,60 @@ test('the backup block proves THIS run wrote a snapshot, not that one exists', (
   assert.match(happy.fence.text, /set -euo pipefail/, 'a failing command must stop the block');
   assert.match(happy.fence.text, /: "\$\{SNAP:\?/, 'an empty ID must not be printed like a good one');
   assert.match(happy.fence.text, /grep -F "\$HOST"/, 'the post-check must verify the host');
+  assert.match(happy.fence.text, /backup "\$KB" "\$SETTINGS"/, 'the checked block backs up both paths');
 });
 
-test('snapshot selection takes the newest exact path set from THIS host, never --latest 1', () => {
-  const program = selectionProgram(path.join(DOCS, 'pi-knowledge-validation.md'));
-  // Shape taken from a real restic 0.18.1 `snapshots --json` (see the temp repository in the
-  // CHANGELOG evidence): the same pair of paths and the same tag, backed up by two hosts.
-  // `--latest 1` (grouped by host+paths) returns both rows, so `assert len(rows)==1` exited 1 on a
-  // healthy repository; and a selector that ignores `hostname` takes the foreign, newer one.
-  const rows = [
-    { short_id: 'aaaaaaaa', time: '2026-11-20T10:00:00Z', hostname: HOST, paths: PAIR },
-    { short_id: 'bbbbbbbb', time: '2026-11-20T12:00:00Z', hostname: 'other', paths: PAIR },
-    { short_id: 'cccccccc', time: '2026-11-20T13:00:00Z', hostname: HOST, paths: ['/home/xy/.pi/knowledge'] },
-  ];
-  const picked = runSelection(program, rows, [HOST, ...PAIR]);
-  assert.equal(picked.status, 0, picked.stderr);
-  assert.equal(picked.stdout.trim(), 'aaaaaaaa',
-    'the newest snapshot of this host with the exact pair wins; bbbbbbbb is another machine');
-
-  // Fail closed: no snapshot with that exact path set is an error, not an empty ID that the
-  // following `restore` would run with.
-  const missing = runSelection(program, rows.slice(2), [HOST, ...PAIR]);
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /no snapshot with exactly/);
-
-  // A repository that only holds the foreign snapshot is a refusal, not a rollback from it.
-  const onlyForeign = runSelection(program, rows.slice(1, 2), [HOST, ...PAIR]);
-  assert.equal(onlyForeign.status, 1, 'a foreign-host snapshot is not a rollback point');
-  assert.match(onlyForeign.stderr, /no snapshot with exactly/);
-
-  // The upgrade doc selects the other pair (agent dir + cortexkit config) the same way.
-  const upgrade = selectionProgram(path.join(DOCS, 'pi-upgrade.md'));
-  const upgradeRows = [
-    { short_id: 'dddddddd', time: '2026-11-20T09:00:00Z', hostname: HOST,
-      paths: [...UPGRADE_PAIR, '/home/xy/.pi/knowledge'] },
-    { short_id: 'eeeeeeee', time: '2026-11-20T09:30:00Z', hostname: HOST, paths: UPGRADE_PAIR },
-    { short_id: 'ffffffff', time: '2026-11-20T10:30:00Z', hostname: 'other', paths: UPGRADE_PAIR },
-  ];
-  const upgradePick = runSelection(upgrade, upgradeRows, [HOST, ...UPGRADE_PAIR]);
-  assert.equal(upgradePick.status, 0, upgradePick.stderr);
-  assert.equal(upgradePick.stdout.trim(), 'eeeeeeee',
-    'a superset path set is a different group, and ffffffff is another machine');
-
-  // restic writes RFC3339 with an offset. String order put `17:00:00+09:00` after `16:00:00Z`
-  // even though it happened an hour earlier, so the selectors rolled back to the older data.
-  const offsets = [
-    { short_id: '11111111', time: '2026-11-20T17:00:00+09:00', hostname: HOST, paths: PAIR },
-    { short_id: '22222222', time: '2026-11-20T16:00:00Z', hostname: HOST, paths: PAIR },
-  ];
+test('snapshot validation requires the recorded ID, exact paths, host and tag', () => {
   for (const file of ['pi-knowledge-validation.md', 'pi-upgrade.md']) {
-    const selector = selectionProgram(path.join(DOCS, file));
-    const args = file === 'pi-upgrade.md' ? [HOST, ...UPGRADE_PAIR] : [HOST, ...PAIR];
-    const picked = runSelection(selector, file === 'pi-upgrade.md'
-      ? offsets.map((row) => ({ ...row, paths: UPGRADE_PAIR }))
-      : offsets, args);
-    assert.equal(picked.status, 0, file + ': ' + picked.stderr);
-    assert.equal(picked.stdout.trim(), '22222222',
-      file + ' must pick 16:00Z (the later instant), not 17:00+09:00');
+    const program = selectionProgram(path.join(DOCS, file));
+    const paths = file === 'pi-upgrade.md' ? UPGRADE_PAIR : PAIR;
+    const tag = file === 'pi-upgrade.md' ? 'pre-upgrade' : 'pre-knowledge-upgrade';
+    const row = { id: 'aaaaaaaa', hostname: HOST, paths, tags: [tag] };
+    const args = [HOST, tag, row.id, ...paths];
+    const good = runSelection(program, [row], args);
+    assert.equal(good.status, 0, good.stderr);
+    assert.equal(good.stdout.trim(), row.id);
+    for (const rows of [[], [row, row], [{ ...row, id: 'bbbbbbbb' }],
+      [{ ...row, hostname: 'other' }], [{ ...row, paths: [...paths, '/extra'] }],
+      [{ ...row, paths: paths.slice(1) }], [{ ...row, tags: [] }]]) {
+      const bad = runSelection(program, rows, args);
+      assert.notEqual(bad.status, 0, file + ': ' + bad.stdout);
+    }
+  }
+
+});
+
+test('both rollback blocks stop before querying restic when the successful ID is absent', () => {
+  for (const file of ['pi-knowledge-validation.md', 'pi-upgrade.md']) {
+    const fence = bashFences(path.join(DOCS, file)).find((x) => x.text.includes('snapshots "$SNAP" --json'));
+    const env = { ...process.env }; delete env.SNAP;
+    const r = spawnSync('bash', ['-c', 'restic() { echo UNEXPECTED_RESTIC; return 0; };\n' + fence.text],
+      { encoding: 'utf8', timeout: 10000, env });
+    assert.notEqual(r.status, 0);
+    assert.doesNotMatch(r.stdout, /UNEXPECTED_RESTIC/);
+    assert.match(r.stderr, /成功 ID/);
+    assert.doesNotMatch(fence.text, /SNAP=|snapshots --tag|rows.sort/);
   }
 });
 
-/** The same selector without the host filter, to prove the filter is what decides. */
-const withoutHostFilter = (program) => program.replace(/row\["hostname"\] == host and /, '');
-
-test('a selector without the host filter really picks the foreign snapshot', () => {
-  // Negative control for the test above: if the `hostname` condition were dropped (the eighth
-  // review's version), the newer foreign snapshot wins. Without this, a green run above could
-  // merely mean the fixture never contained a competing row.
-  const program = selectionProgram(path.join(DOCS, 'pi-knowledge-validation.md'));
-  const rows = [
-    { short_id: 'aaaaaaaa', time: '2026-11-20T10:00:00Z', hostname: HOST, paths: PAIR },
-    { short_id: 'bbbbbbbb', time: '2026-11-20T12:00:00Z', hostname: 'other', paths: PAIR },
-  ];
-  const broken = runSelection(withoutHostFilter(program), rows, [HOST, ...PAIR]);
-  assert.equal(broken.status, 0, broken.stderr);
-  assert.equal(broken.stdout.trim(), 'bbbbbbbb', 'the unfiltered selector takes the foreign row');
+test('rollback validation preserves this backup ID when an older snapshot has a future time', () => {
+  for (const document of ['pi-upgrade.md', 'pi-knowledge-validation.md']) {
+    const upgrade = document === 'pi-upgrade.md';
+    const tag = upgrade ? 'pre-upgrade' : 'pre-knowledge-upgrade';
+    const paths = upgrade ? UPGRADE_PAIR : PAIR;
+    const current = { id: 'aaaaaaaa', hostname: HOST, paths, tags: [tag], time: '2026-11-21T00:00:00Z' };
+    const future = { ...current, id: 'bbbbbbbb', time: '2037-01-01T00:00:00Z' };
+    const fence = bashFences(path.join(DOCS, document)).find((x) => x.text.includes('snapshots "$SNAP" --json'));
+    const prefix = fence.text.split(upgrade ? '# 复核这条快照' : '# 2. 复核这条快照')[0];
+    const stub = 'restic() {\ncase "$*" in\n'
+      + '*"snapshots aaaaaaaa --json"*) printf %s ' + shQuote(JSON.stringify([current])) + ';;\n'
+      + '*"snapshots --tag"*) printf %s ' + shQuote(JSON.stringify([current, future])) + ';;\n'
+      + '*) echo UNEXPECTED_RESTIC >&2; return 99;;\nesac;\n};\n';
+    const result = spawnSync('bash', ['-c', stub + prefix + '\ntest "$SNAP" = aaaaaaaa'],
+      { encoding: 'utf8', timeout: 10000, env: { ...process.env, SNAP: current.id } });
+    assert.equal(result.status, 0, document + ': ' + result.stderr);
+    assert.doesNotMatch(result.stdout, /bbbbbbbb/);
+  }
 });
 
 /** Resolve a command on the real PATH, so a stub can delegate to it without hard-coding /bin. */
@@ -603,8 +580,8 @@ function rollbackSandbox(options) {
     'set -euo pipefail',
     'case "$*" in',
     '  *snapshots*--json*)',
-    "    printf '%s' '" + JSON.stringify([{ short_id: 'abc12345', time: '2026-11-20T10:00:00Z',
-      hostname: snapshotHost, paths: PAIR }]) + "'",
+    "    printf '%s' '" + JSON.stringify([{ id: 'abc12345', short_id: 'abc12345', time: '2026-11-20T10:00:00Z',
+      hostname: snapshotHost, paths: PAIR, tags: ['pre-knowledge-upgrade'] }]) + "'",
     '    ;;',
     '  *snapshots*)',
     '    printf "%s\\n" ' + shQuote('abc12345  ' + snapshotHost
@@ -667,7 +644,8 @@ function rollbackSandbox(options) {
 
   const result = spawnSync('bash', [script], {
     encoding: 'utf8',
-    env: { TMPDIR: process.env.TMPDIR, PATH: bin + ':' + process.env.PATH, HOME: home, REPO: path.join(root, 'repo') },
+    env: { TMPDIR: process.env.TMPDIR, PATH: bin + ':' + process.env.PATH, HOME: home,
+      SNAP: options.snapshotId === undefined ? 'abc12345' : options.snapshotId, REPO: path.join(root, 'repo') },
   });
   return { root, home, result };
 }
@@ -1026,11 +1004,10 @@ function mcConfigSyncChecks(t) {
 }
 
 test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-probe-*', (t) => {
-  // The review's bypass: `/tmp/kb-probe-x/../../home/xy/.pi/knowledge` passes a textual prefix
-  // check and resolves into the production library. A recording `truncate` stub shows whether the
-  // block reached the point of truncating anything.
+  // A traversal starting with ~/tmp/kb-probe-* must be resolved before checking the prefix.
+  // The fence also uses fstat on the opened vector to reject hardlinks before truncating.
   const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
-    .find((entry) => entry.text.includes('truncate -s') && entry.text.includes('PI_KNOWLEDGE_DIR'));
+    .find((entry) => entry.text.includes('os.ftruncate') && entry.text.includes('PI_KNOWLEDGE_DIR'));
   assert.ok(fence, 'no vector-truncation block in docs/pi-knowledge-validation.md');
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-truncate-'));
@@ -1067,6 +1044,7 @@ test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-pr
     return {
       status: result.status,
       stderr: result.stderr,
+      stdout: result.stdout,
       calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim() : '',
     };
   };
@@ -1074,6 +1052,13 @@ test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-pr
   // A traversal with a plausible probe prefix must still resolve inside the isolated library.
   const traversal = probeRoot + '/../../' + path.relative(root, outside);
   assert.equal(path.resolve(traversal), outside, 'the traversal must reach the outside library');
+  const prefix = (value) => spawnSync('bash', ['-c',
+    'case "$1" in "$HOME"/tmp/kb-probe-*) echo MATCH;; *) echo NO_MATCH;; esac', 'bash', value],
+    { encoding: 'utf8', timeout: 10000, env: { ...process.env, HOME: root } }).stdout.trim();
+  assert.equal(prefix('/tmp/kb-probe-x/../../home/xy/.pi/knowledge'), 'NO_MATCH');
+  assert.equal(prefix(root + '/tmp/kb-probe-x/../../.pi/knowledge'), 'MATCH');
+  const knowledgeDoc = fs.readFileSync(path.join(DOCS, 'pi-knowledge-validation.md'), 'utf8');
+  assert.match(knowledgeDoc, /`\$HOME\/tmp\/kb-probe-x\/\.\.\/\.\.\/\.pi\/knowledge`/);
   const refused = runFence(traversal);
   assert.notEqual(refused.status, 0, 'the traversal must be refused');
   assert.match(refused.stderr, /refusing/);
@@ -1086,7 +1071,17 @@ test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-pr
   // Control: a real isolated library still works, so the gate is not refusing everything.
   const allowed = runFence(isolated);
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.match(allowed.calls, /-s 32 .*vectors\/x\.bin$/);
+  assert.equal(allowed.stdout.trim(), '32');
+  assert.equal(fs.statSync(path.join(isolated, 'vectors/x.bin')).size, 32);
+
+  const hardLib = path.join(probeRoot, 'hard', 'knowledge');
+  fs.mkdirSync(path.join(hardLib, 'vectors'), { recursive: true });
+  const external = path.join(outside, 'vectors/prod.bin');
+  fs.linkSync(external, path.join(hardLib, 'vectors/hard.bin'));
+  const hard = runFence(hardLib);
+  assert.notEqual(hard.status, 0, 'an inode shared outside the sandbox must be refused');
+  assert.match(hard.stderr, /refusing.*硬链接/);
+  assert.equal(fs.statSync(external).size, 64, 'outside bytes must stay intact');
 
   // The eighth review's remaining hole: the LIBRARY is inside /tmp/kb-probe-* but the file is a
   // symlink to somewhere else. `ls` names it and `test -f` follows the link, so the old block
@@ -1244,6 +1239,38 @@ test('knowledge rollback rejects same-name tables with only id columns', () => {
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('knowledge rollback rejects broken FTS structure, synchronization and index content before any move', () => {
+  const source = fs.readFileSync(path.join(AGENT, 'npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js'), 'utf8');
+  const schema = /const SCHEMA_SQL = `([\s\S]*?)`;/.exec(source)[1];
+  const setup = ['con.executescript(' + JSON.stringify(schema) + ')',
+    'con.execute("insert into schema_version values(5)")'];
+  const mutations = ['chunks_ai', 'chunks_ad', 'chunks_au'].flatMap((name) => [
+    'drop trigger ' + name + ';',
+    'drop trigger ' + name + '; create trigger ' + name + ' after insert on chunks begin select 1; end;',
+  ]);
+  mutations.push('drop table chunks_fts; create virtual table chunks_fts using fts5(content_tokenized);');
+  for (const mutation of mutations) {
+    const bytes = realSqliteDb([...setup, 'con.executescript(' + JSON.stringify(mutation) + ')']);
+    const run = rollbackSandbox({ dbBytes: bytes });
+    try {
+      assert.notEqual(run.result.status, 0, mutation + ': ' + run.result.stdout);
+      assert.match(run.result.stderr, /FTS/);
+      assert.equal(fs.existsSync(path.join(run.root, 'mv-count')), false);
+      assert.equal(fs.readFileSync(dbAt(run.home), 'utf8'), 'SQLite format 3 live\n');
+    } finally { fs.rmSync(run.root, { recursive: true, force: true }); }
+  }
+  const stale = realSqliteDb([...setup, 'con.execute("drop trigger chunks_ai")',
+    'con.execute("insert into knowledge_bases(id,name,created_at,updated_at) values(\'kb\',\'kb\',0,0)")',
+    'con.execute("insert into chunks(id,kb_id,content_hash,content,content_tokenized,file_path,indexed_at) values(\'c\',\'kb\',\'h\',\'rollbackprobe\',\'rollbackprobe\',\'f\',0)")',
+    'con.executescript(' + JSON.stringify(schema) + ')']);
+  const run = rollbackSandbox({ dbBytes: stale });
+  try {
+    assert.notEqual(run.result.status, 0, run.result.stdout);
+    assert.match(run.result.stderr, /FTS 完整性/);
+    assert.equal(fs.existsSync(path.join(run.root, 'mv-count')), false);
+  } finally { fs.rmSync(run.root, { recursive: true, force: true }); }
+});
+
 test('all rollback destination collisions stop before any database move', () => {
   for (const backupCollision of ['file', 'symlink']) {
     const { root, home, result } = rollbackSandbox({ dbBytes: realSqliteDb(), backupCollision });
@@ -1330,6 +1357,6 @@ test('MC baseline claims and knowledge step references match their documented ch
   assert.match(mc, /du -sb ~\/\.pi\/agent\/magic-context-storage/);
   const knowledge = fs.readFileSync(path.join(DOCS, 'pi-knowledge-validation.md'), 'utf8');
   assert.match(knowledge, /与前置步骤 3 的已知答案对照表/);
-  assert.match(knowledge, /下方回滚块选 ID 里的 `want`/);
+  assert.match(knowledge, /下方回滚块的 `want`/);
   assert.doesNotMatch(knowledge, /与步骤 0 的对照表|上面选 ID 里的 `want`/);
 });

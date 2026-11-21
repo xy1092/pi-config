@@ -68,22 +68,28 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    HOST=$(hostname)             # 外机用同路径同标签备份过，host 是唯一能把它们分开的字段
    # ID 取这次 backup 的 --json 汇总，且要求 backup 自己退出 0。
    # 退出 3 时仍可能有不完整快照和 summary，pipefail 会让赋值失败；11 是仓库被锁。
-   SNAP=$(restic -r "$REPO" backup "$KB" --tag "$TAG" --json | python3 -c '
+   unset SNAP                 # 失败后不能沿用上一轮的成功 ID
+   SETTINGS=$HOME/.pi/agent/settings.json
+   BACKUP_SNAP=$(restic -r "$REPO" backup "$KB" "$SETTINGS" --tag "$TAG" --json | python3 -c '
 import json, sys
 
 ids = [row.get("snapshot_id") for row in map(json.loads, filter(None, map(str.strip, sys.stdin)))
        if row.get("message_type") == "summary"]
 assert len(ids) == 1 and isinstance(ids[0], str) and ids[0], "backup 没有唯一的 snapshot_id"
 print(ids[0])')
-   : "${SNAP:?没有拿到本次备份的快照 ID}"
-   # 后置核对：这条 ID 真在仓库里，且 host / 标签 / 路径都对（只看标签+路径会被外机快照骗过）
-   restic -r "$REPO" snapshots "$SNAP" | grep -F "$TAG"
-   restic -r "$REPO" snapshots "$SNAP" | grep -F "$HOST"
-   restic -r "$REPO" snapshots "$SNAP" | grep -F "$KB"
-   echo "$SNAP 已落盘（tag=$TAG host=$HOST path=$KB）"
+   : "${BACKUP_SNAP:?没有拿到本次备份的快照 ID}"
+   # 后置核对成功后才公布 SNAP；回滚只使用这次成功备份的 ID，不重新选择最新快照。
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$TAG"
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$HOST"
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$KB"
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$SETTINGS"
+   SNAP=$BACKUP_SNAP
+   : "${SNAP:?没有完成双路径备份}"
+   echo "$SNAP 已落盘（tag=$TAG host=$HOST paths=$KB,$SETTINGS）"
    ```
 
-   打印出一条 ID、并且三行 `grep` 都命中，才说明这次的 `~/.pi/knowledge` 被备份了。
+   打印出一条 ID、并且路径与 host 核对都命中，才说明本次双路径备份成功。
+   保存该成功 ID；同标签可能还有 exit 3 留下的不完整快照，不能据标签或时间推断完整性。
    不要用 `--latest 1` 选“最新那条”：它按 host+paths 分组
    （`snapshots --help`：`--latest n  only show the last n snapshots for each host and path`），
    同一对路径被另一台机器备份过就会给出两条（本机临时仓库实测：`nixos` 与 `other-machine`
@@ -126,9 +132,9 @@ print(ids[0])')
    ```bash
    # 必须指向上面「验证环境」里的隔离库，不碰生产 ~/.pi/knowledge/vectors/
    : "${PI_KNOWLEDGE_DIR:?先执行「验证环境」里的 export PI_KNOWLEDGE_DIR=...}"
-   # 先规范化再判：`/tmp/kb-probe-x/../../home/xy/.pi/knowledge` 的前缀是 `$HOME/tmp/kb-probe-*`，
-   # 只做字符串 `case` 会放行，解析后却是生产库（记录桩实测：这一支会拿生产向量文件调
-   # `truncate`）。`realpath -m` 展开 `..` 与符号链接，库还不存在时也能解析。
+   # 先规范化再判：`$HOME/tmp/kb-probe-x/../../.pi/knowledge` 的字符串前缀
+   # 匹配 `$HOME/tmp/kb-probe-*`，解析后却是生产库。`/tmp/kb-probe-x/...` 不匹配
+   # 当前 HOME 前缀。`realpath -m` 展开 `..` 与符号链接，库不存在时也能解析。
    KB=$(realpath -m -- "$PI_KNOWLEDGE_DIR")
    PROD=$(realpath -m -- "$HOME/.pi/knowledge")
    case "$KB" in
@@ -157,7 +163,21 @@ print(ids[0])')
    case "$VEC" in
      "$PROD"|"$PROD"/*) echo "refusing: $VEC 解析后落在生产库 $PROD" >&2; exit 1 ;;
    esac
-   truncate -s $(( $(stat -c %s "$VEC") / 2 )) "$VEC" && stat -c %s "$VEC"
+   # 对实际打开的 inode 检查硬链接数，再通过同一 fd 截断；路径解析看不出硬链接。
+   # O_NOFOLLOW 拒绝检查后被换成的符号链接，fstat/ftruncate 避免重新按路径打开。
+   python3 - "$VEC" <<'PY'
+   import os, stat, sys
+
+   fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+   try:
+       info = os.fstat(fd)
+       if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+           sys.exit("refusing: 向量必须是只有一个硬链接的普通文件")
+       os.ftruncate(fd, info.st_size // 2)
+       print(os.fstat(fd).st_size)
+   finally:
+       os.close(fd)
+   PY
    ```
 
 3. 再搜
@@ -193,9 +213,10 @@ print(ids[0])')
 ## 升级步骤（闸门通过之后）
 
 1. 退出所有 Pi 会话（索引进程持有 SQLite）
-2. 快照：`restic -r "$REPO" backup ~/.pi/knowledge ~/.pi/agent/settings.json --tag pre-knowledge-upgrade`
-   （这一对路径就是下方回滚块选 ID 里的 `want`；再单独备一次知识库会多出第二组，所以回滚块按
-   路径集合完全相等来筛，而不是按 `--latest 1`）
+2. 快照：在退出 Pi 后重新完整执行前置步骤 1 的**双路径备份块**（知识库 + settings.json），
+   必须确认整块退出 0 并保存它公布的 `$SNAP`。下方回滚块的 `want` 是这同一对路径。
+   禁止用裸 `restic backup` 代替：exit 3 也会留下同标签快照，但可能缺向量文件。
+   回滚复用这个成功 ID；换 shell 时只填入保存的成功 ID，不能从同标签里自动挑最新。
 3. 隔离构建新版本（`ONNXRUNTIME_NODE_INSTALL=skip npm ci && npm run build`，不要在
    `~/.pi/agent/npm` 里原地构建）
 4. 先只改 `PI_KNOWLEDGE_DIR` 指向的隔离库做一次全流程（add/update/search/status/doctor）
@@ -209,29 +230,20 @@ set -euo pipefail        # 任何一步失败就停：下面的替换不会在�
 cd ~/.pi/agent
 REPO=/run/media/xy/shandisk/restic-nixos
 HOST=$(hostname)         # 外机用同路径同标签备份过，host 是唯一能把它分开的字段
-# 1. 选 ID：标签 + 路径集合**完全等于这次备份的那一对**（知识库 + settings.json）+ **host 是本机**，
-#    取 time 最新的一条。不按 host 过滤会被外机快照骗走：本机临时仓库实测把同一路径、同一标签
-#    再用 `--host other-machine` 备一次，只看标签+路径的选择器选中的是外机那条更新的快照，
-#    restore 出来是别人的数据（`foreign`）。
-#    不靠 `--latest 1`：它按 host+paths 分组；也不加 `--group-by`：0.18.1 带它时 `--json`
-#    输出的是 [{group_key, snapshots:[…]}]。
-#    time 是带时区的 RFC3339，按**时刻**排序，不按字符串：`17:00:00+09:00`（= 08:00Z）字符串上排在
-#    `16:00:00Z` 后面，实际却早了 8 小时，按字符串会选中更旧的数据。
-SNAP=$(restic -r "$REPO" snapshots --tag pre-knowledge-upgrade --json | python3 -c '
+# 1. 只复用完整备份块成功公布的 ID；缺失时停止，禁止按标签/时间回退到不完整快照。
+: "${SNAP:?先执行双路径备份块；换 shell 时填入该块退出 0 后保存的成功 ID}"
+restic -r "$REPO" snapshots "$SNAP" --json | python3 -c '
 import json, sys
-from datetime import datetime, timezone
-
-host, want = sys.argv[1], sorted(sys.argv[2:])
-
-def at(row):
-    return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
-
-rows = [row for row in json.load(sys.stdin)
-        if row["hostname"] == host and sorted(row["paths"]) == want]
-rows.sort(key=at)
-assert rows, "no snapshot with exactly " + str(want) + " from host " + host
-print(rows[-1]["short_id"])' "$HOST" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json)
-: "${SNAP:?没有选中快照：先确认 backup 真的落了盘}"
+host, tag, selected, *paths = sys.argv[1:]
+want = sorted(paths)
+rows = json.load(sys.stdin)
+assert len(rows) == 1, "本次成功 ID 必须唯一"
+row = rows[0]
+assert row["id"].startswith(selected), "快照 ID 不符"
+assert row["hostname"] == host and sorted(row["paths"]) == want, "快照 host/paths 不符"
+assert tag in row.get("tags", []), "快照标签不符"
+print(row["id"])' "$HOST" pre-knowledge-upgrade "$SNAP" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json
+: "${SNAP:?没有本次成功 ID}"
 echo "$SNAP"
 # 2. 复核这条快照自己的标签、路径与 host（不根据分组名猜；0.18.1 查单条是 `snapshots ID`，
 #    没有 `snapshot` 子命令，输出带 Host 列）
@@ -255,7 +267,7 @@ test "$(stat -c %s "$restored/knowledge.db")" -ge 512
 python3 - "$restored/knowledge.db" <<'PY'
 # `mode=ro&immutable=1`：只读地真打开一次，不建 -shm/-wal（备份前已退出 Pi，快照里没有 WAL）。
 # 伪库在这里就会报错：头对、内容不对的文件得到 `file is not a database` 或 `database disk image is malformed`。
-import sqlite3, sys
+import re, sqlite3, sys, uuid
 
 # 按 0.12.0 的 SCHEMA_SQL 校验表和必需列（已装 sqlite.js），并检查唯一版本记录、外键和 FTS。
 # 只有同名表（例如每张表仅有 id）仍会让旧版启动查询失败，不能作为回滚点。
@@ -293,9 +305,37 @@ if versions != [(5,)]:
 if con.execute("pragma foreign_key_check").fetchall():
     sys.exit("回滚中止：知识库有外键损坏")
 try:
-    con.execute("select rowid from chunks_fts where chunks_fts match ? limit 1", ("rollbackprobe",)).fetchall()
+    # FTS5 的外部内容表和三个同步触发器缺一不可。只做一次空 MATCH 证明不了索引完整。
+    sql = con.execute("select sql from sqlite_master where name='chunks_fts'").fetchone()[0]
+    compact = re.sub(r"\s+", "", sql).lower()
+    expected = "createvirtualtablechunks_ftsusingfts5(content_tokenized,content=chunks,content_rowid=rowid)"
+    if compact != expected:
+        sys.exit("回滚中止：FTS 必须关联 chunks 的 content_tokenized/rowid")
+    triggers = {row[0] for row in con.execute("select name from sqlite_master where type='trigger' and tbl_name='chunks'")}
+    if not {"chunks_ai", "chunks_ad", "chunks_au"} <= triggers:
+        sys.exit("回滚中止：FTS 缺少同步触发器")
+    # 只在内存副本上执行 FTS 完整性与增/改/删探针，快照文件始终只读。
+    probe = sqlite3.connect(":memory:")
+    con.backup(probe)
+    probe.execute("insert into chunks_fts(chunks_fts, rank) values('integrity-check', 1)")
+    token = "rollbackprobe" + uuid.uuid4().hex
+    probe.execute("insert into knowledge_bases(id,name,created_at,updated_at) values(?,?,0,0)", (token, token))
+    probe.execute("insert into chunks(id,kb_id,content_hash,content,content_tokenized,file_path,indexed_at) values(?,?,?,?,?,?,0)",
+                  (token, token, token, token, token, token))
+    rowid = probe.execute("select rowid from chunks where id=?", (token,)).fetchone()[0]
+    def matches(word):
+        return probe.execute("select rowid from chunks_fts where chunks_fts match ?", (word,)).fetchall()
+    if matches(token) != [(rowid,)]:
+        sys.exit("回滚中止：FTS INSERT 同步失败")
+    newer = token + "updated"
+    probe.execute("update chunks set content_tokenized=? where id=?", (newer, token))
+    if matches(token) or matches(newer) != [(rowid,)]:
+        sys.exit("回滚中止：FTS UPDATE 同步失败")
+    probe.execute("delete from chunks where id=?", (token,))
+    if matches(newer):
+        sys.exit("回滚中止：FTS DELETE 同步失败")
 except sqlite3.DatabaseError as error:
-    sys.exit("回滚中止：FTS 不可查询（%s）" % error)
+    sys.exit("回滚中止：FTS 完整性或同步检查失败（%s）" % error)
 print("knowledge.db 可用，表：" + ", ".join(tables))
 PY
 test -s "$restored_settings"
@@ -389,7 +429,7 @@ PY
 旧版这段是 `rm -rf ~/.pi/knowledge && mv ...`：restore 失败、`$SNAP` 为空或还原出来的是
 空目录时，`rm -rf` 先把生产库删了才轮到 `mv` 失败，旧库同时消失。现在删/移都在
 `set -e` + 五道闸门之后（目录存在、库非空且≥512 字节、库能被 SQLite 打且 `quick_check` 为
-`ok` **且具备 0.12.0 的表、必需列、schema 版本与可查询的 FTS**、`settings.json` 存在且
+`ok` **且具备 0.12.0 的表、必需列、schema 版本、关联 chunks 的 FTS、完整索引与增改删同步**、`settings.json` 存在且
 `packages` 里 pi-knowledge **恰好一条**且正是 `npm:pi-knowledge@0.12.0`），旧库留成
 一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；第二步 `mv` 失败会把旧库搬回去再 `exit 1`。
 `settings.json` 用“暂存→校验→原子 `mv`”，**不**直接写目标：旧写法 `cp -a` 把目标写坏后返回 11，

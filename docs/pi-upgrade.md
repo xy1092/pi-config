@@ -7,7 +7,8 @@
 ```bash
 cd ~/.pi/agent
 node scripts/pi-doctor.mjs                                     # 人读
-node scripts/pi-doctor.mjs --json > /tmp/doctor-before.json    # 存档对比
+mkdir -p "$HOME/tmp"
+node scripts/pi-doctor.mjs --json > "$HOME/tmp/doctor-before.json" # 存档对比
 node scripts/pi-doctor.mjs --modules core | tail -1             # 分组复核
 node scripts/pi-doctor.mjs --modules memory | tail -1
 ```
@@ -58,7 +59,10 @@ done
 **跑测试的唯一入口是 `bash scripts/run-tests.sh`，它会拒绝会隐藏用例的过滤参数**：
 `NODE_OPTIONS=--test-name-pattern=…`（匹配不到任何用例时 Node 把**文件**当一条通过用例，
 于是打印 `8/8` 并退出 0）、`--test-only`（没有 `only` 标记时就什么都不跑）、
-`--test-skip-pattern` 与 `--test-shard` 都会被拒（退出 2），含 `NODE_OPTIONS` 的引号和拼接引号形式。
+`--test-skip-pattern`、`--test-shard` 与 `--experimental-test-tag-filter` 都会被拒（退出 2），
+含 `NODE_OPTIONS` 的引号和拼接引号形式；`--help` / `--version` 等提前退出模式也会被拒。
+入口只接受 `--test-reporter=tap`、`--test-reporter=spec` 和 `--no-experimental-strip-types`；
+`NODE_OPTIONS` 只允许空值或单个 `--no-experimental-strip-types`，其他选项失败关闭。
 要跑子集就点名文件，不要拿它的数字当整个套件。
 
 | 文件 | 用例数 | 覆盖的检查 | 负例来源 |
@@ -69,9 +73,9 @@ done
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
-| `scripts/docs-commands.test.mjs` | 28 | 文档 bash 围栏语法、粘贴规则、真实 Git HEAD/索引恢复、Node 过滤入口、Nix/HM 失败路径、Restic 本次 summary 与非零退出、知识库 schema/列/FTS 与三处包 pin 闸门、配置备份名冲突与原子替换、向量路径规范化 | review-3：引号/分片零用例、坏表、对象与裸包 pin、备份名冲突、exit 3 带 summary、cd 失败、索引实验版、HM 切代失败、文档声明与步骤引用 |
+| `scripts/docs-commands.test.mjs` | 30 | 文档 bash 围栏语法、粘贴规则、真实 Git HEAD/索引恢复、Node 过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS 与三处包 pin 闸门、配置备份名冲突与原子替换、向量路径规范化及硬链接拒绝 | review-3 原负例；熔断复审：tag/help/version 零用例、缺成功 ID、未来旧快照、FTS 触发器/关联/索引损坏、硬链接与路径示例 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
-| **合计** | **145** | | |
+| **合计** | **147** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -188,7 +192,8 @@ if ! ~/.pi/agent/scripts/backup-restic.sh --ready; then
   exit 1
 fi
 # 取本次 backup 的 summary，不能重新查询“最新”：旧快照的时间可能偏到未来。
-SNAP=$(restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade --json | python3 -c '
+unset SNAP
+BACKUP_SNAP=$(restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade --json | python3 -c '
 import json, sys
 
 ids = [row.get("snapshot_id") for row in map(json.loads, filter(None, map(str.strip, sys.stdin)))
@@ -198,10 +203,12 @@ print(ids[0])')
 # backup 退出 3（源文件读取不全）仍可能生成不完整快照和 summary；pipefail 使赋值失败并停止。
 # 退出 11 表示仓库被锁，同样停止；不能只靠“出现 summary”判定成功。
 # 空 ID 会让后面的 restore 用错快照（python 已经 assert 过，这里再防一次变量为空）
-: "${SNAP:?没有选中快照：先确认 backup 真的落了盘}"
-restic -r "$REPO" snapshots "$SNAP" | grep -F 'pre-upgrade'
-restic -r "$REPO" snapshots "$SNAP" | grep -F '/home/xy/.pi/agent'
-restic -r "$REPO" snapshots "$SNAP" | grep -F "$(hostname)"
+: "${BACKUP_SNAP:?没有拿到本次完整备份的 ID}"
+restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F 'pre-upgrade'
+restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F '/home/xy/.pi/agent'
+restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$(hostname)"
+SNAP=$BACKUP_SNAP
+: "${SNAP:?没有完成本次备份}"
 echo "$SNAP"
 ```
 
@@ -212,8 +219,9 @@ echo "$SNAP"
 （本地临时仓库，两个不同路径各备份一次）：`restic snapshots --latest 1 --json` 返回两
 条，`--group-by host,paths` 则把两组分开打印成 `snapshots for (host [nixos], paths
 [...])`（带 `--json` 时是 `[{group_key, snapshots:[…]}]`，不是快照数组）。
-所以恢复历史备份时，在**筛选后的快照集合**里按 `time` 取，或者先列出 ID 人工核对。
-创建备份时始终用本次 `backup --json` 的 `summary.snapshot_id`，不按时间重新查询。
+创建备份及紧接着的回滚始终用本次成功 `backup --json` 的 `summary.snapshot_id`，不按时间重新查询。
+下方回滚块要求 `$SNAP` 已存在；换 shell 时只能填入此前整块退出 0 后记录的成功 ID。
+未来时间的旧快照与 exit 3 留下的不完整快照都不能凭“同标签最新”充当本次回滚点。
 
 **日常备份不含 Magic Context 回滚所需的两处**：`scripts/backup-restic.sh` 用 `--exclude="$HOME/.pi/agent/vendor"` 把 MC 包本体（含 `pi-magic-context`）排除了，`~/.config/cortexkit` 也不在它列举的备份路径里（只备份了 `.config/{niri,clavis,magpie,fish,kitty,fcitx5,herdr}`）。因此 MC 的回滚是两段：`magic-context-storage/` 从 Restic 恢复；包版本与配置靠 git（`extensions/`、`magic-context-config/cortexkit/magic-context.jsonc`、`settings.json` 的 `packages` 条目）或升级前的手工快照。升级前把线上配置同步回仓库副本，这样 git 里才有可回滚的那份：
 
@@ -237,28 +245,20 @@ git -C ~/.pi/agent status        # 两处副本一致后再升级（上一行成
 ```bash
 set -euo pipefail                      # 任何一步失败就停，下面的替换不会带着半成品执行
 REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；交互 shell 里没有 $RESTIC_REPOSITORY
-# 选 ID：按标签筛出候选，再要求 **host 是本机** 且路径集合**完全等于这次备份的那一对**，
-#    取 time 最新的一条。host 不能省：同一对路径、同一标签被别的机器备过时，只按路径+标签筛
-#    会选中外机那条更新的快照（本机临时仓库实测：`--host other-machine` 再备一次 → `foreign`）。
-#    不靠 `--latest 1`：它按 host+paths 分组，同一对路径被别的机器备份过就会给两条（实测 2 条）；
-#    也不加 `--group-by`：0.18.1 带它时 `--json` 输出的是 [{group_key, snapshots:[…]}] 分组结构。
-#    time 是带时区的 RFC3339，按**时刻**排，不按字符串：`17:00:00+09:00` 在字符串序上排在
-#    `16:00:00Z` 后面，实际却早 8 小时（17:00+09:00 = 08:00Z），旧写法会选中更旧的数据。
-SNAP=$(restic -r "$REPO" snapshots --tag pre-upgrade --json | python3 -c '
+# 保留备份块已经确认的本次 ID。缺失时中止；不能重新挑一个时间更晚的旧快照。
+: "${SNAP:?先执行备份块；换 shell 时填入该块退出 0 后保存的成功 ID}"
+restic -r "$REPO" snapshots "$SNAP" --json | python3 -c '
 import json, sys
-from datetime import datetime, timezone
-
-host, want = sys.argv[1], sorted(sys.argv[2:])
-
-def at(row):
-    return datetime.fromisoformat(row["time"].replace("Z", "+00:00")).astimezone(timezone.utc)
-
-rows = [row for row in json.load(sys.stdin)
-        if row["hostname"] == host and sorted(row["paths"]) == want]
-rows.sort(key=at)
-assert rows, "no snapshot with exactly " + str(want) + " from host " + host
-print(rows[-1]["short_id"])' "$(hostname)" /home/xy/.pi/agent /home/xy/.config/cortexkit)
-: "${SNAP:?没有选中快照：先确认 backup 真的落了盘}"
+host, tag, selected, *paths = sys.argv[1:]
+want = sorted(paths)
+rows = json.load(sys.stdin)
+assert len(rows) == 1, "本次成功 ID 必须唯一"
+row = rows[0]
+assert row["id"].startswith(selected), "快照 ID 不符"
+assert row["hostname"] == host and sorted(row["paths"]) == want, "快照 host/paths 不符"
+assert tag in row.get("tags", []), "快照标签不符"
+print(row["id"])' "$(hostname)" pre-upgrade "$SNAP" /home/xy/.pi/agent /home/xy/.config/cortexkit
+: "${SNAP:?没有本次成功 ID}"
 echo "$SNAP"
 # 复核这条快照自己的 tags、paths 与 host（不是根据分组名猜的；0.18.1 里查单条是 snapshots ID，
 # 没有 `snapshot` 这个子命令，输出带 Host 列）

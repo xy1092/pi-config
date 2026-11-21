@@ -32,6 +32,14 @@
 - 变更：`docs/pi-upgrade.md` 的发现规则段落补上扩展名集合（`js/cjs/mjs/ts/mts/cts`，`.jsx/.tsx` 不在）与“入口拒绝过滤参数”，用例表按本轮 `node scripts/pi-doc-numbers.mjs` 重排（`pi-doctor` 62、`docs-commands` 20、`pi-doc-numbers` 17，合计 **137**）。
 - 数字（`node scripts/pi-doc-numbers.mjs`，本轮最终运行）：doctor default 28 项（24 PASS / 4 WARN / 0 FAIL，退出 0）、core 22（19/3/0）、memory 5（4/1/0）、magpie 1（1/0/0）；测试 8 个文件 **137/137**（`pi-doctor` 62、`docs-commands` 20、`pi-doc-numbers` 17、`pi-approval` 19、`resident-memory` 8、`compact-tools-config` 4、`magic-context-home` 4、`magic-context-overflow` 3）；`bash -n` 围栏：`docs/pi-upgrade.md` 22/22、`docs/pi-knowledge-validation.md` 5/5、`docs/mc-experiment-design.md` 1/1、`docs/*.md` + `AGENTS.md` 共 44 块全过；`== discovery` 8/8。
 
+## 2026-11-21 - 熔断复审文档修复：完整双路径快照、保留成功 ID、FTS 真校验与硬链接截断保护
+
+- 知识库升级步骤复用前置的完整双路径备份块：`pipefail` 检查 backup 退出码，核对后才发布 SNAP；两份回滚块只用保存的成功 ID，并核对唯一 ID、host、tag、精确路径集合，缺 ID 立即停止，不再按时间重新挑选。负例覆盖带 summary 的 exit 3、exit 11、缺 ID、错 ID/host/tag/paths、未来时间旧快照。
+- 真 Restic 0.18.1（每个夹具先 init，位于 `~/tmp/akis-pi-review/exp-*`）：修前读取失败 exit 3 仍留下同标签 `54a631d2`，真实 restore 缺向量；未来旧 `38dfe5af` 抢走本次 `d5cc00f5`。修后实际知识库备份块读取失败 exit 3，成功 ID 未发布、restore 目录数 0；实际通用备份/回滚围栏保持本次 `c8c5c3f8` 并成功 restore（`ID_PRESERVED=yes`）。真实独占锁时 backup exit 11、无 summary。真实时区快照 `09:15+09:00` 与 `03:45Z` 按时刻排序选中后者 `97cf3f75`；回滚现在不靠时间挑 ID。
+- FTS 修前缺同步触发器或独立 FTS 表都退出 0、mv=3；修后相同输入退出 1、mv=0。闸门校验 FTS 外部内容关联，在内存副本执行 FTS integrity-check（含外部内容）及 INSERT/UPDATE/DELETE 已知词探针；负例还覆盖伪同步触发器与已有内容未入索引。真实双路径还原出的正常 schema 通过闸门。
+- 截断修前硬链接让隔离目录外文件由 8 变 4 字节；修后对实际打开的 fd 检查普通文件及 nlink=1，拒绝时 exit 1、外部仍为 8 字节，合法隔离文件照常截断。路径例改为 `$HOME/tmp/kb-probe-x/../../.pi/knowledge`：case 实跑 MATCH；原 `/tmp/...` 实跑 NO_MATCH，规范化后仍拒绝遍历与出界符号链接。
+- `node scripts/pi-doc-numbers.mjs` 实跑：147/147，分项 62/4/8/4/3/19/30/17，discovery 8/8；doctor default/core/memory/magpie 分别 24/4/0、19/3/0、4/1/0、1/0/0，全部退出 0。独立 pgrep 为 0。实验与修前/后日志不提交；未执行生产还原、升级、服务重启或 Nix/HM 激活。
+
 ## 2026-11-21 - 熔断复审代码修复：验收参数白名单、编码空白凭据、安全整数范围
 
 - 修前独立 CLI：`--experimental-test-tag-filter=independent-tag-matches-nothing` 报文件级 `tests 8 / pass 8`、退出 0；`--help` 与 `--version` 也退出 0。修后全部在启动测试前退出 2；入口只允许已核实的 reporter 与 TS 开关，其余参数及 NODE_OPTIONS 失败关闭，负例含引号、拼接引号、分片与短参数。
