@@ -1,12 +1,20 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-sol-4：集中升级闸门与回滚资产验证
+
+- 两份文档的备份/快照、配置替换、Git 回滚、归档与隔离向量截断统一调用 `scripts/pi-upgrade-gates.py`。备份固定必需文件成员、SHA256 与权限，在新目录实际还原并复核数据库/schema/FTS/向量/配置 pin 后才公布本次 ID；预检后资产缺失或变化立即拒绝。
+- 配置恢复拒绝目录和符号链接目标，同目录暂存与原子替换保留更严格权限；知识库回滚先预检目标，交换库或暂存配置失败时恢复旧库。Git 使用指定仓库 cwd、验证根目录并清除继承的定位变量；归档支持已有 `.bak` 的重复执行，冲突或悬空链接均拒绝覆盖。
+- 撤回下方把测试数字归于接线前 `ded2042` 的记载。本轮验证以两份文档已接线且 Git 负例已隔离的提交 `1e30759` 为依据；代码、文档接线和本条证据分别追加提交，不改历史。既有 `backups/`、生产配置与服务均未改动。
+- `TMPDIR=$HOME/tmp timeout 600 bash scripts/run-tests.sh`、`TMPDIR=$HOME/tmp timeout 600 node --test`、`TMPDIR=$HOME/tmp timeout 600 node scripts/pi-doc-numbers.mjs` 均退出 0：167 tests / 167 pass / 0 fail；分项 62/4/8/4/3/19/34/17/16，discovery 与裸 Node 均为 9 个文件。真 Restic 每个夹具先 init，临时目录均在 `~/tmp`。日志：`~/tmp/pi-upgrade-current-{runner,bare,numbers}.log`，退出码：`~/tmp/pi-upgrade-current-status.json`。
+- doctor 四模式由 `timeout 30 node scripts/pi-doctor.mjs [--modules core|memory|magpie]` 实跑，default/core/memory/magpie 分别为 24 PASS / 4 WARN / 0 FAIL、19/3/0、4/1/0、1/0/0，全部退出 0。WARN 为角色 thinking 无效、空常驻记忆及可选 rtk/MCP 缺失。两份文档的 Bash 围栏由 `timeout 10 bash -n` 检查，分别 23 与 6 块、失败均为 0。生产 Restic 盘、Nix/HM 激活与在线 Pi 模型探针未运行。
+
 ## 2026-11-21 - review-sol-3 文档修复：扫描后缺向量、链接配置、MC 文件与体检失败
 
 - 知识库备份在公布 ID 前通过 `restic ls --json` 逐项核对预检向量；链接配置随快照额外捕获常规副本及 readlink/SHA256，回滚只读还原副本并以 `cp -aL` 暂存。通用备份/还原逐文件检查非空 MC 配置，体检存档失败与空报告立即非零退出，移除失效 `want` 引用。`~/tmp/akis-pi-review/exp-sol3/reproduce.mjs before/after` 用旧提交与当前源码、新初始化真 Restic 仓复现全部对照：向量 race 从退出 0 且“已落盘”变为退出 1 且 stdout 为空；配置从链接的 AFTER SNAPSHOT 变为常规文件的 snapshot；缺 MC 文件备份/还原从 0/0 变为 1/1；无效 NODE_OPTIONS 从 0 与空报告变为 9 且不打印报告。runner、裸 Node 与 numbers 均为 151/151，docs 定向 34/34；doctor 四模式分别 24/4/0、19/3/0、4/1/0、1/0/0，全部退出 0。实验产物不提交，生产备份盘与 Nix/HM 激活、在线模型探针仍未实跑。
 
 ## 2026-11-21 - review-sol-3 代码修复：快照成员与链接配置捕获闸门
 
-- 固定预检向量清单并核对 Restic 文件成员；配置 pin 拒绝符号链接，新增常规配置捕获、readlink 目标与 SHA256 记录、还原副本核对和捕获路径验证。扩展文档命令回归，覆盖扫描前丢向量、链接产物、捕获篡改、缺 MC 配置、doctor 失败与空报告；实验对照在 `~/tmp/akis-pi-review/exp-sol3/`。`TMPDIR=/home/xy/tmp timeout 600 bash scripts/run-tests.sh` 与裸 `node --test` 均为 151/151、退出 0；文档接线在后续独立提交。
+- 固定预检向量清单并核对 Restic 文件成员；配置 pin 拒绝符号链接，新增常规配置捕获、readlink 目标与 SHA256 记录、还原副本核对和捕获路径验证。扩展文档命令回归，覆盖扫描前丢向量、链接产物、捕获篡改、缺 MC 配置、doctor 失败与空报告；实验对照在 `~/tmp/akis-pi-review/exp-sol3/`。**更正**：撤回把 151/151 归于 `ded2042` 的记载；该提交尚未接入后续文档，独立复审定向运行未通过。文档接线后的 `8c54801` 与本轮修复提交分别验证，不把后续结果回填到接线前提交。
 
 ## 2026-11-21 - review-sol-2 收尾文档：完整路径核对前不输出候选 ID
 
