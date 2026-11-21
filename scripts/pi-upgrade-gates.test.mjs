@@ -161,9 +161,12 @@ test('git-rollback confines restore and revert to the specified repository and a
   git('init', '-q'); git('config', 'user.name', 'fixture'); git('config', 'user.email', 'fixture@example.invalid');
   write(path.join(repo, 'file'), 'first'); git('add', 'file'); git('commit', '-qm', 'first');
   write(path.join(repo, 'file'), 'dirty');
-  const rollback = (directory, action) => f.gate('git-rollback', '--repo', directory, '--action', action, '--selected', action === 'restore' ? 'file' : 'HEAD');
+  const rollback = (directory, action) => run('python3', [GATES, 'git-rollback', '--repo', directory,
+    '--action', action, '--selected', action === 'restore' ? 'file' : 'HEAD'], f.env, repo);
+  const originalHead = git('rev-parse', 'HEAD').stdout;
   for (const action of ['restore', 'revert']) {
     assert.notEqual(rollback(path.join(repo, 'missing'), action).status, 0);
+    assert.equal(git('rev-parse', 'HEAD').stdout, originalHead);
     assert.equal(fs.readFileSync(path.join(repo, 'file'), 'utf8'), 'dirty');
   }
   fs.mkdirSync(path.join(repo, 'sub')); assert.notEqual(rollback(path.join(repo, 'sub'), 'restore').status, 0);
