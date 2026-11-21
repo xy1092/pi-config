@@ -1,5 +1,14 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-sol-2 代码修复：零用例拒绝、URL 保真、semver 一致与升级闸门
+
+- 按复审原文逐项复现；修前/后日志和可复跑实验脚本在 `~/tmp/akis-pi-review/exp-sol2/`，不提交实验产物。
+- runner 拒绝非空 `NODE_TEST_CONTEXT`，并要求实际输出非零用例汇总；`1` / `child-v8` 修前退出 0 且跳过所有文件，修后启动前退出 2。空输出与 tests=0 的记录桩均失败关闭。
+- C4 仅在 URL 路径上检查解码后的凭据，合法 `/中文%20档案/@team` 修前整条丢弃，修后保留规范化路径；编码凭据与畸形百分号负例仍通过。
+- C6 按已装 semver 的 range parser 先剥离 build metadata，再校验比较器版本；超长 metadata 的范围修前两分支 PASS/FAIL，修后逐例一致，安装版本自身仍受长度限制，整数溢出仍 FAIL。
+- 新增只读 `pi-upgrade-gates.py`，以显式分支代替可被优化移除的 Python assert，统一 summary、快照 ID/host/tag/精确路径、旧版本包 pin、SQLite/FTS、向量头与长度检查；文档接线在下一提交。
+- `TMPDIR=/home/xy/tmp timeout 180 bash scripts/run-tests.sh`：150/150；`node scripts/pi-doc-numbers.mjs` 分项 62/4/8/4/3/19/33/17，discovery 8/8，doctor 四模式均无 FAIL。回归覆盖渲染后的 Bash、优化 Python、缺向量与报告存档。
+
 ## 2026-11-21 - review-3 文档修复：回滚前置闸门、本次快照 ID、Restic 退出码、MC/HM 失败路径与引用
 
 - 按复审原文逐项复现后修复；原文命令计数实际为 15 条 BLOCKER + 1 NIT（原文标题声称 16 + 1）。逐项修前/修后记录、真实 Restic 与 Node 输出在 `~/tmp/akis-pi-review/exp-review3/`，实验产物不提交。

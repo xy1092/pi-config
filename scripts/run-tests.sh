@@ -52,6 +52,12 @@ for option in "$@"; do
   esac
 done
 
+# Node uses this private variable to identify child test workers; inheriting it skips run().
+if [ -n "${NODE_TEST_CONTEXT:-}" ]; then
+  echo 'run-tests: NODE_TEST_CONTEXT hides test cases; refusing to run.' >&2
+  exit 2
+fi
+
 mapfile -t files < <(git ls-files -- '*.test.mjs' | sort)
 if [ "${#files[@]}" -eq 0 ]; then
   echo "run-tests: git ls-files found no *.test.mjs; nothing to run" >&2
@@ -60,4 +66,12 @@ fi
 
 echo "run-tests: ${#files[@]} tracked test file(s)"
 printf '  %s\n' "${files[@]}"
-exec node --test "$@" "${files[@]}"
+mkdir -p "$HOME/tmp"
+log=$(mktemp "$HOME/tmp/pi-tests.XXXXXX")
+trap 'rm -f "$log"' EXIT
+node --test "$@" "${files[@]}" | tee "$log"
+# Both supported reporters print the executed case count. No summary (or zero) fails closed.
+if ! grep -Eq '^(#|ℹ) tests [1-9][0-9]*$' "$log"; then
+  echo 'run-tests: no nonzero test summary; refusing a zero-case green run.' >&2
+  exit 1
+fi

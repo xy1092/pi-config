@@ -467,9 +467,9 @@ function redactUrl(value) {
   // one is not worth keeping, so the whole path becomes a placeholder.
   if (hidesUserinfo(url.pathname)) url.pathname = '/<redacted>';
   const shown = scrubUserinfo(url.toString());
-  // Last resort: a printed URL whose decoded form still contains userinfo is withheld whole.
-  // A false positive costs one diagnostic line; a false negative puts a password in --json.
-  if (hidesUserinfo(shown)) return REDACTED_URL;
+  // Inspect the path, not the absolute URL: the scheme's colon plus a harmless @team
+  // segment would otherwise look like user:password@ after decoding a Chinese path.
+  if (hidesUserinfo(new URL(shown).pathname)) return REDACTED_URL;
   return shown;
 }
 
@@ -537,6 +537,10 @@ function parseVersionParts(value) {
   return { core, pre: match[4] };
 }
 
+// semver/classes/range.js strips build metadata before constructing comparators. Its
+// MAX_LENGTH applies to installed versions and comparator versions after this stripping.
+const stripRangeBuild = (value) => value.replace(/\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/g, '');
+
 function rangeUpperBound(start, kind) {
   if (kind === '~') return [start[0], start[1] + 1, 0];
   if (start[0] > 0) return [start[0] + 1, 0, 0];
@@ -599,7 +603,7 @@ function comparePrerelease(a, b) {
  * Syntax is a separate question, answered by `rangeSyntaxProblem` below.
  */
 function satisfiesRange(version, range, semver) {
-  const spec = String(range === undefined || range === null ? '' : range).trim();
+  let spec = String(range === undefined || range === null ? '' : range).trim();
   if (semver && spec !== '' && semver.validRange(spec) !== null) {
     const installed = String(version === undefined || version === null ? '' : version).trim();
     if (semver.valid(installed) === null) {
@@ -608,6 +612,7 @@ function satisfiesRange(version, range, semver) {
     const ok = semver.satisfies(installed, spec);
     return { checked: true, ok, why: ok ? '' : 'not in ' + spec + ' (semver.satisfies is false)' };
   }
+  spec = stripRangeBuild(spec);
   const installedParts = parseVersionParts(version);
   if (!installedParts) {
     // Same wording as the semver branch above: the fallback has to reach the same verdict for
@@ -743,7 +748,7 @@ function rangeSyntaxProblem(range, semver) {
   // No semver package: accept exactly the four forms satisfiesRange can compare, and call
   // anything else invalid rather than "unverified" (that is how the bug above got through).
   // The version part is the full semver grammar, so `^0.49.12-rc.1+build` is valid here too.
-  const parts = parseVersionParts(spec.replace(/^(?:\^|~|>=)\s*/, ''));
+  const parts = parseVersionParts(stripRangeBuild(spec).replace(/^(?:\^|~|>=)\s*/, ''));
   if (parts) {
     // semver expands ^ and ~ into an exclusive upper comparator. That generated version
     // must be valid too: ^MAX_SAFE_INTEGER.0.0 overflows even with a valid lower bound.

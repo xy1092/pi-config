@@ -1155,12 +1155,15 @@ test('C4: a malformed percent escape does not disarm the path redaction', (t) =>
 
   // Control: a path with no credential shape is still printed, so the placeholder is not the
   // answer to everything.
-  config.providers.magpie.baseUrl = 'http://127.0.0.1:3425/v1/%E4%B8%AD';
-  fs.writeFileSync(models, JSON.stringify(config, null, 2));
-  const control = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
-  const shown = providerEntry(control);
-  assert.equal(shown.status, 'PASS');
-  assert.match(shown.detail, /^http:\/\/127\.0\.0\.1:3425\/v1\//, 'a plain encoded path is kept: ' + shown.detail);
+  for (const pathname of ['/v1/%E4%B8%AD', '/中文%20档案/@team', '/space%20here/@team']) {
+    config.providers.magpie.baseUrl = 'http://127.0.0.1:3425' + pathname;
+    fs.writeFileSync(models, JSON.stringify(config, null, 2));
+    const control = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+    const shown = providerEntry(control);
+    assert.equal(shown.status, 'PASS');
+    assert.equal(control.status, 0);
+    assert.ok(shown.detail.startsWith(new URL(config.providers.magpie.baseUrl).href + ','), shown.detail);
+  }
 });
 
 test('C9 protocol: a non-http magpie baseUrl fails instead of passing on its hostname', (t) => {
@@ -1308,6 +1311,12 @@ test('C6: without semver the version grammar is npm\'s, leading zeros and build 
     ['0.49.12-rc.1', '^0.49.12-rc.1+build', 'PASS'],
     ['0.49.12-rc.4', '^0.49.12-rc.1+build', 'PASS'],
     ['0.49.12-rc.0', '^0.49.12-rc.1+build', 'FAIL'],
+    ...['', '>=', '^', '~'].flatMap((operator) => [
+      ['1.2.3', operator + '1.2.3+' + 'v'.repeat(270), 'PASS'],
+      ['1.2.2', operator + '1.2.3+' + 'v'.repeat(270), 'FAIL'],
+      ['1.2.3', operator + '9007199254740992.0.0+' + 'v'.repeat(270), 'FAIL'],
+      ['1.2.3+' + 'v'.repeat(270), operator + '1.2.3', 'FAIL'],
+    ]),
   ];
   // The installed semver answers first; the fallback has to agree with it case by case.
   const withSemver = cases.map(([installed, range]) => statusFor(installed, range));
@@ -1318,6 +1327,9 @@ test('C6: without semver the version grammar is npm\'s, leading zeros and build 
     const fallback = statusFor(installed, range);
     assert.equal(fallback.status, expected,
       'without semver: ' + installed + ' vs ' + range + ' -> ' + fallback.detail);
+    assert.equal(withSemver[index].exit, expected === 'PASS' ? 0 : 1, withSemver[index].detail);
+    assert.equal(fallback.status, withSemver[index].status, 'semver/fallback must agree for every case');
+    assert.equal(fallback.exit, withSemver[index].exit, 'semver/fallback exit must agree');
     assert.equal(fallback.exit, expected === 'PASS' ? 0 : 1, fallback.detail);
   });
 
