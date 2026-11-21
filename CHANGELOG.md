@@ -1,5 +1,10 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-sol-2 收尾文档：完整路径核对前不输出候选 ID
+
+- 两份备份块将冗余的 `snapshots | grep` 输出重定向到 `/dev/null`；候选快照必须先通过全部 JSON 闸门，才发布成功 ID。本轮追加收尾提交，不改既有历史。
+- `TMPDIR=/home/xy/tmp timeout 180 node /home/xy/tmp/akis-pi-review/exp-sol2/reproduce.mjs after`：新初始化真 Restic 夹具中，源目录通过预检后在实际 backup 前消失，Restic 输出 `does not exist, skipping` 并留下 1 个单路径快照；整块退出 1、stdout 为 0 字节，错误为 `快照 host/paths 不符`，未输出候选 ID。
+
 ## 2026-11-21 - review-sol-2 收尾代码：限制 discovery 探针并发
 
 - discovery oracle 显式限制 Node 并发，避免多套验证重叠时耗尽线程；允许已观测的探针退出码 0/7，但仍以完整发现集合为闸门，并显式拒绝 pthread/resource 错误。此容忍仅限 discovery 探针，验收 runner 的零用例拒绝不变。

@@ -79,10 +79,10 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    BACKUP_SNAP=$(restic -r "$REPO" backup "$KB" "$SETTINGS" --tag "$TAG" --json | python3 "$GATES" summary)
    : "${BACKUP_SNAP:?没有拿到本次备份的快照 ID}"
    # 后置核对成功后才公布 SNAP；回滚只使用这次成功备份的 ID，不重新选择最新快照。
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$TAG"
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$HOST"
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$KB"
-   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$SETTINGS"
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$TAG" >/dev/null
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$HOST" >/dev/null
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$KB" >/dev/null
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$SETTINGS" >/dev/null
    restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$HOST" "$TAG" "$BACKUP_SNAP" "$KB" "$SETTINGS" >/dev/null
    SNAP=$BACKUP_SNAP
    : "${SNAP:?没有完成双路径备份}"

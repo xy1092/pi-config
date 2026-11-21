@@ -207,9 +207,9 @@ BACKUP_SNAP=$(restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre
 # 退出 11 表示仓库被锁，同样停止；不能只靠“出现 summary”判定成功。
 # 空 ID 会让后面的 restore 用错快照（Python 已显式拒绝，这里再防一次变量为空）
 : "${BACKUP_SNAP:?没有拿到本次完整备份的 ID}"
-restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F 'pre-upgrade'
-restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F '/home/xy/.pi/agent'
-restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$(hostname)"
+restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F 'pre-upgrade' >/dev/null
+restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F '/home/xy/.pi/agent' >/dev/null
+restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$(hostname)" >/dev/null
 restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$(hostname)" pre-upgrade "$BACKUP_SNAP" "$HOME/.pi/agent" "$HOME/.config/cortexkit" >/dev/null
 SNAP=$BACKUP_SNAP
 : "${SNAP:?没有完成本次备份}"
