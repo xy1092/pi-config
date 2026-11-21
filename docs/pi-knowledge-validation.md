@@ -69,6 +69,8 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    以下命令从仓库根目录 `~/.pi/agent` 执行。只有完整验证成功后才输出 ID。
    `backup` 固定预检的 knowledge.db、每个向量与配置的 SHA256/模式，按本次 summary ID
    在 `~/tmp` 全新目录实际还原，复核 host/tag/精确路径与全部文件成员，再重跑 SQLite/schema/FTS/向量/版本闸门。
+   SQLite 先用 backup API 复制含已提交 WAL 的一致性副本，再在副本检查 schema；不能取得副本就失败并要求先停 Pi。
+   数据库及现存 WAL/SHM 都列入文件校验；不再使用会忽略 WAL 的 `immutable=1`。
    预检后文件被删除、向量被截断或内容变化、常规配置被替换为链接，都不会发布成功 ID。
    所有 Pi 进程必须已退出，防止备份期间 SQLite/WAL 与向量并发变化。
    链接配置捕获到私有 `~/tmp/knowledge-settings.*` 的常规文件，manifest 记录原始路径、
@@ -163,15 +165,16 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
 
    ```bash
    unset PI_KNOWLEDGE_DIR OMP_KNOWLEDGE_DIR PI_CODING_AGENT_DIR OMP_CODING_AGENT_DIR
-   # 用已装包的实际解析函数确认即将打开生产库；环境残留导致偏离时停止。
-   cd ~/.pi/agent
-   RESOLVED=$(node --input-type=module -e 'import { getDefaultKnowledgeDir } from "./npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js"; console.log(getDefaultKnowledgeDir())')
-   test "$RESOLVED" = "$HOME/.pi/knowledge" || { echo "知识库目录不符：$RESOLVED" >&2; exit 1; }
+   python3 scripts/pi-upgrade-gates.py knowledge-production
    ```
 
 6. 对 3 个真实项目各跑一次 `knowledge_search`，与前置步骤 3 的已知答案对照表比对文件名与行号
 
 ## 回滚
+
+先退出升级后启动的全部 Pi 会话与索引进程，再运行下面的命令。
+闸门在替换前以 `BEGIN EXCLUSIVE` 检测现用库写锁，并持有该事务直到交换完成；
+被占用时失败且不更换目录。WAL 模式的独占事务不能检测空闲连接，退出 Pi 是必要前提。
 
 ```bash
 python3 scripts/pi-upgrade-gates.py restore-knowledge --repo /run/media/xy/shandisk/restic-nixos --id "${SNAP:?先保存完整备份闸门成功公布的 ID}"
@@ -180,11 +183,20 @@ python3 scripts/pi-upgrade-gates.py restore-knowledge --repo /run/media/xy/shand
 `restore-knowledge` 在任何生产目录移动前核对同一 ID 的 host/tag/精确路径、文件成员、
 SQLite/schema/FTS/向量与配置版本；配置目标若是目录或符号链接立即拒绝。
 配置通过 `restore-config` 同目录暂存、校验与 `os.replace`，模式取快照与现有文件权限的交集，
-不会把 0600 扩成 0644。失败时把新库留作诊断并搬回旧库；配置始终是完整文件。
+不会把 0600 扩成 0644；目标或父目录带 ACL 则失败，工具不保留 ACL。
+替换前同步旧配置副本与 `~/.pi/knowledge-restore.json` 事务日志，再交换库与配置；
+提交或回退期间推迟 SIGINT/SIGTERM，普通异常同时恢复两者。SIGKILL 后日志保留，
+再次运行同一命令先按日志恢复两者并非零退出，确认现场后再单独重试回滚。
+日志未清除前禁止启动 Pi；恢复日志失败时保留现场并按下段人工恢复。
 旧库与旧配置保留在输出的唯一 `.pre-restore.*` 路径，验收搜索与 Pi 启动通过后再清理。
 链接配置必须有同快照捕获副本，核对原始链接目标、SHA256 与模式后读取常规副本；
 现用配置若为链接，需要先由操作者明确处理为常规文件，再执行回滚。
 `$SNAP` 只填完整备份闸门成功公布的 ID；所有临时还原与捕获目录均在 `~/tmp`，由脚本清理。
+
+人工恢复仅在自动日志恢复失败时进行：先保持 Pi 退出，读取日志的 `suffix` 和 `settings_existed`。
+将现用 `knowledge/` 留作诊断，再把同后缀 `knowledge.pre-restore.*` 移回；
+同后缀 `settings.json.pre-restore.*` 恢复到普通配置路径（原配置不存在则移除本次配置）。
+确认库与配置都属于升级后的同一版本后，才移除日志并重试；不要只恢复其中一个。
 
 ## 闸门
 

@@ -8,17 +8,13 @@
 set -euo pipefail
 cd ~/.pi/agent
 node scripts/pi-doctor.mjs                                     # 人读
-mkdir -p "$HOME/tmp"
-REPORT=$(mktemp "$HOME/tmp/doctor-$(date +%Y%m%dT%H%M%S)-XXXXXX.json")
-node scripts/pi-doctor.mjs --json > "$REPORT" || exit "$?"     # 每次独立存档，保留升级前后报告
-test -s "$REPORT" || { echo "体检存档为空：$REPORT" >&2; exit 1; }
-printf '体检报告：%s\n' "$REPORT"
+python3 scripts/pi-upgrade-gates.py doctor-report
 node scripts/pi-doctor.mjs --modules core | tail -1             # 分组复核
 node scripts/pi-doctor.mjs --modules memory | tail -1
 ```
 
-`pi-doctor` 只读：存档块开启 `set -euo pipefail`，Node 失败或报告为空都会立即非零退出，
-只有成功生成非空报告才打印存档位置。它不安装、不下载、不写配置，也**不调用 `pi list`**（Pi 1.5.2 上该命令会按 `settings.json` 补装缺失包，属于写操作）。包状态直接读 `npm/node_modules/<pkg>/package.json`。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
+`pi-doctor` 只读：`doctor-report` 每次在 `~/tmp` 创建独立的 0600 报告文件，Node 失败、报告为空或 JSON 无效都非零退出，
+只有成功生成报告才打印存档位置。它不安装、不下载、不写配置，也**不调用 `pi list`**（Pi 1.5.2 上该命令会按 `settings.json` 补装缺失包，属于写操作）。包状态直接读 `npm/node_modules/<pkg>/package.json`。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
 
 ## 验收：一次跑完全部负例
 
@@ -49,6 +45,9 @@ chunk，裸跑会以 `ERR_MODULE_NOT_FOUND` 退出 1；另一个归档测试能�
 python3 scripts/pi-upgrade-gates.py archive-check "$HOME/.pi/agent/backups/pi-baseline-20261113-143834" scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs
 ```
 
+归档闸门先对所有原名与 `.bak` 做完整预检；任一冲突都在改名前失败。
+执行期间普通异常会撤销已做的重命名，SIGINT/SIGTERM 延后到整批完成；重复执行直接核对已有 `.bak`。
+
 现在裸 `node --test` 与 `run-tests.sh` 跑的是同一批文件、同一份总数；`node scripts/pi-doc-numbers.mjs`
 的 `== discovery` 一节按 Node 自己的发现规则把这件事变成一条闸门：出现多余文件、
 或清单里的文件不在这些规则里，脚本就退出 1，而不是只在报告里列一行。规则是 Node v24.21.0
@@ -60,7 +59,9 @@ python3 scripts/pi-upgrade-gates.py archive-check "$HOME/.pi/agent/backups/pi-ba
 
 **跑测试的唯一入口是 `bash scripts/run-tests.sh`，它会拒绝会隐藏用例的过滤参数**：
 `NODE_OPTIONS=--test-name-pattern=…`（匹配不到任何用例时 Node 把**文件**当一条通过用例，
-于是打印 `8/8` 并退出 0）、`--test-only`（没有 `only` 标记时就什么都不跑）、
+于是打印 `9 tests / 9 pass / 0 fail` 并退出 0）；本例数字来自
+`NODE_OPTIONS=--test-name-pattern=THIS_NEVER_MATCHES_INDEPENDENT_REVIEW node --test` 的当前实跑。
+`--test-only`（没有 `only` 标记时就什么都不跑）、
 `--test-skip-pattern`、`--test-shard` 与 `--experimental-test-tag-filter` 都会被拒（退出 2），
 含 `NODE_OPTIONS` 的引号和拼接引号形式；`--help` / `--version` 等提前退出模式也会被拒。
 入口只接受 `--test-reporter=tap`、`--test-reporter=spec` 和 `--no-experimental-strip-types`；
@@ -80,8 +81,8 @@ worker 的标记，继承它会打印 `skipping running files` 并退出 0。最
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
 | `scripts/docs-commands.test.mjs` | 34 | 文档源码及渲染后的 Bash 语法、粘贴规则、真实 Git HEAD/索引恢复、Node 环境与过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS/向量与三处包 pin 闸门、配置原子替换、向量隔离、报告独立存档与生产目录清理 | review-3 原负例；review-sol-2：NODE_TEST_CONTEXT、零汇总、PYTHONOPTIMIZE、部分路径、缺失/短读/错配向量、同秒报告与隔离变量遗留；review-sol-3：快照向量成员、链接配置捕获与篡改、缺 MC 文件和报告生成失败 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
-| `scripts/pi-upgrade-gates.test.mjs` | 16 | 集中快照/配置/Git/归档闸门，真 Restic 每次先 init，固定成员/SHA256/模式、链接捕获、事务故障注入与隔离截断 | review-sol-4 的备份/还原/Git/归档负例 |
-| **合计** | **167** | | |
+| `scripts/pi-upgrade-gates.test.mjs` | 22 | 集中快照/配置/Git/归档闸门，真 Restic 每次先 init，固定成员/SHA256/模式、链接捕获与隔离截断 | review-sol-5：已提交 WAL、MC 状态/零字节成员、无知识库 pin 的通用配置、access/default ACL、rollback/WAL 写锁、真实 SIGINT/SIGKILL 与日志恢复、后置归档冲突 |
+| **合计** | **173** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -194,6 +195,9 @@ echo "$SNAP"
 
 备份前要求两处源目录及 `magic-context-storage/` 都存在，`AGENTS.md`、`settings.json`、
 `magic-context.jsonc` 都是非空常规文件；文件和父目录均拒绝符号链接。
+MC 存储至少有非空常规状态库 `context.db` 或 `state.sqlite`。整个存储目录的文件递归列入清单，
+包含零字节成员；每项固定相对路径、大小、SHA256 与模式，备份还原后缺项、多项或变化均失败。
+通用配置只校验 JSON 对象、`packages` 列表且不含被否决的 `defaultProjectTrust`，允许 `{"packages":[]}`。
 共享 `backup` 闸门固定预检文件成员、SHA256 与模式，完成本次备份后按唯一 ID 在 `~/tmp` 全新目录还原，
 再检查 host/tag/精确路径与全部资产。任何缺失、类型变更、内容或模式变化都不会发布 `$SNAP`。
 Restic 非零退出（包括带 summary 的 3）直接失败，闸门在 `PYTHONOPTIMIZE=1` 下仍有效。
@@ -210,19 +214,11 @@ Restic 非零退出（包括带 summary 的 3）直接失败，闸门在 `PYTHON
 **日常备份不含 Magic Context 回滚所需的两处**：`scripts/backup-restic.sh` 用 `--exclude="$HOME/.pi/agent/vendor"` 把 MC 包本体（含 `pi-magic-context`）排除了，`~/.config/cortexkit` 也不在它列举的备份路径里（只备份了 `.config/{niri,clavis,magpie,fish,kitty,fcitx5,herdr}`）。因此 MC 的回滚是两段：`magic-context-storage/` 从 Restic 恢复；包版本与配置靠 git（`extensions/`、`magic-context-config/cortexkit/magic-context.jsonc`、`settings.json` 的 `packages` 条目）或升级前的手工快照。升级前把线上配置同步回仓库副本，这样 git 里才有可回滚的那份：
 
 ```bash
-set -euo pipefail                # `cp` 失败（返回 9）就停：旧版下一行 `git status` 成功，整块退出 0
-SRC=~/.config/cortexkit/magic-context.jsonc
-DST=~/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc
-# 本机这两处是**同一个文件**（`stat -L -c '%d:%i'` 两行同为 `66309:28578829`，`test -ef` 成立，
-# 是硬链接），所以 `cp SRC DST` 只会得到 `cp: '…' 与 '…' 为同一文件` 并退出 1。
-# 先判同 inode：已经是同一个文件就什么都不用做，不是才复制。
-if [ "$SRC" -ef "$DST" ]; then
-  echo "$SRC 与 $DST 是同一个文件，无需同步"
-else
-  cp -- "$SRC" "$DST"
-fi
-git -C ~/.pi/agent status        # 两处副本一致后再升级（上一行成功才算数）
+python3 scripts/pi-upgrade-gates.py sync-config "$HOME/.config/cortexkit/magic-context.jsonc" "$HOME/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc"
 ```
+
+源和目标为同一 inode 时 `sync-config` 直接通过；否则同目录暂存、原子替换，保留更严格的模式。
+源/目标拒绝目录和符号链接，目标或父目录带 ACL 直接失败。同步成功后再用 `git status` 检查改动。
 
 回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
 
@@ -236,11 +232,16 @@ echo "还原到 $TMPROOT，核对完再覆盖原位；$TMPROOT 用完确认后�
 cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
 ```
 
-确认暂存产物后，单独恢复 `settings.json` 可调用同一个配置闸门（目标必须是常规文件；现有权限不会扩大）：
+确认暂存产物后，单独恢复 `settings.json` 可调用同一个配置闸门。
+目标必须是常规文件；模式取快照与现有权限的交集，0600 不会扩成 0644。
+目标或直接父目录带 access/default ACL 时直接失败；此工具不保留 ACL，须先由操作者处理。
+通用配置恢复不要求 pi-knowledge pin；知识库版本 pin 由知识库回滚单独核对。
 
 ```bash
 python3 scripts/pi-upgrade-gates.py restore-config --source "${TMPROOT:?先完成快照核对}$HOME/.pi/agent/settings.json" --target "$HOME/.pi/agent/settings.json" --boundary "$TMPROOT"
 ```
+
+失败时先保留全部现场、退出 Pi，检查父目录与配置的 ACL 后再重试；不要以 chmod 的模式位代替 ACL 核对。
 
 `$SNAP` 是变量，不是占位符：写成 `restore 快照的短 ID` 一类的尖括号占位会被 shell 当成输入重定向。
 
@@ -260,24 +261,7 @@ nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | 
 先**只做比较**，不改系统；这一步不过就不要跑后面的 `--rollback`：
 
 ```bash
-readlink /nix/var/nix/profiles/system                # 当前代际，例如 system-189-link
-ls -d /nix/var/nix/profiles/system-[0-9]*-link | sort -V | tail -1   # 最高代的链接
-CUR=$(readlink /nix/var/nix/profiles/system | sed 's|.*system-\([0-9]\{1,\}\)-link|\1|')
-TOP=$(ls -d /nix/var/nix/profiles/system-[0-9]*-link | sed 's|.*system-\([0-9]\{1,\}\)-link|\1|' | sort -n | tail -1)
-# 两个查询同时失败（profile 不存在、权限不够、ls 什么都没匹配到）时 CUR 与 TOP 都是空串，
-# `case "$CUR$TOP" in *[!0-9]*)` 对空串不匹配，旧版就打印 `current= highest=` 并退出 0。
-if [ -z "$CUR" ] || [ -z "$TOP" ]; then
-  echo "无法读出代际编号（CUR='$CUR' TOP='$TOP'）；先确认 /nix/var/nix/profiles/system 存在" >&2
-  exit 1
-fi
-case "$CUR$TOP" in
-  *[!0-9]*) echo "无法从代际链接解析编号（CUR=$CUR TOP=$TOP）" >&2; exit 1 ;;
-esac
-echo "current=$CUR highest=$TOP"
-if [ "$CUR" != "$TOP" ]; then
-  echo "当前不是最高代：test --rollback 会跳到 $TOP 而不是上一代，改用下面的 GEN 写法" >&2
-  exit 1
-fi
+python3 scripts/pi-upgrade-gates.py nix-check /nix/var/nix/profiles
 ```
 
 比较过了才跑第一步（`test` 只切当前系统，不写 boot 默认项）：
@@ -297,61 +281,22 @@ node ~/.pi/agent/scripts/pi-doctor.mjs      # 期望 0 FAIL
 实际激活的是哪一代，看 `test` 的产物，不看 system profile：
 
 ```bash
-# `test` 只把一代激活成当前系统，**不改** `/nix/var/nix/profiles/system`（改 profile 是
-# switch/boot 做的），所以读 profile 看不到任何变化。验收要比对 `/run/current-system`。
-CUR=$(readlink /nix/var/nix/profiles/system | sed 's|.*system-\([0-9]\{1,\}\)-link|\1|')
-if [ -z "$CUR" ] || [ "$CUR" -lt 2 ] 2>/dev/null; then
-  echo "无法解析当前代际（CUR='$CUR'），无法确认激活的是哪一代" >&2
-  exit 1
-fi
-# 期望的那一代**不是** `CUR-1`：已装的 nixos-rebuild-ng 26.05 里 `test --rollback` 走
-# `rollback_temporary_profile`（nix.py:614），它遍历 `get_generations_from_nix_env` 的**升序**代际
-# 列表（nix.py:487-490 按 id 排序），把每个非当前代际依次赋给 previous_gen_id 且不 break，所以
-# 选中的是**非当前代际里 id 最大的那一代**。代际是 `18,22*` 时它选 18，而不是 22-1=21（21 不存在）
-# ——按 `CUR-1` 检查会把一次正确的激活判成“不是上一代”。
-PREV=$(ls -d /nix/var/nix/profiles/system-[0-9]*-link 2>/dev/null \
-  | sed 's|.*system-\([0-9]\{1,\}\)-link|\1|' | grep -vx "$CUR" | sort -n | tail -1)
-if [ -z "$PREV" ]; then
-  echo "找不到非当前的代际（CUR=$CUR）：没有可回退的目标，激活结果无法核对" >&2
-  exit 1
-fi
-ACTIVE=$(readlink /run/current-system)                                   # 实际运行的 store path
-# 两个 `readlink` 都失败时旧写法打印 `active= want=` 并退出 0（空串等于空串），
-# 也就是“什么都没读到”被当成了“激活正确”。
-if [ -z "$ACTIVE" ]; then
-  echo "读不到 /run/current-system：无法确认实际激活的是哪一代" >&2
-  exit 1
-fi
-WANT=$(readlink -f "/nix/var/nix/profiles/system-$PREV-link")            # 期望激活的那一代
-if [ -z "$WANT" ]; then
-  echo "解析不到 system-$PREV-link 的 store path：无法核对激活结果" >&2
-  exit 1
-fi
-readlink /nix/var/nix/profiles/system    # 仍是 $CUR：test 不动 profile，这是正常的
-echo "active=$ACTIVE want=$WANT"
-if [ "$ACTIVE" != "$WANT" ]; then
-  echo "激活的不是上一代（非当前代际里 id 最大的那一代 system-$PREV-link）：active=$ACTIVE want=$WANT" >&2
-  exit 1
-fi
+python3 scripts/pi-upgrade-gates.py nix-active /nix/var/nix/profiles /run/current-system
 ```
 
 ```bash
 sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
 ```
 
-上面验收块里的 `PREV` 就是这套规则的产物：**非当前代际里 id 最大的那一代**（`grep -vx "$CUR"`
-再用 `sort -n | tail -1`），而不是想当然的 `CUR-1`。代际是 `18,22*` 时 `test --rollback` 会去
-`system-18-link`，按 `22-1=21` 检查会把一次正确的激活判成失败（21 根本不存在）；反过来，两个
-`readlink` 都失败时 `ACTIVE` 与 `WANT` 都是空串，旧写法 `[ "$ACTIVE" != "$WANT" ]` 为假、
-打印 `active= want=` 并退出 0，所以这两处现在都先判空再比。
-
-`CUR` 与 `ls -d | sort -V | tail -1` 要指向同一个编号，否则当前不是最高代（上面那段
-`test "$CUR" != "$TOP"` 就是这个闸门）。不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：
+`nix-active` 核对的是**非当前代际里 id 最大的那一代**，而不是 `CUR-1`。
+代际是 `18,22*` 时 `test --rollback` 会去 `system-18-link`；闸门拒绝缺失的代际或运行时链接。
+`nix-check` 要求当前代际等于最高代际，否则停止并提示显式选择 `$GEN`。
+不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：
 `system -> …` 这一行排在名称序第一位，`tail -3` 会把它截掉（实测只输出
 `system-187-link`、`system-188-link`、`system-189-link`，看不到指向当前代际的链接）。
 
 `--rollback` 不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。但**两条动作不一定选同一代**：
-只有当前代际就是最高代时两者才对得上（都是 N-1）；一旦存在比当前更新的代际，
+只有当前代际就是最高代时两者才对得上（都是现存的上一代，编号可能不连续）；一旦存在比当前更新的代际，
 `test --rollback` 会跳到那一代去。这一点按已装源码实测过（验证脚本 `/home/xy/tmp/akis-pi-review/exp-nix-rollback.py` 用已装 `nix.py` 的原函数，
 输出存在同目录的 `exp-nix-rollback.log`（不在仓库里，见该文件头部的复跑命令））：
 
@@ -370,7 +315,7 @@ sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是�
 | 1, 2*, 3, 4 | `system-4-link` | **不是**：跳到了比当前还新的 4 |
 | 7*（只有一代） | 报 `could not find previous generation` | — |
 
-所以：**回滚前先确认当前就是最高代际**（上一行 `ls -l` 检查）；若之前已经回滚过、
+所以：**回滚前先确认当前就是最高代际**（运行 `nix-check`）；若之前已经回滚过、
 存在比当前更新的代际，`test --rollback` 会把你送到那一代，而不是 N-1。
 这种情况下不要靠 `--rollback`，直接用下面的 `$GEN` 写法显式指定。
 

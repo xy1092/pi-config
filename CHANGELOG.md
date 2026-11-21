@@ -1,5 +1,13 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-sol-5：WAL、状态成员、权限与可恢复回滚
+
+- SQLite 闸门先通过 backup API 取得含已提交 WAL 的一致性副本，再检查 schema/FTS/向量；激活前将快照 WAL checkpoint。MC 要求 `context.db` 或 `state.sqlite` 为非空常规状态库，递归固定全部成员（含零字节文件）的路径、大小、SHA256 与模式。
+- 通用配置恢复允许 `{"packages":[]}`，拒绝 `defaultProjectTrust`；旧知识库 pin 由知识库流程校验。配置目标或父目录存在 ACL 时直接拒绝，模式取快照与现有权限的交集。
+- 知识库回滚要求先退出升级后启动的 Pi，使用 `BEGIN EXCLUSIVE` 拒绝活跃写事务；交换前同步旧配置和事务日志，提交/回退期间推迟 SIGINT/SIGTERM，SIGKILL 后重跑先恢复两者并非零退出。日志失败时的人工恢复步骤写入知识库文档。
+- 归档改为全量预检后再重命名，普通失败撤销已完成操作；将配置同步、Nix 比较/运行时校验与生产知识库路径核对从文档移入集中脚本。两份文档的闸门调用保持单行，移除长 Bash 判断。
+- 修前证据使用只读 `git show 08472ce:scripts/pi-upgrade-gates.py` 加 `python3 -c`，由 `PI_UPGRADE_GATES_REF=08472ce` 驱动同一回归集，不创建基线脚本；实验夹具均在 `~/tmp`，真 Restic 每次先 init。既有 `backups/`、生产配置与服务均未改动。
+
 ## 2026-11-21 - review-sol-4：集中升级闸门与回滚资产验证
 
 - 两份文档的备份/快照、配置替换、Git 回滚、归档与隔离向量截断统一调用 `scripts/pi-upgrade-gates.py`。备份固定必需文件成员、SHA256 与权限，在新目录实际还原并复核数据库/schema/FTS/向量/配置 pin 后才公布本次 ID；预检后资产缺失或变化立即拒绝。
