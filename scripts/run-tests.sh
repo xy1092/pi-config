@@ -58,6 +58,7 @@ if [ -n "${NODE_TEST_CONTEXT:-}" ]; then
   exit 2
 fi
 
+# This includes the shared upgrade-gate regressions as soon as the new test is tracked.
 mapfile -t files < <(git ls-files -- '*.test.mjs' | sort)
 if [ "${#files[@]}" -eq 0 ]; then
   echo "run-tests: git ls-files found no *.test.mjs; nothing to run" >&2

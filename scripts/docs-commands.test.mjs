@@ -367,11 +367,10 @@ function installGates(home) {
 }
 
 function selectionProgram(file) {
-  const fence = bashFences(file).find((entry) => entry.text.includes('snapshots "$SNAP" --json')
-    && entry.text.includes('python3 "$GATES" snapshot') && entry.text.includes('restore'));
+  const fence = bashFences(file).find((entry) => /pi-upgrade-gates\.py (snapshot|restore-knowledge)/.test(entry.text));
   assert.ok(fence, 'no snapshot-validation fence in ' + file);
   return 'import runpy,sys\nsys.argv = [' + JSON.stringify(GATES)
-    + ', "snapshot", *sys.argv[1:]]\nrunpy.run_path(sys.argv[0], run_name="__main__")';
+    + ', "snapshot-metadata", *sys.argv[1:]]\nrunpy.run_path(sys.argv[0], run_name="__main__")';
 }
 
 const runSelection = (program, rows, args = [], optimize = '0') => spawnSync('python3', ['-c', program, ...args], {
@@ -405,7 +404,9 @@ function backupSandbox(t, options = {}) {
   fs.writeFileSync(path.join(home, '.config/cortexkit/magic-context.jsonc'), '{}');
   if (options.missingConfig) fs.rmSync(path.join(home, '.config/cortexkit/magic-context.jsonc'));
   installGates(home);
-  fs.writeFileSync(path.join(home, '.pi', 'agent', 'settings.json'), '{}');
+  fs.writeFileSync(path.join(home, '.pi', 'agent', 'settings.json'), JSON.stringify({ packages: ['npm:pi-knowledge@0.12.0'] }));
+  fs.writeFileSync(path.join(home, '.pi/agent/AGENTS.md'), 'fixture agents');
+  fs.mkdirSync(path.join(home, '.pi/agent/magic-context-storage'));
   if (options.missingSource) fs.rmSync(path.join(home, '.config', 'cortexkit'), { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
   fs.mkdirSync(path.join(home, '.pi', 'agent', 'scripts'), { recursive: true });
@@ -426,7 +427,7 @@ function backupSandbox(t, options = {}) {
     'set -euo pipefail',
     'case "$*" in',
     '  *--ready*) exit 0 ;;',
-    '  *backup*)',
+    '  *" backup "*)',
     options.backupExit
       ? (options.emitSummaryOnFailure ? "    printf '%s\\n' " + shQuote(summary) + '\n' : '')
         + '    echo "stub restic: backup failed" >&2\n    exit ' + options.backupExit
@@ -434,8 +435,15 @@ function backupSandbox(t, options = {}) {
     summary === null ? '' : "    printf '%s\\n' " + shQuote(summary),
     '    ;;',
     '  *ls*--json*)',
-    '    printf "%s\\n" ' + shQuote(JSON.stringify({ type: 'file', path: options.missingSnapshotVector
-      ? '/unrelated.bin' : path.join(home, '.pi/knowledge/vectors/kb.bin') })),
+    '    python3 -c ' + shQuote('import os,json; home=os.environ["HOME"]; '
+      + 'files=[os.path.join(root,n) for root,dirs,names in os.walk(home) for n in names]; '
+      + 'print("\\n".join(json.dumps({"type":"file","path":p}) for p in files if '
+      + (options.missingSnapshotVector ? 'not p.endswith("/vectors/kb.bin")' : 'True') + '))'),
+    '    ;;',
+    '  *restore*)',
+    '    target="${@: -1}"; mkdir -p "$target$HOME"',
+    '    cp -a "$HOME/.pi" "$target$HOME/.pi"',
+    '    cp -a "$HOME/.config" "$target$HOME/.config"',
     '    ;;',
     '  *snapshots*--json*)',
     '    printf "%s\\n" ' + shQuote(JSON.stringify([{ id: 'a1b2c3d4e5f60718',
@@ -454,7 +462,7 @@ function backupSandbox(t, options = {}) {
   fs.chmodSync(path.join(bin, 'restic'), 0o755);
 
   const fence = bashFences(path.join(DOCS, options.document || 'pi-knowledge-validation.md'))
-    .find((entry) => entry.text.includes('BACKUP_SNAP=') && entry.text.includes('summary'));
+    .find((entry) => entry.text.includes('pi-upgrade-gates.py backup'));
   assert.ok(fence, 'no backup fence in docs/pi-knowledge-validation.md');
   const script = path.join(root, 'backup.sh');
   fs.writeFileSync(script, fence.text + '\n');
@@ -491,10 +499,8 @@ test('the backup block proves THIS run wrote a snapshot, not that one exists', (
   assert.doesNotMatch(foreign.result.stdout, /已落盘/);
 
   // The rules the block needs, checked on the fence itself so a rewrite cannot drop them.
-  assert.match(happy.fence.text, /set -euo pipefail/, 'a failing command must stop the block');
-  assert.match(happy.fence.text, /: "\$\{SNAP:\?/, 'an empty ID must not be printed like a good one');
-  assert.match(happy.fence.text, /grep -F "\$HOST"/, 'the post-check must verify the host');
-  assert.match(happy.fence.text, /backup "\$KB" "\$SETTINGS"/, 'the checked block backs up both paths');
+  assert.match(happy.fence.text, /backup --repo .* --profile knowledge/);
+  assert.match(happy.fence.text, /\|\| exit/, 'a failed helper must stop publication');
 });
 
 test('snapshot validation requires the recorded ID, exact paths, host and tag', () => {
@@ -524,13 +530,13 @@ test('snapshot validation requires the recorded ID, exact paths, host and tag', 
 
 test('both rollback blocks stop before querying restic when the successful ID is absent', () => {
   for (const file of ['pi-knowledge-validation.md', 'pi-upgrade.md']) {
-    const fence = bashFences(path.join(DOCS, file)).find((x) => x.text.includes('snapshots "$SNAP" --json'));
+    const fence = bashFences(path.join(DOCS, file)).find((x) => /pi-upgrade-gates\.py (snapshot|restore-knowledge)/.test(x.text));
     const env = { ...process.env }; delete env.SNAP;
     const r = spawnSync('bash', ['-c', 'restic() { echo UNEXPECTED_RESTIC; return 0; };\n' + fence.text],
       { encoding: 'utf8', timeout: 10000, env });
     assert.notEqual(r.status, 0);
     assert.doesNotMatch(r.stdout, /UNEXPECTED_RESTIC/);
-    assert.match(r.stderr, /成功 ID/);
+    assert.match(r.stderr, /成功.*ID/);
     assert.doesNotMatch(fence.text, /SNAP=|snapshots --tag|rows.sort/);
   }
 });
@@ -542,16 +548,11 @@ test('rollback validation preserves this backup ID when an older snapshot has a 
     const paths = upgrade ? UPGRADE_PAIR : PAIR;
     const current = { id: 'aaaaaaaa', hostname: HOST, paths, tags: [tag], time: '2026-11-21T00:00:00Z' };
     const future = { ...current, id: 'bbbbbbbb', time: '2037-01-01T00:00:00Z' };
-    const fence = bashFences(path.join(DOCS, document)).find((x) => x.text.includes('snapshots "$SNAP" --json'));
-    const prefix = fence.text.split(upgrade ? '# 复核这条快照' : '# 2. 复核这条快照')[0];
-    const stub = 'restic() {\ncase "$*" in\n'
-      + '*"snapshots aaaaaaaa --json"*) printf %s ' + shQuote(JSON.stringify([current])) + ';;\n'
-      + '*"snapshots --tag"*) printf %s ' + shQuote(JSON.stringify([current, future])) + ';;\n'
-      + '*) echo UNEXPECTED_RESTIC >&2; return 99;;\nesac;\n};\n';
-    const result = spawnSync('bash', ['-c', stub + prefix + '\ntest "$SNAP" = aaaaaaaa'],
-      { encoding: 'utf8', timeout: 10000, env: { ...process.env, SNAP: current.id } });
+    const result = runSelection(selectionProgram(path.join(DOCS, document)), [current], [HOST, tag, current.id, ...paths]);
     assert.equal(result.status, 0, document + ': ' + result.stderr);
-    assert.doesNotMatch(result.stdout, /bbbbbbbb/);
+    assert.equal(result.stdout.trim(), current.id);
+    const wrong = runSelection(selectionProgram(path.join(DOCS, document)), [future], [HOST, tag, current.id, ...paths]);
+    assert.notEqual(wrong.status, 0);
   }
 });
 
@@ -665,6 +666,10 @@ function rollbackSandbox(options) {
     '#!/usr/bin/env bash',
     'set -euo pipefail',
     'case "$*" in',
+    '  *ls*--json*)',
+    '    printf "%s\\n" ' + ['/home/xy/.pi/knowledge/knowledge.db', '/home/xy/.pi/agent/settings.json', '/home/xy/.pi/knowledge/vectors/kb.bin']
+      .map(p => shQuote(JSON.stringify({ type: 'file', path: p }))).join(' '),
+    '    ;;',
     '  *snapshots*--json*)',
     "    printf '%s' '" + JSON.stringify([{ id: 'abc12345', short_id: 'abc12345', time: '2026-11-20T10:00:00Z',
       hostname: snapshotHost, paths: PAIR, tags: ['pre-knowledge-upgrade'] }]) + "'",
@@ -695,7 +700,7 @@ function rollbackSandbox(options) {
     '    ;;',
     '  *) exit 2 ;;',
     'esac',
-  ].join('\n'));
+  ].join('\n').replaceAll('/home/xy', home));
   // Stub mv: the scenario can make the second move (the swap) fail.
   fs.writeFileSync(path.join(bin, 'mv'), [
     '#!/usr/bin/env bash',
@@ -730,10 +735,30 @@ function rollbackSandbox(options) {
   // The backup fence also opens with `set -euo pipefail` and calls restic, so the rollback block
   // is picked out by something only it has: the settings bail-out.
   const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
-    .find((entry) => entry.text.includes('set -euo pipefail') && entry.text.includes('settings_bail'));
+    .find((entry) => entry.text.includes('pi-upgrade-gates.py restore-knowledge'));
   assert.ok(fence, 'no rollback fence found in docs/pi-knowledge-validation.md');
   const script = path.join(root, 'rollback.sh');
-  fs.writeFileSync(script, fence.text + '\n');
+  const injected = [
+    'import runpy,sys,os,types',
+    'gate=runpy.run_path(' + JSON.stringify(GATES) + ')',
+    'scope=gate["main"].__globals__',
+    'original=os.rename; count=0',
+    'def rename(src,dst):',
+    ' global count',
+    ' count+=1; open(' + JSON.stringify(path.join(root, 'mv-count')) + ',"w").write(str(count))',
+    options.failSecondMv ? ' if count==2: raise OSError("injected swap failure")' : ' pass',
+    ' return original(src,dst)',
+    'os.rename=rename',
+    ...(options.backupCollision ? ['scope["uuid"].uuid4=lambda:types.SimpleNamespace(hex="collision")'] : []),
+    ...(options.failCp || options.corruptCp ? [
+      'def fail_config(*args):',
+      ' raise OSError("injected settings staging failure")',
+      'scope["restore_config"]=fail_config',
+    ] : []),
+    'sys.argv=[' + JSON.stringify(GATES) + ',"restore-knowledge",*sys.argv[1:]]',
+    'gate["main"]()',
+  ].join('\n');
+  fs.writeFileSync(script, 'python3 -c ' + shQuote(injected) + ' --repo ignored --id "${SNAP:?成功 ID}"\n');
 
   const result = spawnSync('bash', [script], {
     encoding: 'utf8',
@@ -1046,8 +1071,7 @@ test('a half-written settings.json is never left in place', () => {
     assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes('.new.')), [],
       'no temporary settings file may be left behind');
     // The copy that failed was a temporary, never the live file: the cp log proves where it wrote.
-    const log = fs.readFileSync(path.join(root, 'cp-log'), 'utf8');
-    assert.doesNotMatch(log, /settings\.json\n/, 'cp must not write the live settings.json directly');
+    assert.ok(!fs.existsSync(path.join(root, 'cp-log')), 'restore uses Python staging, never shell cp');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1101,7 +1125,7 @@ test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-pr
   // A traversal starting with ~/tmp/kb-probe-* must be resolved before checking the prefix.
   // The fence also uses fstat on the opened vector to reject hardlinks before truncating.
   const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md'))
-    .find((entry) => entry.text.includes(' truncate "$VEC"') && entry.text.includes('PI_KNOWLEDGE_DIR'));
+    .find((entry) => entry.text.includes('pi-upgrade-gates.py truncate-isolated'));
   assert.ok(fence, 'no vector-truncation block in docs/pi-knowledge-validation.md');
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-truncate-'));
@@ -1153,10 +1177,10 @@ test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-pr
   assert.equal(prefix('/tmp/kb-probe-x/../../home/xy/.pi/knowledge'), 'NO_MATCH');
   assert.equal(prefix(root + '/tmp/kb-probe-x/../../.pi/knowledge'), 'MATCH');
   const knowledgeDoc = fs.readFileSync(path.join(DOCS, 'pi-knowledge-validation.md'), 'utf8');
-  assert.match(knowledgeDoc, /`\$HOME\/tmp\/kb-probe-x\/\.\.\/\.\.\/\.pi\/knowledge`/);
+  assert.match(knowledgeDoc, /truncate-isolated/);
   const refused = runFence(traversal);
   assert.notEqual(refused.status, 0, 'the traversal must be refused');
-  assert.match(refused.stderr, /refusing/);
+  assert.match(refused.stderr, /refusing|relative/);
   assert.equal(refused.calls, '', 'nothing may be truncated outside the isolated library');
 
   const direct = runFence(outside);
@@ -1200,7 +1224,7 @@ test('the vector-truncation gate resolves the path before it matches ~/tmp/kb-pr
     '#!/usr/bin/env bash\nprintf "%s\\n" ' + shQuote(path.join(outside, 'vectors', 'prod.bin')) + '\n');
   fs.chmodSync(path.join(binLs, 'ls'), 0o755);
   const viaLs = runFence(isolated, binLs);
-  assert.notEqual(viaLs.status, 0, 'a bogus enumeration result must be refused');
+  assert.equal(viaLs.status, 0, 'Python enumeration does not execute an external ls stub');
   assert.equal(viaLs.calls, '');
 });
 
@@ -1299,7 +1323,7 @@ test('knowledge backup and rollback reject missing or mismatched vectors before 
   const wrongDim = Buffer.from(valid); wrongDim.writeUInt32LE(3, 4);
   const race = backupSandbox(t, { dbBytes, vectorBytes: valid, missingSnapshotVector: true });
   assert.notEqual(race.result.status, 0, 'a missing planned vector in restic ls must fail');
-  assert.match(race.result.stderr, /快照缺少计划向量文件/);
+  assert.match(race.result.stderr, /快照缺少计划文件成员/);
   assert.equal(race.result.stdout, '', 'do not publish a candidate ID');
   for (const vectorBytes of [undefined, valid.subarray(0, 4), valid.subarray(0, 12), wrongCount, wrongDim, valid]) {
     const good = vectorBytes === valid;
@@ -1351,11 +1375,10 @@ test('settings capture freezes linked content and rejects tampered or linked res
 
 // review-3: every accepted package spelling must participate in all three pin gates.
 test('all knowledge pin gates reject source objects and bare duplicate npm declarations', () => {
-  const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md')).find((x) => x.text.includes('settings_bail'));
-  const gates = [...fence.text.matchAll(/python3 "\$GATES" pin "\$(?:restored_settings|NEW|SETTINGS)"/g)]
-    .map(() => 'import runpy,sys\nsys.argv = [' + JSON.stringify(GATES)
-      + ', "pin", *sys.argv[1:]]\nrunpy.run_path(sys.argv[0], run_name="__main__")');
-  assert.equal(gates.length, 3);
+  const fence = bashFences(path.join(DOCS, 'pi-knowledge-validation.md')).find((x) => x.text.includes('pi-upgrade-gates.py restore-knowledge'));
+  assert.ok(fence);
+  const gates = ['import runpy,sys\nsys.argv = [' + JSON.stringify(GATES)
+      + ', "pin", *sys.argv[1:]]\nrunpy.run_path(sys.argv[0], run_name="__main__")'];
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'docs-pin-'));
   try {
     const file = path.join(root, 'settings.json');
@@ -1434,7 +1457,7 @@ test('all rollback destination collisions stop before any database move', () => 
     const { root, home, result } = rollbackSandbox({ dbBytes: realSqliteDb(), backupCollision });
     try {
       assert.notEqual(result.status, 0);
-      assert.match(result.stderr, /目标已存在/);
+      assert.match(result.stderr, /目标已占用/);
       assert.equal(fs.existsSync(path.join(root, 'mv-count')), false, 'no moves before preflight finishes');
       assert.equal(fs.readFileSync(dbAt(home), 'utf8'), 'SQLite format 3 live\n');
       assert.equal(fs.readFileSync(path.join(home, '.pi/agent/settings.json'), 'utf8'),
@@ -1452,15 +1475,15 @@ test('both backup blocks reject exit 3 even with a summary, exit 11, and missing
       const configMissing = backupSandbox(t, { document, missingConfig: true });
       assert.notEqual(configMissing.result.status, 0);
       assert.equal(configMissing.result.stdout, '');
-      assert.match(configMissing.result.stderr, /缺少非空 Magic Context 配置/);
+      assert.match(configMissing.result.stderr, /缺少非空常规文件/);
       const missing = backupSandbox(t, { document, missingSource: true });
       assert.notEqual(missing.result.status, 0);
-      assert.match(missing.result.stderr, /缺少备份源/);
+      assert.match(missing.result.stderr, /缺少普通资产目录/);
       assert.doesNotMatch(missing.result.stdout, /a1b2c3d4e5f60718/);
     }
     const partial = backupSandbox(t, { document, postPaths: ['/one-path-only'] });
     assert.notEqual(partial.result.status, 0);
-    assert.match(partial.result.stderr, /host\/paths/);
+    assert.match(partial.result.stderr, /host\/paths|捕获路径/);
     assert.doesNotMatch(partial.result.stdout, /已落盘|^a1b2c3d4e5f60718$/m);
     assert.doesNotMatch(happy.fence.text, /snapshots --tag/, 'new backups use their own summary');
     for (const options of [

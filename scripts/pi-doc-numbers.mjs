@@ -55,6 +55,7 @@ const DEFAULT_TEST_FILES = [
   // either --no-tests or a fixture file list; the depth guard (line 56) is the backstop if that
   // ever stops being true. Leaving the file out made the docs' "8 test files" unverifiable.
   'scripts/pi-doc-numbers.test.mjs',
+  'scripts/pi-upgrade-gates.test.mjs',
 ];
 // Hard stop for the recursion described above: a second nest level is always a bug, never work.
 if (Number(process.env.PI_DOC_NUMBERS_DEPTH || 0) >= 2) {

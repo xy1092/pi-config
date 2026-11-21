@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Upgrade gates and isolated settings capture used by documented backup/restore commands."""
+import argparse
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 import uuid
 
 
@@ -20,10 +25,9 @@ def summary():
     print(ids[0])
 
 
-def snapshot(host, tag, selected, *paths):
+def snapshot_metadata(host, tag, selected, paths, rows):
     if not re.fullmatch(r"[0-9a-f]{8,64}", selected):
         sys.exit("快照 ID 必须是保存的十六进制 ID，不能用 latest/标签")
-    rows = json.load(sys.stdin)
     if len(rows) != 1:
         sys.exit("本次成功 ID 必须唯一")
     row = rows[0]
@@ -33,7 +37,11 @@ def snapshot(host, tag, selected, *paths):
         sys.exit("快照 host/paths 不符")
     if tag not in row.get("tags", []):
         sys.exit("快照标签不符")
-    print(row["id"])
+    return row["id"]
+
+
+def snapshot_metadata_input(host, tag, selected, *paths):
+    print(snapshot_metadata(host, tag, selected, paths, json.load(sys.stdin)))
 
 
 def pin(file):
@@ -55,10 +63,12 @@ def capture(file, directory):
     source, dest = Path(file), Path(directory)
     link = os.readlink(source) if source.is_symlink() else None
     content = source.read_bytes()
-    # Exclusive creation in a fresh private directory; the saved copy is never a link.
+    mode = stat.S_IMODE(source.stat().st_mode) & 0o777
+    # Capture the target's mode as well as its bytes; umask must not widen access.
     with (dest / "settings.json").open("xb") as stream:
+        os.fchmod(stream.fileno(), mode)
         stream.write(content)
-    record = {"source": file, "link_target": link,
+    record = {"source": file, "link_target": link, "mode": mode,
               "sha256": hashlib.sha256(content).hexdigest()}
     with (dest / "manifest.json").open("x", encoding="utf-8") as stream:
         json.dump(record, stream)
@@ -73,6 +83,8 @@ def captured(directory):
         if (dest / name).is_symlink() or not (dest / name).is_file():
             sys.exit("配置捕获必须是快照内的常规文件")
     record = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
+    if stat.S_IMODE((dest / "settings.json").stat().st_mode) != record["mode"]:
+        sys.exit("快照 settings.json 权限不符")
     if hashlib.sha256((dest / "settings.json").read_bytes()).hexdigest() != record["sha256"]:
         sys.exit("快照 settings.json SHA256 不符")
     pin(dest / "settings.json")
@@ -91,6 +103,7 @@ def capture_path(home, *paths):
 
 
 def open_db(root):
+    regular(Path(root) / "knowledge.db", Path(root))
     # The backup instructions require all Pi processes to exit first (no live WAL).
     return sqlite3.connect((Path(root) / "knowledge.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
 
@@ -206,16 +219,287 @@ def truncate(file):
         os.close(fd)
 
 
+def regular(file, boundary):
+    file, boundary = Path(file), Path(boundary)
+    file.relative_to(boundary)
+    for part in (file, *file.parents):
+        if part.is_symlink():
+            raise ValueError("快照资产不能含符号链接：%s" % part)
+        if part == boundary:
+            break
+    if not file.is_file() or file.stat().st_size == 0:
+        raise ValueError("缺少非空常规文件：%s" % file)
+    return file
+
+
+def digest(file):
+    with Path(file).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def restic(repo, *args):
+    return subprocess.check_output(["restic", "-r", repo, *map(str, args)], text=True)
+
+
+def private_tmp(prefix):
+    parent = Path.home() / "tmp"
+    parent.mkdir(exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+
+
+def assets(profile, home, root, capture_dir=None):
+    home, root = Path(home), Path(root)
+    at = lambda path: root / str(path).lstrip("/") if root != Path("/") else path
+    agent, kb = home / ".pi/agent", home / ".pi/knowledge"
+    files = []
+    if profile == "general":
+        for folder in (agent, home / ".config/cortexkit", agent / "magic-context-storage"):
+            target = at(folder)
+            if target.is_symlink() or not target.is_dir():
+                raise ValueError("缺少普通资产目录：%s" % target)
+        files = [agent / "AGENTS.md", agent / "settings.json",
+                 home / ".config/cortexkit/magic-context.jsonc"]
+    else:
+        knowledge(at(kb))
+        files = [kb / "knowledge.db"]
+        for file in vectors(at(kb)):
+            files.append(Path(file) if root == Path("/") else Path("/") / Path(file).relative_to(root))
+        settings = agent / "settings.json"
+        if capture_dir:
+            saved = at(Path(capture_dir))
+            captured(saved)
+            record = json.loads((saved / "manifest.json").read_text())
+            link = at(settings)
+            if record["source"] != str(settings) or not link.is_symlink() or os.readlink(link) != record["link_target"]:
+                raise ValueError("settings.json 目标与捕获记录不符")
+            files += [Path(capture_dir) / "settings.json", Path(capture_dir) / "manifest.json"]
+        else:
+            pin(at(settings))
+            files.append(settings)
+    return {str(p): {"sha256": digest(regular(at(p), root)),
+                     "mode": stat.S_IMODE(at(p).stat().st_mode)} for p in files}
+
+
+def verify_snapshot(repo, selected, profile, home, target, plan=None):
+    if not re.fullmatch(r"[0-9a-f]{8,64}", selected):
+        raise ValueError("快照 ID 必须是保存的十六进制 ID")
+    home = Path(home)
+    paths = ([str(home / ".pi/agent"), str(home / ".config/cortexkit")]
+             if profile == "general" else [str(home / ".pi/knowledge"), str(home / ".pi/agent/settings.json")])
+    rows = json.loads(restic(repo, "snapshots", selected, "--json"))
+    extra = set(rows[0]["paths"]) - set(paths) if len(rows) == 1 else set()
+    capture_dir = None
+    if profile == "knowledge" and extra:
+        if len(extra) != 1 or not re.fullmatch(re.escape(str(home)) + r"/tmp/knowledge-settings\.[A-Za-z0-9_]+", next(iter(extra))):
+            raise ValueError("快照配置捕获路径不符")
+        capture_dir = next(iter(extra))
+        paths.append(capture_dir)
+    tag = "pre-upgrade" if profile == "general" else "pre-knowledge-upgrade"
+    full_id = snapshot_metadata(os.uname().nodename, tag, selected, paths, rows)
+    target = Path(target)
+    if target.is_symlink() or not target.is_dir() or any(target.iterdir()):
+        raise ValueError("还原目标必须是本次新建的空目录")
+    restic(repo, "restore", full_id, "--target", target)
+    with contextlib.redirect_stdout(sys.stderr):
+        actual = assets(profile, home, target, capture_dir)
+    if plan is not None and actual != plan:
+        raise ValueError("快照资产 SHA256/权限/成员与预检计划不符")
+    listing = [json.loads(line) for line in restic(repo, "ls", full_id, "--json").splitlines() if line.strip()]
+    members_found = {row.get("path") for row in listing if row.get("type") == "file"}
+    if set(actual) - members_found:
+        raise ValueError("快照缺少计划文件成员")
+    return full_id, capture_dir
+
+
+def backup_gate(args):
+    home = Path(args.home).absolute()
+    paths = ([home / ".pi/agent", home / ".config/cortexkit"] if args.profile == "general"
+             else [home / ".pi/knowledge", home / ".pi/agent/settings.json"])
+    with contextlib.ExitStack() as stack:
+        capture_dir = None
+        if args.profile == "knowledge" and paths[1].is_symlink():
+            capture_dir = stack.enter_context(private_tmp("knowledge-settings."))
+            with contextlib.redirect_stdout(sys.stderr):
+                capture(str(paths[1]), capture_dir)
+            paths.append(Path(capture_dir))
+        with contextlib.redirect_stdout(sys.stderr):
+            plan = assets(args.profile, home, Path("/"), capture_dir)
+        tag = "pre-upgrade" if args.profile == "general" else "pre-knowledge-upgrade"
+        output = restic(args.repo, "backup", *paths, "--tag", tag, "--json")
+        ids = [row.get("snapshot_id") for row in map(json.loads, output.splitlines())
+               if row.get("message_type") == "summary"]
+        if len(ids) != 1 or not isinstance(ids[0], str):
+            raise ValueError("backup 没有唯一的 snapshot_id")
+        target = stack.enter_context(private_tmp("pi-snapshot-check."))
+        full_id, _ = verify_snapshot(args.repo, ids[0], args.profile, home, target, plan)
+    print(full_id)
+
+
+def target_check(target):
+    target = Path(target)
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise ValueError("配置目标必须是普通文件，拒绝目录与符号链接：%s" % target)
+    if target.parent.resolve() != target.parent.absolute():
+        raise ValueError("配置目标父目录不能含符号链接")
+    return target
+
+
+def restore_config(source, target, boundary=None):
+    source, target = Path(source), target_check(target)
+    regular(source, Path(boundary) if boundary else source.parent)
+    pin(source)
+    mode = stat.S_IMODE(source.stat().st_mode) & 0o777
+    original = target.stat() if target.exists() else None
+    if original:
+        mode &= stat.S_IMODE(original.st_mode)
+    fd, temporary = tempfile.mkstemp(prefix=target.name + ".new.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(source.read_bytes())
+            stream.flush()
+            os.fsync(stream.fileno())
+        pin(temporary)
+        target_check(target)
+        current = target.stat() if target.exists() else None
+        if current != original:
+            raise ValueError("配置目标在校验后发生变化")
+        os.replace(temporary, target)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+
+
+def git_rollback(repo, action, selected):
+    repo = Path(repo).resolve(strict=True)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True)
+    if Path(git("rev-parse", "--show-toplevel").strip()).resolve() != repo:
+        raise ValueError("工作目录必须是指定仓库的根目录")
+    if action == "restore":
+        git("restore", "--", selected)
+    elif action == "revert":
+        git("revert", "--no-edit", "--", selected)
+    else:
+        raise ValueError("Git 回滚只支持 restore/revert")
+
+
+def archive_check(directory, *files):
+    directory = Path(directory).resolve(strict=True)
+    for name in files:
+        file = directory / name
+        file.relative_to(directory)
+        if ".." in Path(name).parts or Path(name).is_absolute():
+            raise ValueError("归档文件必须在指定目录内")
+        backup = Path(str(file) + ".bak")
+        if file.exists() and backup.exists():
+            raise ValueError("归档原名与 .bak 同时存在，拒绝覆盖")
+        selected = file if os.path.lexists(file) else backup
+        regular(selected, directory)
+        if selected == file:
+            os.rename(file, backup)
+        regular(backup, directory)
+    print("归档重命名与存在性检查通过")
+
+
+def restore_knowledge(args):
+    home = Path(args.home).absolute()
+    live, settings = home / ".pi/knowledge", home / ".pi/agent/settings.json"
+    target_check(settings)  # All target failures must precede moving the live database.
+    if live.is_symlink() or not live.is_dir():
+        raise ValueError("现用知识库必须是普通目录")
+    suffix = uuid.uuid4().hex
+    old, settings_old = Path(str(live) + ".pre-restore." + suffix), Path(str(settings) + ".pre-restore." + suffix)
+    with private_tmp("knowledge-restore.") as target:
+        _, capture_dir = verify_snapshot(args.repo, args.id, "knowledge", home, target)
+        restored = Path(target) / str(live).lstrip("/")
+        config = Path(target) / str(Path(capture_dir) / "settings.json" if capture_dir else settings).lstrip("/")
+        for path in (old, settings_old):
+            if os.path.lexists(path):
+                raise ValueError("回滚备份目标已占用")
+        if settings.exists():
+            shutil.copy2(settings, settings_old, follow_symlinks=False)
+        os.rename(live, old)
+        try:
+            os.rename(restored, live)
+            restore_config(config, settings, target)
+        except BaseException:
+            if live.exists():
+                os.rename(live, Path(str(live) + ".failed-restore." + suffix))
+            os.rename(old, live)
+            raise
+    print("回滚完成；验收后清理：%s %s" % (old, settings_old))
+
+
+def truncate_isolated(root):
+    home = Path.home().resolve()
+    root = Path(root).resolve(strict=True)
+    if not root.is_relative_to(home / "tmp"):
+        raise ValueError("refusing: 不是 ~/tmp 下的隔离库")
+    relative = root.relative_to(home / "tmp")
+    if not relative.parts or not relative.parts[0].startswith("kb-probe-"):
+        raise ValueError("refusing: 不是 ~/tmp/kb-probe-* 隔离库")
+    production = (home / ".pi/knowledge").resolve()
+    if root == production or production in root.parents:
+        raise ValueError("refusing: 解析后落在生产库")
+    files = sorted((root / "vectors").glob("*.bin"))
+    if not files:
+        raise ValueError("no vector file；先建好隔离库再试")
+    file = files[0].resolve(strict=True)
+    if not file.is_relative_to(root / "vectors") or file == production or production in file.parents:
+        raise ValueError("refusing: 向量符号链接出界或落在生产库")
+    truncate(file)
+
+
+def cli(command, argv):
+    parser = argparse.ArgumentParser(prog="pi-upgrade-gates.py " + command)
+    if command in ("backup", "snapshot", "restore-knowledge"):
+        parser.add_argument("--repo", required=True)
+        parser.add_argument("--home", default=str(Path.home()))
+        if command != "restore-knowledge":
+            parser.add_argument("--profile", choices=("general", "knowledge"), required=True)
+        if command != "backup":
+            parser.add_argument("--id", required=True)
+        if command == "snapshot":
+            parser.add_argument("--target", required=True)
+    elif command == "restore-config":
+        parser.add_argument("--source", required=True)
+        parser.add_argument("--target", required=True)
+        parser.add_argument("--boundary")
+    elif command == "git-rollback":
+        parser.add_argument("--repo", required=True)
+        parser.add_argument("--action", choices=("restore", "revert"), required=True)
+        parser.add_argument("--selected", required=True)
+    args = parser.parse_args(argv)
+    if command == "backup":
+        backup_gate(args)
+    elif command == "snapshot":
+        selected, _ = verify_snapshot(args.repo, args.id, args.profile, args.home, args.target)
+        print(selected)
+    elif command == "restore-knowledge":
+        restore_knowledge(args)
+    elif command == "restore-config":
+        restore_config(args.source, args.target, args.boundary)
+    elif command == "git-rollback":
+        git_rollback(args.repo, args.action, args.selected)
+
+
 def main():
-    commands = {"summary": summary, "snapshot": snapshot, "pin": pin,
+    commands = {"summary": summary, "snapshot-metadata": snapshot_metadata_input, "pin": pin,
                 "vectors": vectors, "vector-plan": vector_plan, "members": members,
                 "capture": capture, "captured": captured, "capture-path": capture_path,
-                "knowledge": knowledge, "truncate": truncate}
-    if len(sys.argv) < 2 or sys.argv[1] not in commands:
+                "knowledge": knowledge, "truncate": truncate, "truncate-isolated": truncate_isolated,
+                "archive-check": archive_check}
+    modern = {"backup", "snapshot", "restore-config", "git-rollback", "restore-knowledge"}
+    if len(sys.argv) < 2 or sys.argv[1] not in set(commands) | modern:
         sys.exit("usage: pi-upgrade-gates.py <command> [args]")
     try:
-        commands[sys.argv[1]](*sys.argv[2:])
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.DatabaseError) as error:
+        if sys.argv[1] in modern:
+            cli(sys.argv[1], sys.argv[2:])
+        else:
+            commands[sys.argv[1]](*sys.argv[2:])
+    except (OSError, ValueError, KeyError, TypeError, IndexError, sqlite3.DatabaseError, subprocess.CalledProcessError) as error:
         sys.exit("闸门失败：%s" % error)
 
 
