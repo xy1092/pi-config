@@ -134,6 +134,13 @@ test('the acceptance entry point refuses a flag that hides test cases', () => {
   for (const [where, args, env] of [
     ['NODE_OPTIONS', [], { NODE_OPTIONS: '--test-name-pattern=review-probe-no-match' }],
     ['NODE_OPTIONS', [], { NODE_OPTIONS: '--test-only' }],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '"--test-name-pattern=review-no-match"' }],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '"--test-only"' }],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '"--test-name""-pattern=review-no-match"' }],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '--test-name"-pattern=review-no-match"' }],
+    ['NODE_OPTIONS', [], { NODE_OPTIONS: '"--test-shard=100/100"' }],
+    ['arguments', ['--test-shard=100/100'], {}],
+    ['arguments', ['--test-shard', '100/100'], {}],
     ['arguments', ['--test-name-pattern=review-probe-no-match'], {}],
     ['arguments', ['--test-only'], {}],
     ['arguments', ['--test-skip-pattern=review'], {}],

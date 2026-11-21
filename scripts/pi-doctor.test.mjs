@@ -1127,6 +1127,8 @@ test('C4: a malformed percent escape does not disarm the path redaction', (t) =>
 
   for (const path of [
     '/' + encoded + '/%ZZ/v1',
+    '/' + encoded.replace(/%/g, '%252525'), // four encoding layers
+    '/' + encodeURIComponent(user + ':' + fake + '%2Ftail@remote.example'),
     '/' + encoded + '/%G1',
     '/bad%ZZ/' + encoded,
     // Encoded twice and then broken: the strict decoder gives up on the `%ZZ` too.
@@ -1290,6 +1292,10 @@ test('C6: without semver the version grammar is npm\'s, leading zeros and build 
     // leading zero, and a core number may not either.
     ['0.49.12-rc.01', '^0.49.12-rc.1', 'FAIL'],
     ['0.049.12', '^0.49.12', 'FAIL'],
+    ['9007199254740992.0.0', '>=0.49.12', 'FAIL'],
+    ['0.9007199254740992.0', '>=0.49.12', 'FAIL'],
+    ['0.49.9007199254740992', '>=0.49.12', 'FAIL'],
+    ['9007199254740991.0.0', '>=0.49.12', 'PASS'],
     // A valid range with build metadata, and a prerelease that really is inside it.
     ['0.49.12-rc.1', '^0.49.12-rc.1+build', 'PASS'],
     ['0.49.12-rc.4', '^0.49.12-rc.1+build', 'PASS'],

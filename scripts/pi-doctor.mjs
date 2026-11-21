@@ -373,11 +373,11 @@ function scrubUserinfo(text) {
  * Undo percent-encoding until the text stops changing.
  *
  * `%2540` is `%40` is `@`, so one decode pass is not enough to see a credential that was
- * encoded twice. Bounded on purpose: the input is a config string, not a fuzz target.
+ * encoded twice. Each successful round shortens the input, so reaching a fixed point terminates.
  */
 function decodeRepeatedly(value) {
   let current = String(value === undefined || value === null ? '' : value);
-  for (let round = 0; round < 3; round += 1) {
+  while (true) {
     let next;
     try {
       next = decodeURIComponent(current);
@@ -391,7 +391,7 @@ function decodeRepeatedly(value) {
 }
 
 /** Does this text contain the userinfo shape once percent-encoding is undone? */
-const USERINFO_IN_TEXT = /\/\/[^/?#\s]*@|[A-Za-z0-9._~%+-]+:[^\s/?#@]*@/;
+const USERINFO_IN_TEXT = /\/\/[^\s@]*@|[A-Za-z0-9._~%+-]+:[^\s@]*@/;
 
 /**
  * Decode every VALID percent escape and leave the rest literal - the decoder that cannot be
@@ -408,7 +408,7 @@ const USERINFO_IN_TEXT = /\/\/[^/?#\s]*@|[A-Za-z0-9._~%+-]+:[^\s/?#@]*@/;
  */
 function decodePercentLeniently(value) {
   let current = String(value === undefined || value === null ? '' : value);
-  for (let round = 0; round < 3; round += 1) {
+  while (true) {
     const next = current.replace(/%([0-9A-Fa-f]{2})/g, (match, hex) => String.fromCharCode(parseInt(hex, 16)));
     if (next === current) return current;
     current = next;
@@ -529,7 +529,10 @@ const SEMVER_STRICT = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9
 function parseVersionParts(value) {
   const match = SEMVER_STRICT.exec(String(value === undefined ? '' : value).trim());
   if (!match) return undefined;
-  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] };
+  const core = [Number(match[1]), Number(match[2]), Number(match[3])];
+  // npm semver rejects unsafe core integers and versions longer than its MAX_LENGTH.
+  if (String(value).trim().length > 256 || core.some((part) => !Number.isSafeInteger(part))) return undefined;
+  return { core, pre: match[4] };
 }
 
 function parseVersion(value) {

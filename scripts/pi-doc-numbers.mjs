@@ -404,9 +404,10 @@ export function judge({ doctor, tests, withTests, clamp, windows, discovery }) {
  *     the old `test-.+` alternative required a character after the dash and therefore missed
  *     `test-.mjs`. `.jsx`/`.tsx` are NOT discovered, so they stay out of the set.
  */
-const DISCOVERED_TEST_FILE = /^(?:.*\.test|.*-test|.*_test|test-.*|test)\.(?:js|cjs|mjs|ts|mts|cts)$/;
+const testExtensions = process.features.typescript ? 'js|cjs|mjs|ts|mts|cts' : 'js|cjs|mjs';
+const DISCOVERED_TEST_FILE = new RegExp('^(?:.*\\.test|.*-test|.*_test|test-.*|test)\\.(?:' + testExtensions + ')$');
 /** The `**\/test/**\/*` rule: any file with one of those extensions below a directory named `test`. */
-const JS_FILE = /\.(?:js|cjs|mjs|ts|mts|cts)$/;
+const JS_FILE = new RegExp('\\.(?:' + testExtensions + ')$');
 
 /** Every test file a bare `node --test` in this repo would run, relative to the agent dir. */
 export function discoveredTestFiles(root = AGENT) {

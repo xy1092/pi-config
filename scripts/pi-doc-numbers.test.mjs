@@ -338,7 +338,7 @@ test('the walker names exactly the files a real `node --test` enumerates', (t) =
   const write = (rel) => {
     const file = path.join(root, rel);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, 'export const probe = 1;\n');
+    fs.writeFileSync(file, '// discovery probe\n');
     return rel;
   };
 
@@ -365,24 +365,26 @@ test('the walker names exactly the files a real `node --test` enumerates', (t) =
     'a.test.d.mts.bak',
   ]) write(ignored);
 
-  const native = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
-    cwd: root, encoding: 'utf8', timeout: 120000,
-    // NODE_TEST_CONTEXT is inherited when this file itself runs under `node --test`; a child that
-    // sees it switches to the parent-runner protocol and prints NO TAP at all (it warns "run() is
-    // being called recursively within a test file. skipping running files"). Dropping it makes the
-    // enumeration identical whether the file is started by hand or by the runner.
-    env: { ...process.env, NODE_TEST_CONTEXT: undefined,
-      NODE_OPTIONS: '--test-name-pattern=zzz-no-match-in-this-directory' },
-  });
-  const discovered = [...new Set((String(native.stdout).match(/^(?:not )?ok \d+ - (.+)$/gm) || [])
-    .map((line) => line.replace(/^(?:not )?ok \d+ - /, '')))].sort();
-  assert.ok(discovered.length > 20, 'the probe directory must be non-trivial: ' + discovered.length);
+  for (const flags of [[], ['--no-experimental-strip-types']]) {
+    const env = { ...process.env, NODE_TEST_CONTEXT: undefined,
+      NODE_OPTIONS: '"--test-name-pattern=zzz-no-match-in-this-directory"' };
+    const native = spawnSync(process.execPath, [...flags, '--test', '--test-reporter=tap'], {
+      cwd: root, encoding: 'utf8', timeout: 120000, env,
+    });
+    assert.equal(native.status, 0, native.stdout + native.stderr);
+    const discovered = [...new Set((String(native.stdout).match(/^(?:not )?ok \d+ - (.+)$/gm) || [])
+      .map((line) => line.replace(/^(?:not )?ok \d+ - /, '')))].sort();
+    const walker = spawnSync(process.execPath, [...flags, '--input-type=module', '-e',
+      'import {discoveredTestFiles} from ' + JSON.stringify(new URL('./pi-doc-numbers.mjs', import.meta.url).href)
+      + '; console.log(JSON.stringify(discoveredTestFiles(' + JSON.stringify(root) + ')))'], {
+      encoding: 'utf8', timeout: 30000, env,
+    });
+    assert.equal(walker.status, 0, walker.stderr);
+    const selected = expected.filter((file) => flags.length === 0 || !/\.(?:ts|mts|cts)$/.test(file)).sort();
+    assert.deepEqual(JSON.parse(walker.stdout), selected, 'walker flags: ' + flags);
+    assert.deepEqual(discovered, selected, 'real Node flags: ' + flags);
+  }
 
-  assert.deepEqual(discoveredTestFiles(root), expected.sort(),
-    'the walker must name exactly what `node --test` discovered');
-  // And the oracle itself is not empty: without this the deepEqual above could pass on two
-  // equally wrong lists (which is exactly how the extension set rotted).
-  assert.deepEqual(discovered, expected.sort(), 'Node and the fixture disagree: ' + discovered.join(', '));
 });
 
 test('the shipped list is exactly what bare node --test discovers', () => {

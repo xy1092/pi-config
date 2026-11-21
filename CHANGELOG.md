@@ -1,5 +1,13 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-21 - review-3 代码修复：验收过滤入口、凭据编码、semver 整数边界、Node TS 发现开关
+
+- `run-tests.sh` 拒绝引号包裹的 `NODE_OPTIONS` 过滤选项与 `--test-shard`（也拒绝只重跑失败项的选项）；原命令的零用例绿灯修前退出 0，修后启动测试前退出 2。负例固化在 `docs-commands.test.mjs` 的验收入口用例。
+- URL 路径按百分号解码至不再变化，凭据形状允许密码含解码后的斜杠；四层编码、密码中 `%2F` 的真实 `--modules magpie --json` 入口修前泄露合成密码，修后只输出路径占位。普通中文编码路径仍保留。
+- 无 semver 分支校验核心版本整数的安全范围与 npm 的长度上限；`9007199254740992.0.0` 对 `>=0.49.12` 修前 fallback PASS/退出 0、已装 semver FAIL/退出 1，修后均 FAIL/退出 1，安全边界控制仍 PASS。负例覆盖 major/minor/patch。
+- walker 依照 `process.features.typescript` 决定 TS 扩展名，真实 Node 用同一目录比较默认模式与 `--no-experimental-strip-types`，两种模式均与 walker 逐文件一致；测试使用带引号的 `NODE_OPTIONS`，同时验证 Node 的解析行为。
+- `TMPDIR=/home/xy/tmp timeout 240 node scripts/pi-doc-numbers.mjs`：doctor default 28（24 PASS / 4 WARN / 0 FAIL）、core 22（19/3/0）、memory 5（4/1/0）、magpie 1（1/0/0）；8 个测试文件 **137/137**（62、4、8、4、3、19、20、17），discovery 8/8。独立代码测试 79/79；测试后 `pgrep -c -f 'node --test'` 输出 0。
+
 ## 2026-11-21 - 第九轮复审文档项：知识库回滚闸门认库、配置原子替换、向量文件规范化、快照按 host 筛、Nix 验收按已装代码取代际
 
 - 证据（知识库回滚闸门接受不可用的快照）修前把两个闸门单独拿出来跑：一张只有 `documents` 表的普通 SQLite 库 → 旧 SQLite 闸门打印 `knowledge.db 可用，表：documents` 并退出 **0**；`packages` 同时列 `npm:pi-knowledge@0.12.0` 与 `npm:pi-knowledge@0.15.0` → 旧 `want in packages` 闸门打印 `settings.json 的 packages 钉着 npm:pi-knowledge@0.12.0` 并退出 **0**。修后同一个库：`回滚中止：documents.db 缺少知识库的表 chunks, knowledge_bases, schema_version（实际有：documents）`、退出 1；同一份配置：`pi-knowledge 必须恰好一条且是 npm:pi-knowledge@0.12.0（实际是 ['npm:pi-knowledge@0.12.0', 'npm:pi-knowledge@0.15.0']）`、退出 1。三张必填表取自 0.12.0 自己的 `SCHEMA_SQL`（`npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js:8-46`）。

@@ -21,10 +21,16 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-for hidden in --test-name-pattern --test-skip-pattern --test-only; do
+# Match the flag spelling independently of shell/Node quoting. NODE_OPTIONS has its own
+# double-quote grammar; a whitespace-only shell match missed quoted options entirely.
+for hidden in --test-name-pattern --test-skip-pattern --test-only --test-shard --test-rerun-failures; do
   for source in "NODE_OPTIONS=${NODE_OPTIONS:-}" "arguments=$*"; do
-    case " ${source#*=} " in
-      *" $hidden"*|*" $hidden="*)
+    # Node joins quoted option fragments; strip quoting before checking the spelling.
+    normalised=${source#*=}
+    normalised=${normalised//\"/}
+    normalised=${normalised//\\/}
+    case "$normalised" in
+      *"$hidden"*)
         echo "run-tests: $hidden (from ${source%%=*}) hides test cases, so a green run would" >&2
         echo "run-tests: not mean the suite passed; refusing to run. Name the files instead." >&2
         exit 2
