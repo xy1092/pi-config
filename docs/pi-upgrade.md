@@ -8,7 +8,9 @@
 cd ~/.pi/agent
 node scripts/pi-doctor.mjs                                     # 人读
 mkdir -p "$HOME/tmp"
-node scripts/pi-doctor.mjs --json > "$HOME/tmp/doctor-before.json" # 存档对比
+REPORT=$(mktemp "$HOME/tmp/doctor-$(date +%Y%m%dT%H%M%S)-XXXXXX.json")
+node scripts/pi-doctor.mjs --json > "$REPORT"                  # 每次独立存档，保留升级前后报告
+printf '体检报告：%s\n' "$REPORT"
 node scripts/pi-doctor.mjs --modules core | tail -1             # 分组复核
 node scripts/pi-doctor.mjs --modules memory | tail -1
 ```
@@ -63,6 +65,9 @@ done
 含 `NODE_OPTIONS` 的引号和拼接引号形式；`--help` / `--version` 等提前退出模式也会被拒。
 入口只接受 `--test-reporter=tap`、`--test-reporter=spec` 和 `--no-experimental-strip-types`；
 `NODE_OPTIONS` 只允许空值或单个 `--no-experimental-strip-types`，其他选项失败关闭。
+入口还会拒绝任何非空的 `NODE_TEST_CONTEXT`（包括 `1`、`child-v8`）：这是 Node 内部测试
+worker 的标记，继承它会打印 `skipping running files` 并退出 0。最终输出还必须带非零用例汇总，
+没有汇总或用例数为零都退出非零；测试临时输出只放在 `~/tmp`。
 要跑子集就点名文件，不要拿它的数字当整个套件。
 
 | 文件 | 用例数 | 覆盖的检查 | 负例来源 |
@@ -73,9 +78,9 @@ done
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
-| `scripts/docs-commands.test.mjs` | 30 | 文档 bash 围栏语法、粘贴规则、真实 Git HEAD/索引恢复、Node 过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS 与三处包 pin 闸门、配置备份名冲突与原子替换、向量路径规范化及硬链接拒绝 | review-3 原负例；熔断复审：tag/help/version 零用例、缺成功 ID、未来旧快照、FTS 触发器/关联/索引损坏、硬链接与路径示例 |
+| `scripts/docs-commands.test.mjs` | 33 | 文档源码及渲染后的 Bash 语法、粘贴规则、真实 Git HEAD/索引恢复、Node 环境与过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS/向量与三处包 pin 闸门、配置原子替换、向量隔离、报告独立存档与生产目录清理 | review-3 原负例；review-sol-2：NODE_TEST_CONTEXT、零汇总、PYTHONOPTIMIZE、部分路径、缺失/短读/错配向量、同秒报告与隔离变量遗留 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
-| **合计** | **147** | | |
+| **合计** | **150** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -182,7 +187,7 @@ git revert --no-edit "$SHA"
 
 ```bash
 # 任何一步失败就停：旧版没有这个，`restic backup` 非零退出后整块仍打印旧 ID、退出 0；
-# python 在“没有匹配快照”时 assert 失败，旧版也把那个非零丢掉了。
+# Python 闸门失败时立即停止；PYTHONOPTIMIZE 不会关闭这些显式检查。
 set -euo pipefail
 REPO=/run/media/xy/shandisk/restic-nixos
 # `--ready` 失败（介质没人、仓库不可用）时显式退出：旧版把它的退出码丢了，预检失败仍然接着跑
@@ -193,26 +198,31 @@ if ! ~/.pi/agent/scripts/backup-restic.sh --ready; then
 fi
 # 取本次 backup 的 summary，不能重新查询“最新”：旧快照的时间可能偏到未来。
 unset SNAP
-BACKUP_SNAP=$(restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade --json | python3 -c '
-import json, sys
-
-ids = [row.get("snapshot_id") for row in map(json.loads, filter(None, map(str.strip, sys.stdin)))
-       if row.get("message_type") == "summary"]
-assert len(ids) == 1 and isinstance(ids[0], str) and ids[0], "backup 没有唯一的 snapshot_id"
-print(ids[0])')
+GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
+for source in "$HOME/.pi/agent" "$HOME/.config/cortexkit"; do
+  test -d "$source" || { echo "缺少备份源：$source" >&2; exit 1; }
+done
+BACKUP_SNAP=$(restic -r "$REPO" backup ~/.pi/agent ~/.config/cortexkit --tag pre-upgrade --json | python3 "$GATES" summary)
 # backup 退出 3（源文件读取不全）仍可能生成不完整快照和 summary；pipefail 使赋值失败并停止。
 # 退出 11 表示仓库被锁，同样停止；不能只靠“出现 summary”判定成功。
-# 空 ID 会让后面的 restore 用错快照（python 已经 assert 过，这里再防一次变量为空）
+# 空 ID 会让后面的 restore 用错快照（Python 已显式拒绝，这里再防一次变量为空）
 : "${BACKUP_SNAP:?没有拿到本次完整备份的 ID}"
 restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F 'pre-upgrade'
 restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F '/home/xy/.pi/agent'
 restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$(hostname)"
+restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$(hostname)" pre-upgrade "$BACKUP_SNAP" "$HOME/.pi/agent" "$HOME/.config/cortexkit" >/dev/null
 SNAP=$BACKUP_SNAP
 : "${SNAP:?没有完成本次备份}"
 echo "$SNAP"
 ```
 
 标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
+
+备份前要求两处源目录都存在，备份后用 JSON 校验本次 ID 的完整路径集、host 和 tag，
+全部通过后才发布 `$SNAP`。Restic 对部分缺失路径可能只打印 `does not exist, skipping`
+却退出成功，单靠退出码和 agent 路径命中不足以证明双路径备份完整。
+共享闸门源码是 `scripts/pi-upgrade-gates.py`，所有判断都用显式 `if` 与 `sys.exit`，
+`PYTHONOPTIMIZE=1` 下仍拒绝错误 ID、`latest`、host、tag 与路径；Bash 块中不嵌入 Python。
 
 `--latest 1` 单独用会返回**多条**：restic 默认按 host+paths 分组，`/home/xy/.pi/agent` 与
 `~/.pi/agent/magic-context-storage`、`~/.pi/knowledge` 这些路径各成一组，每组都给你一条。实测
@@ -247,17 +257,8 @@ set -euo pipefail                      # 任何一步失败就停，下面的替
 REPO=/run/media/xy/shandisk/restic-nixos   # 单独执行这段时也要有；交互 shell 里没有 $RESTIC_REPOSITORY
 # 保留备份块已经确认的本次 ID。缺失时中止；不能重新挑一个时间更晚的旧快照。
 : "${SNAP:?先执行备份块；换 shell 时填入该块退出 0 后保存的成功 ID}"
-restic -r "$REPO" snapshots "$SNAP" --json | python3 -c '
-import json, sys
-host, tag, selected, *paths = sys.argv[1:]
-want = sorted(paths)
-rows = json.load(sys.stdin)
-assert len(rows) == 1, "本次成功 ID 必须唯一"
-row = rows[0]
-assert row["id"].startswith(selected), "快照 ID 不符"
-assert row["hostname"] == host and sorted(row["paths"]) == want, "快照 host/paths 不符"
-assert tag in row.get("tags", []), "快照标签不符"
-print(row["id"])' "$(hostname)" pre-upgrade "$SNAP" /home/xy/.pi/agent /home/xy/.config/cortexkit
+GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
+restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" snapshot "$(hostname)" pre-upgrade "$SNAP" /home/xy/.pi/agent /home/xy/.config/cortexkit
 : "${SNAP:?没有本次成功 ID}"
 echo "$SNAP"
 # 复核这条快照自己的 tags、paths 与 host（不是根据分组名猜的；0.18.1 里查单条是 snapshots ID，

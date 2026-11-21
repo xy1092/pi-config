@@ -70,25 +70,33 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    # 退出 3 时仍可能有不完整快照和 summary，pipefail 会让赋值失败；11 是仓库被锁。
    unset SNAP                 # 失败后不能沿用上一轮的成功 ID
    SETTINGS=$HOME/.pi/agent/settings.json
-   BACKUP_SNAP=$(restic -r "$REPO" backup "$KB" "$SETTINGS" --tag "$TAG" --json | python3 -c '
-import json, sys
-
-ids = [row.get("snapshot_id") for row in map(json.loads, filter(None, map(str.strip, sys.stdin)))
-       if row.get("message_type") == "summary"]
-assert len(ids) == 1 and isinstance(ids[0], str) and ids[0], "backup 没有唯一的 snapshot_id"
-print(ids[0])')
+   GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
+   for source in "$KB" "$SETTINGS"; do
+     test -e "$source" || { echo "缺少备份源：$source" >&2; exit 1; }
+   done
+   # 已有条目的向量必须在快照前齐全；还原后再查一次，防止残缺快照替换当前库。
+   python3 "$GATES" vectors "$KB"
+   BACKUP_SNAP=$(restic -r "$REPO" backup "$KB" "$SETTINGS" --tag "$TAG" --json | python3 "$GATES" summary)
    : "${BACKUP_SNAP:?没有拿到本次备份的快照 ID}"
    # 后置核对成功后才公布 SNAP；回滚只使用这次成功备份的 ID，不重新选择最新快照。
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$TAG"
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$HOST"
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$KB"
    restic -r "$REPO" snapshots "$BACKUP_SNAP" | grep -F "$SETTINGS"
+   restic -r "$REPO" snapshots "$BACKUP_SNAP" --json | python3 "$GATES" snapshot "$HOST" "$TAG" "$BACKUP_SNAP" "$KB" "$SETTINGS" >/dev/null
    SNAP=$BACKUP_SNAP
    : "${SNAP:?没有完成双路径备份}"
    echo "$SNAP 已落盘（tag=$TAG host=$HOST paths=$KB,$SETTINGS）"
    ```
 
-   打印出一条 ID、并且路径与 host 核对都命中，才说明本次双路径备份成功。
+   打印出一条 ID、并且精确路径集、tag 与 host 的 JSON 核对全部通过，才说明本次双路径备份成功。
+   所有 Pi 进程必须已退出，防止备份期间 SQLite/WAL 与向量并发变化。
+   `scripts/pi-upgrade-gates.py vectors` 按已装 0.12.0 的 `engine.js:vectorPathFor` 和
+   `embedding/vectors.js` 校验每个非空 KB 的 `<id>.bin`：chunk_count、数据库条目数、
+   向量头的 count/dimension 和实际文件长度必须一致。缺失/短读/错配都在备份前停止；
+   回滚的 `knowledge` 闸门还会对还原产物重做同一检查，失败时不执行任何生产目录移动。
+   Python 判断均为显式 `if` + `sys.exit`，不会被 `PYTHONOPTIMIZE=1` 关闭。
+   Bash 围栏调用独立脚本，渲染页面整块复制后可执行。
    保存该成功 ID；同标签可能还有 exit 3 留下的不完整快照，不能据标签或时间推断完整性。
    不要用 `--latest 1` 选“最新那条”：它按 host+paths 分组
    （`snapshots --help`：`--latest n  only show the last n snapshots for each host and path`），
@@ -165,19 +173,7 @@ print(ids[0])')
    esac
    # 对实际打开的 inode 检查硬链接数，再通过同一 fd 截断；路径解析看不出硬链接。
    # O_NOFOLLOW 拒绝检查后被换成的符号链接，fstat/ftruncate 避免重新按路径打开。
-   python3 - "$VEC" <<'PY'
-   import os, stat, sys
-
-   fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-   try:
-       info = os.fstat(fd)
-       if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-           sys.exit("refusing: 向量必须是只有一个硬链接的普通文件")
-       os.ftruncate(fd, info.st_size // 2)
-       print(os.fstat(fd).st_size)
-   finally:
-       os.close(fd)
-   PY
+   python3 "$HOME/.pi/agent/scripts/pi-upgrade-gates.py" truncate "$VEC"
    ```
 
 3. 再搜
@@ -220,7 +216,16 @@ print(ids[0])')
 3. 隔离构建新版本（`ONNXRUNTIME_NODE_INSTALL=skip npm ci && npm run build`，不要在
    `~/.pi/agent/npm` 里原地构建）
 4. 先只改 `PI_KNOWLEDGE_DIR` 指向的隔离库做一次全流程（add/update/search/status/doctor）
-5. 改 `settings.json` 的 `packages` 版本 → 启动 Pi → `knowledge_status` 看 schema 版本
+5. 在同一 shell 先清掉隔离目录覆盖，再改 `settings.json` 的 `packages` 版本 → 启动 Pi → `knowledge_status` 看 schema 版本：
+
+   ```bash
+   unset PI_KNOWLEDGE_DIR OMP_KNOWLEDGE_DIR PI_CODING_AGENT_DIR OMP_CODING_AGENT_DIR
+   # 用已装包的实际解析函数确认即将打开生产库；环境残留导致偏离时停止。
+   cd ~/.pi/agent
+   RESOLVED=$(node --input-type=module -e 'import { getDefaultKnowledgeDir } from "./npm/node_modules/pi-knowledge/dist/src/storage/sqlite.js"; console.log(getDefaultKnowledgeDir())')
+   test "$RESOLVED" = "$HOME/.pi/knowledge" || { echo "知识库目录不符：$RESOLVED" >&2; exit 1; }
+   ```
+
 6. 对 3 个真实项目各跑一次 `knowledge_search`，与前置步骤 3 的已知答案对照表比对文件名与行号
 
 ## 回滚
@@ -232,17 +237,8 @@ REPO=/run/media/xy/shandisk/restic-nixos
 HOST=$(hostname)         # 外机用同路径同标签备份过，host 是唯一能把它分开的字段
 # 1. 只复用完整备份块成功公布的 ID；缺失时停止，禁止按标签/时间回退到不完整快照。
 : "${SNAP:?先执行双路径备份块；换 shell 时填入该块退出 0 后保存的成功 ID}"
-restic -r "$REPO" snapshots "$SNAP" --json | python3 -c '
-import json, sys
-host, tag, selected, *paths = sys.argv[1:]
-want = sorted(paths)
-rows = json.load(sys.stdin)
-assert len(rows) == 1, "本次成功 ID 必须唯一"
-row = rows[0]
-assert row["id"].startswith(selected), "快照 ID 不符"
-assert row["hostname"] == host and sorted(row["paths"]) == want, "快照 host/paths 不符"
-assert tag in row.get("tags", []), "快照标签不符"
-print(row["id"])' "$HOST" pre-knowledge-upgrade "$SNAP" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json
+GATES=$HOME/.pi/agent/scripts/pi-upgrade-gates.py
+restic -r "$REPO" snapshots "$SNAP" --json | python3 "$GATES" snapshot "$HOST" pre-knowledge-upgrade "$SNAP" /home/xy/.pi/knowledge /home/xy/.pi/agent/settings.json
 : "${SNAP:?没有本次成功 ID}"
 echo "$SNAP"
 # 2. 复核这条快照自己的标签、路径与 host（不根据分组名猜；0.18.1 查单条是 `snapshots ID`，
@@ -264,102 +260,9 @@ restored_settings="$TMPROOT/home/xy/.pi/agent/settings.json"
 test -d "$restored"
 test -s "$restored/knowledge.db"
 test "$(stat -c %s "$restored/knowledge.db")" -ge 512
-python3 - "$restored/knowledge.db" <<'PY'
-# `mode=ro&immutable=1`：只读地真打开一次，不建 -shm/-wal（备份前已退出 Pi，快照里没有 WAL）。
-# 伪库在这里就会报错：头对、内容不对的文件得到 `file is not a database` 或 `database disk image is malformed`。
-import re, sqlite3, sys, uuid
-
-# 按 0.12.0 的 SCHEMA_SQL 校验表和必需列（已装 sqlite.js），并检查唯一版本记录、外键和 FTS。
-# 只有同名表（例如每张表仅有 id）仍会让旧版启动查询失败，不能作为回滚点。
-required = {
-    "schema_version": "version".split(),
-    "knowledge_bases": "id name description source_path source_type source_options created_at updated_at chunk_count file_count embedding_model embedding_signature embedding_dimension status".split(),
-    "chunks": "id kb_id content_hash content content_tokenized file_path file_type start_line end_line metadata_json indexed_at".split(),
-    "indexing_jobs": "kb_id operation status phase message started_at updated_at last_progress_at processed_files processed_chunks total_files skipped_total added_chunks removed_chunks unchanged_chunks error_message".split(),
-    "symbols": "id kb_id name normalized_name kind file_path file_type start_line end_line container_name signature text metadata_json indexed_at".split(),
-    "chunks_fts": "content_tokenized".split(),
-}
-try:
-    con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro&immutable=1", uri=True)
-    tables = [row[0] for row in con.execute("select name from sqlite_master where type = 'table'")]
-    verdict = con.execute("pragma quick_check").fetchone()[0]
-except sqlite3.DatabaseError as error:
-    sys.exit("回滚中止：%s 不是可用的 SQLite 库（%s）" % (sys.argv[1], error))
-if verdict != "ok":
-    sys.exit("回滚中止：%s 的 quick_check 是 %r" % (sys.argv[1], verdict))
-if not tables:
-    sys.exit("回滚中止：%s 里没有任何表（空库不能当回滚点）" % sys.argv[1])
-missing = sorted(set(required) - set(tables))
-if missing:
-    sys.exit("回滚中止：%s 缺少知识库的表 %s（实际有：%s）"
-             % (sys.argv[1], ", ".join(missing), ", ".join(tables)))
-# 表名相同不代表旧版本能查询：必须有旧版实际使用的列和已知 schema 版本。
-for table, columns in required.items():
-    actual = {row[1] for row in con.execute("pragma table_info(%s)" % table)}
-    absent = sorted(set(columns) - actual)
-    if absent:
-        sys.exit("回滚中止：%s 缺少列 %s" % (table, ", ".join(absent)))
-versions = con.execute("select version from schema_version").fetchall()
-if versions != [(5,)]:
-    sys.exit("回滚中止：0.12.0 需要 schema_version=5 的唯一记录，实际 %r" % (versions,))
-if con.execute("pragma foreign_key_check").fetchall():
-    sys.exit("回滚中止：知识库有外键损坏")
-try:
-    # FTS5 的外部内容表和三个同步触发器缺一不可。只做一次空 MATCH 证明不了索引完整。
-    sql = con.execute("select sql from sqlite_master where name='chunks_fts'").fetchone()[0]
-    compact = re.sub(r"\s+", "", sql).lower()
-    expected = "createvirtualtablechunks_ftsusingfts5(content_tokenized,content=chunks,content_rowid=rowid)"
-    if compact != expected:
-        sys.exit("回滚中止：FTS 必须关联 chunks 的 content_tokenized/rowid")
-    triggers = {row[0] for row in con.execute("select name from sqlite_master where type='trigger' and tbl_name='chunks'")}
-    if not {"chunks_ai", "chunks_ad", "chunks_au"} <= triggers:
-        sys.exit("回滚中止：FTS 缺少同步触发器")
-    # 只在内存副本上执行 FTS 完整性与增/改/删探针，快照文件始终只读。
-    probe = sqlite3.connect(":memory:")
-    con.backup(probe)
-    probe.execute("insert into chunks_fts(chunks_fts, rank) values('integrity-check', 1)")
-    token = "rollbackprobe" + uuid.uuid4().hex
-    probe.execute("insert into knowledge_bases(id,name,created_at,updated_at) values(?,?,0,0)", (token, token))
-    probe.execute("insert into chunks(id,kb_id,content_hash,content,content_tokenized,file_path,indexed_at) values(?,?,?,?,?,?,0)",
-                  (token, token, token, token, token, token))
-    rowid = probe.execute("select rowid from chunks where id=?", (token,)).fetchone()[0]
-    def matches(word):
-        return probe.execute("select rowid from chunks_fts where chunks_fts match ?", (word,)).fetchall()
-    if matches(token) != [(rowid,)]:
-        sys.exit("回滚中止：FTS INSERT 同步失败")
-    newer = token + "updated"
-    probe.execute("update chunks set content_tokenized=? where id=?", (newer, token))
-    if matches(token) or matches(newer) != [(rowid,)]:
-        sys.exit("回滚中止：FTS UPDATE 同步失败")
-    probe.execute("delete from chunks where id=?", (token,))
-    if matches(newer):
-        sys.exit("回滚中止：FTS DELETE 同步失败")
-except sqlite3.DatabaseError as error:
-    sys.exit("回滚中止：FTS 完整性或同步检查失败（%s）" % error)
-print("knowledge.db 可用，表：" + ", ".join(tables))
-PY
+python3 "$GATES" knowledge "$restored"
 test -s "$restored_settings"
-python3 - "$restored_settings" <<'PY'
-import json, sys
-
-want = "npm:pi-knowledge@0.12.0"
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except ValueError as error:
-    sys.exit("回滚中止：%s 不是合法 JSON（%s）" % (sys.argv[1], error))
-packages = data.get("packages") if isinstance(data, dict) else None
-if not isinstance(packages, list):
-    sys.exit("回滚中止：%s 没有 packages 列表（实际是 %r）" % (sys.argv[1], packages))
-# pi-knowledge 这一条必须**恰好一条**且正是 want：`want in packages` 的写法在同时列出
-# `npm:pi-knowledge@0.12.0` 与 `npm:pi-knowledge@0.15.0` 时也过，而那样 Pi 起哪个版本不确定。
-sources = [entry.get("source") if isinstance(entry, dict) else entry for entry in packages]
-pins = [source for source in sources if isinstance(source, str)
-        and (source == "npm:pi-knowledge" or source.startswith("npm:pi-knowledge@"))]
-if pins != [want]:
-    sys.exit("回滚中止：%s 的 packages 里 pi-knowledge 必须恰好一条且是 %s（实际是 %r）"
-             % (sys.argv[1], want, pins))
-print("settings.json 的 packages 钉着 " + want)
-PY
+python3 "$GATES" pin "$restored_settings"
 # 5. 旧库先挪到一个**本次新建**的备份名：固定的 .pre-restore 若已存在，mv 会按目录语义
 #    把旧库塞到它里面（实测 .pre-restore/knowledge/knowledge.db），回滚点就不是你以为的那个路径。
 #    第二步失败时把旧库搬回去，不留“库已经不在了”的中间态。
@@ -392,36 +295,12 @@ settings_bail() {
 }
 cp -a "$SETTINGS" "$SETTINGS_OLD" || settings_bail "settings.json 备份失败"
 cp -a "$restored_settings" "$NEW" || settings_bail "settings.json 临时副本写入失败"
-if ! python3 - "$NEW" <<'PY'
-import json, sys
-
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-packages = data.get("packages") if isinstance(data, dict) else None
-if not isinstance(packages, list):
-    sys.exit("packages 必须是列表")
-sources = [entry.get("source") if isinstance(entry, dict) else entry for entry in packages]
-pins = [source for source in sources if isinstance(source, str)
-        and (source == "npm:pi-knowledge" or source.startswith("npm:pi-knowledge@"))]
-if pins != ["npm:pi-knowledge@0.12.0"]:
-    sys.exit("临时文件不是 0.12.0 的配置：%r" % (pins,))
-PY
-then
+if ! python3 "$GATES" pin "$NEW"; then
   settings_bail "settings.json 临时文件校验失败"
 fi
 # 同目录 rename：目标要么是旧的整份、要么是新的整份，不会出现“写了一半”的文件
 mv -f "$NEW" "$SETTINGS" || settings_bail "settings.json 原子替换失败"
-python3 - "$SETTINGS" <<'PY'
-import json, sys
-
-packages = json.load(open(sys.argv[1], encoding="utf-8")).get("packages")
-if not isinstance(packages, list):
-    sys.exit("packages 必须是列表")
-sources = [entry.get("source") if isinstance(entry, dict) else entry for entry in packages]
-pins = [source for source in sources if isinstance(source, str)
-        and (source == "npm:pi-knowledge" or source.startswith("npm:pi-knowledge@"))]
-assert pins == ["npm:pi-knowledge@0.12.0"], pins
-print("settings.json 已回到 npm:pi-knowledge@0.12.0")
-PY
+python3 "$GATES" pin "$SETTINGS"
 # 重启 Pi；确认新的 ~/.pi/knowledge 能搜到已知关键词后再删 "$OLD" 与 "$SETTINGS_OLD"
 
 ```
@@ -429,7 +308,8 @@ PY
 旧版这段是 `rm -rf ~/.pi/knowledge && mv ...`：restore 失败、`$SNAP` 为空或还原出来的是
 空目录时，`rm -rf` 先把生产库删了才轮到 `mv` 失败，旧库同时消失。现在删/移都在
 `set -e` + 五道闸门之后（目录存在、库非空且≥512 字节、库能被 SQLite 打且 `quick_check` 为
-`ok` **且具备 0.12.0 的表、必需列、schema 版本、关联 chunks 的 FTS、完整索引与增改删同步**、`settings.json` 存在且
+`ok` **且具备 0.12.0 的表、必需列、schema 版本、关联 chunks 的 FTS、完整索引与增改删同步，
+以及每个非空 KB 对应的向量文件（头部 count/dimension 与数据库一致、长度完整）**、`settings.json` 存在且
 `packages` 里 pi-knowledge **恰好一条**且正是 `npm:pi-knowledge@0.12.0`），旧库留成
 一个带时间戳的 `~/.pi/knowledge.pre-restore.<时间>`；第二步 `mv` 失败会把旧库搬回去再 `exit 1`。
 `settings.json` 用“暂存→校验→原子 `mv`”，**不**直接写目标：旧写法 `cp -a` 把目标写坏后返回 11，
