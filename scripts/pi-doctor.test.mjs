@@ -874,7 +874,7 @@ test('C4: the magpie provider line never echoes a synthetic credential either', 
     const result = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
     const entry = providerEntry(result);
     assert.equal(entry.status, 'FAIL', 'a non-loopback baseUrl is a FAIL: ' + JSON.stringify(baseUrl));
-    assert.match(entry.detail, /not a loopback http URL/);
+    assert.match(entry.detail, /not a loopback http\(s\) URL/);
     assert.equal(result.stdout.includes(fake), false,
       'the magpie provider item must not echo the credential for ' + JSON.stringify(baseUrl));
     assert.equal(entry.detail.includes(fake), false, 'the detail must not echo it: ' + entry.detail);
@@ -1056,6 +1056,146 @@ test('C7: the role verdict follows the loader for every description shape', (t) 
   assert.match(spaces.entry.detail, /whitespace only/);
 
   // Control: the shipped description still passes.
+  fs.writeFileSync(file, original);
+  assert.equal(statusOf(run(['--json', '--agent-dir', dir]).report, 'role files'), 'PASS');
+});
+
+// ------------------------------------------- sixth review round (C4, C6, C7, protocol)
+// The BLOCKERs of that round were shapes the previous round's strips did not cover: an OAuth
+// fragment, a userinfo that one missing slash pushes into the path, a URL scheme nobody
+// measured, a prerelease the hand-rolled comparator truncated, and a duplicate `name:` whose
+// last line the loader keeps while the doctor read the first.
+
+test('C4: an OAuth fragment and a one-slash userinfo path never echo the credential', (t) => {
+  const dir = fixture(t);
+  const fake = 'synth' + 'omatic' + '-key-4711';
+  const models = path.join(dir, 'models.json');
+  const config = JSON.parse(fs.readFileSync(models, 'utf8'));
+  const provider = config.providers.magpie;
+  provider.apiKey = '$HOME';
+  const providerEntry = (result) => result.report.results.find((item) => item.label === 'magpie provider');
+
+  for (const baseUrl of [
+    // An implicit-grant fragment: the URL parser keeps it out of `search`, so the query
+    // redaction never saw it and the old line printed `#access_token=...` verbatim.
+    'http://127.0.0.1:3425/v1#access_token=' + fake,
+    'http://127.0.0.1:3425/v1#password=' + fake,
+    // One slash short of an authority: `user:pw@host` becomes part of the PATH, where
+    // `url.username = ''` and the `//...@` strip both do nothing.
+    'http:/127.0.0.1:3425/v1/alice:' + fake + '@x',
+    'http://127.0.0.1:3425/v1?next=/alice:' + fake + '@x',
+  ]) {
+    provider.baseUrl = baseUrl;
+    fs.writeFileSync(models, JSON.stringify(config, null, 2));
+    const result = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+    const entry = providerEntry(result);
+    assert.equal(entry.status, 'PASS', 'the host is loopback, so the verdict stays PASS');
+    assert.equal(result.stdout.includes(fake), false,
+      'no diagnostic may echo the credential for ' + JSON.stringify(baseUrl) + ': ' + entry.detail);
+    assert.equal(entry.detail.includes(fake), false, 'the detail must not echo it: ' + entry.detail);
+    assert.match(entry.detail, /<redacted>|%3Credacted%3E/);
+  }
+});
+
+test('C9 protocol: a non-http magpie baseUrl fails instead of passing on its hostname', (t) => {
+  // The review set providers.magpie.baseUrl to `ftp://127.0.0.1/v1`: loopback hostname, so the
+  // old host-only test returned true and the doctor printed PASS for an endpoint that cannot
+  // serve a POST, while the same line's redaction called the URL "not an absolute http(s) URL".
+  const dir = fixture(t);
+  const models = path.join(dir, 'models.json');
+  const config = JSON.parse(fs.readFileSync(models, 'utf8'));
+  config.providers.magpie.apiKey = '$HOME';
+
+  for (const [baseUrl, scheme] of [['ftp://127.0.0.1/v1', 'ftp:'], ['file://127.0.0.1/v1', 'file:']]) {
+    config.providers.magpie.baseUrl = baseUrl;
+    fs.writeFileSync(models, JSON.stringify(config, null, 2));
+    const result = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+    const entry = result.report.results.find((item) => item.label === 'magpie provider');
+    assert.equal(entry.status, 'FAIL', baseUrl + ' is not an http endpoint');
+    assert.match(entry.detail, /not a loopback http\(s\) URL \(scheme /);
+    assert.ok(entry.detail.includes('scheme ' + scheme), 'the scheme must be named: ' + entry.detail);
+    assert.equal(result.status, 1);
+  }
+
+  // Control: the same host over http still passes, so the FAIL is about the scheme.
+  config.providers.magpie.baseUrl = 'http://127.0.0.1:3425/v1';
+  fs.writeFileSync(models, JSON.stringify(config, null, 2));
+  const ok = run(['--json', '--agent-dir', dir, '--modules', 'magpie']);
+  assert.equal(ok.report.results.find((item) => item.label === 'magpie provider').status, 'PASS');
+  assert.equal(ok.status, 0);
+});
+
+test('C6: without semver a prerelease never satisfies a non-prerelease range', (t) => {
+  // The review installed 0.49.12-beta.1 and declared `^0.49.12` / `0.49.12-beta.99`. The
+  // installed semver.satisfies says false for both; the fallback comparator dropped `-beta.1`
+  // in parseVersion() and compared 0.49.12 to 0.49.12, so the doctor said PASS and exited 0.
+  const dir = fixture(t);
+  const name = '@cortexkit/pi-magic-context';
+  const lockOf = (version) => JSON.stringify({
+    lockfileVersion: 3, packages: { ['node_modules/' + name]: { version } },
+  });
+  const declared = (range) => {
+    fs.writeFileSync(path.join(dir, 'vendor', 'package.json'), JSON.stringify({ dependencies: { [name]: range } }));
+    const result = run(['--json', '--agent-dir', dir, '--modules', 'memory']);
+    return { result, entry: result.report.results.find((item) => item.label === 'vendor packages') };
+  };
+
+  // 1) semver present: npm's own answer, so the two implementations agree on the control too.
+  fakeVendor(dir, { installed: '0.49.12-beta.1', lock: lockOf('0.49.12-beta.1') });
+  const withSemver = declared('^0.49.12');
+  assert.equal(withSemver.entry.status, 'FAIL');
+  assert.match(withSemver.entry.detail, /semver\.satisfies is false/);
+  assert.equal(withSemver.result.status, 1);
+
+  // 2) the review's condition: no semver package at all.
+  fs.unlinkSync(path.join(dir, 'npm'));
+  for (const range of ['^0.49.12', '0.49.12-beta.99', '>=0.49.12']) {
+    const { result, entry } = declared(range);
+    assert.equal(entry.status, 'FAIL', JSON.stringify(range) + ' must not contain 0.49.12-beta.1');
+    assert.match(entry.detail, /prerelease/);
+    assert.equal(result.status, 1);
+  }
+
+  // 3) controls: a range that names the same prerelease still passes, and so does a plain
+  //    release version against the plain range - the FAIL above is the prerelease rule.
+  const sameprerelease = declared('^0.49.12-beta.1');
+  assert.equal(sameprerelease.entry.status, 'PASS', sameprerelease.entry.detail);
+  fakeVendor(dir, { installed: '0.49.12', lock: lockOf('0.49.12') });
+  const plain = declared('^0.49.12');
+  assert.equal(plain.entry.status, 'PASS', plain.entry.detail);
+  assert.equal(plain.result.status, 0);
+});
+
+test('C7: the loader name decides, so a second empty name: fails', (t) => {
+  // pi-subagents keeps the LAST duplicate frontmatter key. The review appended `name: ""` to a
+  // valid role: the loader read name="" and skipped the role, the doctor read the first
+  // `name:` with its own regex and printed PASS.
+  const dir = fixture(t);
+  const file = path.join(dir, 'agents/reviewer.md');
+  const original = fs.readFileSync(file, 'utf8');
+  const lines = original.split('\n');
+  const at = lines.findIndex((line) => line.startsWith('name:'));
+  assert.ok(at >= 0, 'the fixture role must have a name: line');
+  const withSecondName = (value) => {
+    fs.writeFileSync(file, [...lines.slice(0, at + 1), value, ...lines.slice(at + 1)].join('\n'));
+    const result = run(['--json', '--agent-dir', dir]);
+    return { result, entry: result.report.results.find((item) => item.label === 'role files') };
+  };
+
+  for (const value of ['name: ""', 'name: ', "name: ''"]) {
+    const { result, entry } = withSecondName(value);
+    assert.equal(entry.status, 'FAIL', JSON.stringify(value) + ' is what the loader reads');
+    assert.match(entry.detail, /no name: line the loader can read/);
+    assert.match(entry.detail, /agents\.js:1915/);
+    assert.equal(result.status, 1);
+  }
+
+  // A duplicate that renames the role is read the same way: the last one has to be the file name.
+  const renamed = withSecondName('name: someone-else');
+  assert.equal(renamed.entry.status, 'FAIL');
+  assert.match(renamed.entry.detail, /does not match the file name reviewer/);
+
+  // Control: the role as shipped still passes.
   fs.writeFileSync(file, original);
   assert.equal(statusOf(run(['--json', '--agent-dir', dir]).report, 'role files'), 'PASS');
 });

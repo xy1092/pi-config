@@ -9,12 +9,13 @@
 // The fixtures live in scripts/fixtures/doc-numbers/. They are *.fixture.mjs, not *.test.mjs, so
 // `node --test` discovery never picks them up: the interrupted one kills its runner on purpose.
 //
-// Inventory - 9 cases. `node --test scripts/pi-doc-numbers.test.mjs` re-runs all of them.
+// Inventory - 12 cases. `node --test scripts/pi-doc-numbers.test.mjs` re-runs all of them.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { judge, tapOutcome } from './pi-doc-numbers.mjs';
 
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = path.join(AGENT, 'scripts', 'pi-doc-numbers.mjs');
@@ -133,12 +134,65 @@ test('an unusable ratio is an error, not a guessed number', () => {
   assert.match(run([], { PI_DOC_NUMBERS_CONFIG: fixture('ratio-object-no-default.jsonc'), PI_DOC_NUMBERS_TEST_FILES: fixture('pass.fixture.mjs') }).stdout,
     /execute_threshold_percentage is a per-model object with no numeric `default` entry/);
 
-  // A missing config file is reported but is not this script's verdict to make: the doctor
-  // already fails a deployment with no Magic Context config.
+  // A missing config file is the same class of failure: there is no clamp table and no usable
+  // window ratio, so the report cannot be the numbers the docs quote. It used to be reported
+  // and then silently skipped, exit 0.
   const missing = run(['--no-tests', '--json'], { PI_DOC_NUMBERS_CONFIG: '/nonexistent/mc.jsonc' });
   const missingData = jsonOf(missing);
   assert.equal(missingData.clamp.ratio.missing, true);
-  assert.deepEqual(missingData.verdict.clampFailures, []);
+  assert.equal(missingData.verdict.clampFailures.length, 1, 'a missing config is a failure');
+  assert.match(missingData.verdict.clampFailures[0], /config file not found/);
+  assert.equal(missing.status, 1);
+});
+
+test('an empty test selection is a failure, not a green report about nothing', () => {
+  // `PI_DOC_NUMBERS_TEST_FILES=, node scripts/pi-doc-numbers.mjs --json` printed
+  // withTests:true, executed 0 cases and exited 0: a suite-shaped report with no suite.
+  const result = run(['--json'], { PI_DOC_NUMBERS_TEST_FILES: ',' });
+  const data = jsonOf(result);
+  assert.equal(data.withTests, true);
+  assert.deepEqual(data.tests, []);
+  assert.equal(data.verdict.failed, true);
+  assert.match(data.verdict.selectionFailures[0], /no test files selected/);
+  assert.equal(result.status, 1, 'nothing measured must not exit 0');
+  assert.match(result.stdout, /no test files selected/);
+});
+
+test('a TAP summary without # fail is incomplete, not a clean run', () => {
+  // Injected by the review: `# tests 2` and `# pass 2` but no `# fail` line. The old reader
+  // defaulted the missing count to 0 and summed it as zero failures.
+  const truncated = tapOutcome('# tests 2\n# pass 2\n', 0, null);
+  assert.equal(truncated.tests, 2);
+  assert.equal(truncated.fail, undefined);
+  assert.match(truncated.interrupted, /incomplete TAP summary \(missing # fail, exit 0\)/);
+
+  // A complete summary stays clean, so the rule above is about the missing line.
+  const complete = tapOutcome('# tests 2\n# pass 2\n# fail 0\n', 0, null);
+  assert.equal(complete.interrupted, undefined);
+  assert.equal(complete.fail, 0);
+
+  // And a doctor that prints JSON with 0 FAIL yet exits non-zero is a failed run, not a PASS.
+  const verdict = judge({
+    doctor: { default: { items: 1, PASS: 1, WARN: 0, FAIL: 0, exit: 1 } },
+    tests: [],
+    withTests: false,
+    clamp: { ratio: { value: 60 } },
+    windows: [],
+  });
+  assert.equal(verdict.failed, true);
+  assert.match(verdict.doctorFailures[0], /default \(exit 1 with 0 FAIL/);
+});
+
+test('the usable window and 60% numbers match the experiment doc', () => {
+  // docs/mc-experiment-design.md quotes these: 786432 / 471859 and 868928 / 521357. They come
+  // from models.json plus the installed window-geometry.ts, not from a round "1M window".
+  const data = jsonOf(run(['--no-tests', '--json']));
+  assert.equal(data.reserveCap.value, 0.25, 'OUTPUT_RESERVE_CAP_RATIO must be read from the bundle');
+  const byModel = Object.fromEntries(data.windows.map((row) => [row.provider + '/' + row.model, row]));
+  assert.equal(byModel['magpie/auto/deepseek-v4-pro'].usable, 786432);
+  assert.equal(byModel['magpie/auto/deepseek-v4-pro'].ratioTokens, 471859);
+  assert.equal(byModel['deepseek/deepseek-v4-pro'].usable, 868928);
+  assert.equal(byModel['deepseek/deepseek-v4-pro'].ratioTokens, 521357);
 });
 
 test('static counts agree with the executed counts of real test files', () => {

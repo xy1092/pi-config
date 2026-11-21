@@ -322,6 +322,10 @@ function isLoopbackUrl(value) {
   } catch {
     return false;
   }
+  // Protocol first: `ftp://127.0.0.1/v1` has a loopback host and is still not an endpoint any
+  // client here can POST to. The old test looked only at the hostname, so the magpie check said
+  // PASS while its own detail line called the URL "not an absolute http(s) URL".
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
@@ -350,6 +354,23 @@ const REDACTED_URL = '<url withheld: not an absolute http(s) URL>';
  * the URL grammar. So: what parses is printed in the parser's own shape; what does not parse is
  * not printed at all.
  */
+/** Query keys whose value is a credential by name, in any casing. */
+const SECRET_PARAM = /key|token|secret|password|passwd|credential|auth|sig|session|code/i;
+
+/**
+ * Remove `user:password@` wherever it ended up in a printed string.
+ *
+ * The parser only treats it as userinfo in the authority. One slash short - `http:/h/v1/a:pw@x`,
+ * or a query value like `?next=/a:pw@x` - and the same shape lands in the path or the query,
+ * where `url.username = ''` does nothing. The printed form must never carry one, so every
+ * `name:secret@` run is replaced, not just the one after `//`.
+ */
+function scrubUserinfo(text) {
+  return String(text)
+    .replace(/\/\/[^/?#\s]*@/g, '//<redacted>@')
+    .replace(/[A-Za-z0-9._~%+-]+:[^\s/?#@]*@/g, '<redacted>@');
+}
+
 function redactUrl(value) {
   const text = String(value === undefined || value === null ? '' : value).trim();
   if (text === '') return 'no baseUrl';
@@ -368,11 +389,12 @@ function redactUrl(value) {
   url.password = '';
   /** Query parameters named like a secret are values too: this script prints URLs. */
   for (const key of [...url.searchParams.keys()]) {
-    if (/key|token|secret|password|credential|auth|sig/i.test(key)) url.searchParams.set(key, '<redacted>');
+    if (SECRET_PARAM.test(key)) url.searchParams.set(key, '<redacted>');
   }
-  // Belt and braces: the parser can still leave a `user:pw@` shape inside a path it did not
-  // treat as authority (`http://h/v1//u:pw@x`), and the printed form must never contain one.
-  return url.toString().replace(/\/\/[^/?#\s]*@/g, '//<redacted>@');
+  // The fragment is never part of a request URL and is where OAuth implicit grants put
+  // `#access_token=...`. There is nothing useful to keep, so nothing of it is printed.
+  if (url.hash !== '') url.hash = '#<redacted>';
+  return scrubUserinfo(url.toString());
 }
 
 /**
@@ -394,19 +416,36 @@ function safeHost(value) {
   }
 }
 
+/** The URL's scheme, or a fixed word, for diagnostics that may not print the URL itself. */
+function safeScheme(value) {
+  try {
+    const protocol = new URL(String(value === undefined || value === null ? '' : value)).protocol;
+    return protocol || 'no scheme';
+  } catch {
+    return 'unparsable';
+  }
+}
+
 /**
  * Redact an arbitrary message that may quote a URL: replace the exact url with its redacted
  * form, then strip any remaining `//user:pass@` userinfo. Used for fetch() errors, which quote
  * the request URL back verbatim.
  */
 function redactUrlText(message, url, shown) {
-  return String(message).split(String(url)).join(String(shown)).replace(/\/\/[^/?#\s]*@/g, '//<redacted>@');
+  return scrubUserinfo(String(message).split(String(url)).join(String(shown)))
+    // A message that rewrote the URL still carries `#access_token=...`-shaped fragments.
+    .replace(/#[^\s"'`]*=[^\s"'`]*/g, '#<redacted>');
+}
+
+function parseVersionParts(value) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value === undefined ? '' : value).trim());
+  if (!match) return undefined;
+  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] };
 }
 
 function parseVersion(value) {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(String(value === undefined ? '' : value).trim());
-  if (!match) return undefined;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
+  const parts = parseVersionParts(value);
+  return parts ? parts.core : undefined;
 }
 
 function compareVersions(a, b) {
@@ -438,8 +477,30 @@ function satisfiesRange(version, range, semver) {
     const ok = semver.satisfies(installed, spec);
     return { checked: true, ok, why: ok ? '' : 'not in ' + spec + ' (semver.satisfies is false)' };
   }
-  const v = parseVersion(version);
-  if (!v) return { checked: true, ok: false, why: 'installed version ' + JSON.stringify(version) + ' is not x.y.z' };
+  const installedParts = parseVersionParts(version);
+  if (!installedParts) {
+    return { checked: true, ok: false, why: 'installed version ' + JSON.stringify(version) + ' is not x.y.z' };
+  }
+  const v = installedParts.core;
+  const specParts = parseVersionParts(spec.replace(/^(?:\^|~|>=)\s*/, ''));
+  const specPre = specParts ? specParts.pre : undefined;
+  // npm's default rule: a prerelease version satisfies a range only when the range names a
+  // prerelease itself. parseVersion() used to drop `-beta.1`, so `0.49.12-beta.1` looked equal
+  // to `0.49.12` and the fallback said PASS where the installed semver.satisfies says false.
+  if (installedParts.pre !== undefined && specPre === undefined) {
+    return {
+      checked: true,
+      ok: false,
+      why: 'is a prerelease (' + String(version).trim() + ') and ' + spec + ' excludes prereleases',
+    };
+  }
+  if (installedParts.pre !== undefined && specPre !== undefined && installedParts.pre !== specPre) {
+    return {
+      checked: true,
+      ok: false,
+      why: 'prerelease ' + String(version).trim() + ' is not the prerelease named by ' + spec,
+    };
+  }
   const base = (text) => parseVersion(text);
   const upperOf = (start, kind) => {
     if (kind === 'tilde') return [start[0], start[1] + 1, 0];
@@ -1032,19 +1093,26 @@ async function main() {
         problems.push(rel + ': no frontmatter');
         continue;
       }
+      // What the loader sees, not what the first line of the file says. pi-subagents keeps the
+      // LAST duplicate key, so a role that reads `name: reviewer` and then `name: ""` is
+      // `name: ""` to `loadAgentsFromDefinitionFiles` and gets skipped (agents.js:1915).
+      // fmField() returns the first match, which is exactly the line the loader ignores.
+      const parsedRole = subagentsFrontmatter ? subagentsFrontmatter(text).frontmatter : undefined;
       const declared = fmField(body, 'name');
+      const loaderName = parsedRole && typeof parsedRole.name === 'string' ? parsedRole.name : undefined;
+      const effectiveName = loaderName !== undefined ? loaderName : (declared ? declared[0] : undefined);
       const expected = name.replace(/\.md$/, '');
-      if (!declared || declared.length === 0) {
-        problems.push(rel + ': no name: line, and the subagent tool routes by name');
-      } else if (declared[0] !== expected) {
-        problems.push(rel + ': name: ' + declared[0] + ' does not match the file name ' + expected);
+      if (!effectiveName) {
+        problems.push(rel + ': no name: line the loader can read (an empty one, or a second name:'
+          + ' that overrides the first), and pi-subagents skips such a role (src/agents/agents.js:1915)');
+      } else if (effectiveName !== expected) {
+        problems.push(rel + ': name: ' + effectiveName + ' does not match the file name ' + expected);
       }
       // What the loader sees, not what the raw line looks like: `description: |` with an empty
       // block resolves to "", and `description:` followed by an indented body resolves to that
       // body. Quoted values are unquoted by the parser too, so `description: ""` is "" here.
       // A missing package means the question cannot be answered the loader's way; saying so is
       // honest, and a missing pi-subagents is already a FAIL in `packages installed`.
-      const parsedRole = subagentsFrontmatter ? subagentsFrontmatter(text).frontmatter : undefined;
       if (!parsedRole) {
         notes.push(rel + ': description not verifiable, pi-subagents is not installed under npm/node_modules');
         continue;
@@ -1262,7 +1330,8 @@ async function main() {
       if (typeof embedding.endpoint === 'string' && !isLoopbackUrl(embedding.endpoint)) {
         // Redacted: the endpoint may carry userinfo (user:password@host) and this output is
         // printed and JSON-serialised, so the URL must never be echoed back verbatim.
-        problems.push(path.basename(file) + ' embedding.endpoint is not loopback: ' + redactUrl(embedding.endpoint));
+        problems.push(path.basename(file) + ' embedding.endpoint is not a loopback http(s) URL'
+          + ' (scheme ' + safeScheme(embedding.endpoint) + '): ' + redactUrl(embedding.endpoint));
       }
       const maxTokens = embedding.max_input_tokens;
       if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens <= 0)) {
@@ -1394,7 +1463,8 @@ async function main() {
     }
     const problems = [];
     if (!isLoopbackUrl(provider.baseUrl)) {
-      problems.push('providers.magpie.baseUrl is not a loopback http URL: ' + redactUrl(provider.baseUrl));
+      problems.push('providers.magpie.baseUrl is not a loopback http(s) URL (scheme '
+        + safeScheme(provider.baseUrl) + '): ' + redactUrl(provider.baseUrl));
     }
     const models = Array.isArray(provider.models) ? provider.models.length : 0;
     if (models === 0) problems.push('providers.magpie declares no models');

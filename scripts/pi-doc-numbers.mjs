@@ -38,8 +38,6 @@ const DOCTOR = path.join(AGENT, 'scripts', 'pi-doctor.mjs');
 // how the script's own tests point it at a passing, a failing and an interrupted fixture
 // without touching the real suite.
 const DEFAULT_TEST_FILES = [
-  // This script's own test file is deliberately absent: executing it would spawn this script,
-  // which executes the suite again — an unbounded recursion that exhausted the slice's TasksMax.
   'scripts/pi-doctor.test.mjs',
   'scripts/compact-tools-config.test.mjs',
   'extensions/resident-memory.test.mjs',
@@ -49,6 +47,10 @@ const DEFAULT_TEST_FILES = [
   // The docs' own bash fences and the rollback block: a documented command that cannot be
   // pasted is a bug in the docs, and three reviews in a row found one.
   'scripts/docs-commands.test.mjs',
+  // This script's own tests. They are safe to execute because every child run below points at
+  // either --no-tests or a fixture file list; the depth guard (line 56) is the backstop if that
+  // ever stops being true. Leaving the file out made the docs' "8 test files" unverifiable.
+  'scripts/pi-doc-numbers.test.mjs',
 ];
 // Hard stop for the recursion described above: a second nest level is always a bug, never work.
 if (Number(process.env.PI_DOC_NUMBERS_DEPTH || 0) >= 2) {
@@ -59,7 +61,6 @@ if (Number(process.env.PI_DOC_NUMBERS_DEPTH || 0) >= 2) {
 const TEST_FILES = process.env.PI_DOC_NUMBERS_TEST_FILES
   ? process.env.PI_DOC_NUMBERS_TEST_FILES.split(',').map((entry) => entry.trim()).filter(Boolean)
   : DEFAULT_TEST_FILES;
-
 // The repo copy of the Magic Context config, and the file this script reads the ratio from.
 const CONFIG_FILE = process.env.PI_DOC_NUMBERS_CONFIG
   || path.join(AGENT, 'magic-context-config', 'cortexkit', 'magic-context.jsonc');
@@ -97,7 +98,6 @@ function doctorMode(modeArgs) {
     exit: result.status,
   };
 }
-
 /** Static case count: `test(` at the start of a line, which is how this repo writes them. */
 function staticCount(rel) {
   const text = fs.readFileSync(path.join(AGENT, rel), 'utf8');
@@ -124,6 +124,20 @@ export function countsFromTap(text) {
  * stream without the `# tests` summary means the file was cut off: its counts are unknown, and
  * unknown must never be summed as zero.
  */
+export function tapOutcome(text, status, signal) {
+  const counts = countsFromTap(text);
+  // Every summary line counts. `# fail` used to be optional: a TAP stream without it summed to
+  // zero failures and the run exited 0, which is how a truncated summary read as a green suite.
+  const missing = ['tests', 'pass', 'fail'].filter((key) => counts[key] === undefined);
+  let interrupted;
+  if (signal) interrupted = 'killed by ' + signal;
+  else if (missing.length === 3) interrupted = 'no TAP summary (exit ' + status + ')';
+  else if (missing.length > 0) {
+    interrupted = 'incomplete TAP summary (missing # ' + missing.join(', # ') + ', exit ' + status + ')';
+  }
+  return { ...counts, exit: status, interrupted };
+}
+
 function executedCount(rel) {
   // NODE_TEST_CONTEXT is inherited when this script itself runs under `node --test` (as its own
   // test file does). A child `node --test` that sees it switches to the parent-runner protocol
@@ -137,12 +151,8 @@ function executedCount(rel) {
   const depth = Number(process.env.PI_DOC_NUMBERS_DEPTH || 0);
   env.PI_DOC_NUMBERS_DEPTH = String(depth + 1);
   const result = runNode(['--test', '--test-reporter=tap', rel], { cwd: AGENT, env });
-  const counts = countsFromTap(result.stdout);
   const signal = result.signal === null || result.signal === undefined ? undefined : String(result.signal);
-  let interrupted;
-  if (signal) interrupted = 'killed by ' + signal;
-  else if (counts.tests === undefined) interrupted = 'no TAP summary (exit ' + result.status + ')';
-  return { ...counts, exit: result.status, interrupted };
+  return tapOutcome(result.stdout, result.status, signal);
 }
 
 /**
@@ -158,6 +168,67 @@ function maxExecuteThreshold() {
     if (hit) return { value: Number(hit[1]), source: 'vendor/node_modules/@cortexkit/pi-magic-context/dist/' + name };
   }
   return undefined;
+}
+
+/**
+ * OUTPUT_RESERVE_CAP_RATIO from the installed `window-geometry.ts`: the usable window is
+ * `context - min(maxTokens, context * OUTPUT_RESERVE_CAP_RATIO)` for a shared-window provider
+ * (`catalogOutputReserve`, bundled at dist/index-zapgkmp7.js). Read, not assumed - the docs
+ * that multiplied a round "1M window" by 60% were wrong precisely because they never did this.
+ */
+function outputReserveCap() {
+  const dir = path.join(AGENT, 'vendor', 'node_modules', '@cortexkit', 'pi-magic-context', 'dist');
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.endsWith('.js')) : [];
+  for (const name of files) {
+    const hit = /var OUTPUT_RESERVE_CAP_RATIO = ([0-9.]+);/.exec(fs.readFileSync(path.join(dir, name), 'utf8'));
+    if (hit) return { value: Number(hit[1]), source: 'vendor/node_modules/@cortexkit/pi-magic-context/dist/' + name };
+  }
+  return undefined;
+}
+
+/** The models docs/mc-experiment-design.md names when it talks about the 60% threshold. */
+const WINDOW_MODELS = [
+  ['magpie', 'auto/deepseek-v4-pro'],
+  ['deepseek', 'deepseek-v4-pro'],
+];
+
+/**
+ * Usable context windows for the models the experiment doc names.
+ *
+ * The doc quoted "60% ≈ 600k" from a 1,000,000-token window. The models it actually keys the
+ * experiment on are 1,048,576 and 1,000,000 tokens, and Magic Context reserves the output limit
+ * (capped at 25% of the window), so the numbers that belong in the doc are these.
+ */
+function windowRows(ratio, cap) {
+  let registry;
+  try {
+    registry = JSON.parse(fs.readFileSync(path.join(AGENT, 'models.json'), 'utf8'));
+  } catch (error) {
+    return WINDOW_MODELS.map(([provider, model]) => ({
+      provider, model, error: 'models.json is unreadable: ' + (error && error.message ? error.message : String(error)),
+    }));
+  }
+  return WINDOW_MODELS.map(([provider, model]) => {
+    const providerBlock = (registry.providers || {})[provider];
+    const entry = ((providerBlock && providerBlock.models) || []).find((candidate) => candidate.id === model);
+    if (!entry) return { provider, model, error: 'is not in models.json providers.' + provider };
+    const context = entry.contextWindow;
+    if (!Number.isFinite(context) || context <= 0) {
+      return { provider, model, error: 'has no numeric contextWindow in models.json' };
+    }
+    const maxTokens = Number.isFinite(entry.maxTokens) ? entry.maxTokens : 0;
+    const reserve = Math.min(maxTokens, Math.floor(context * cap));
+    const usable = Math.floor(context - reserve);
+    return {
+      provider,
+      model,
+      context,
+      maxTokens,
+      reserve,
+      usable,
+      ratioTokens: ratio === undefined ? undefined : Math.round(usable * ratio / 100),
+    };
+  });
 }
 
 /**
@@ -220,10 +291,14 @@ const thousands = (value) => Math.floor(value).toLocaleString('en-US');
  * failure too - the clamp table would otherwise be silently absent - unless the config file
  * itself is missing, which is a different (deployment) problem.
  */
-export function judge({ doctor, tests, withTests, clamp }) {
+export function judge({ doctor, tests, withTests, clamp, windows }) {
+  // `exit !== 0` matters on its own: a doctor that prints valid JSON with 0 FAIL and still
+  // exits 1 (an abnormal exit) used to be read as a clean run, because only FAIL was counted.
   const doctorFailures = Object.entries(doctor)
-    .filter(([, row]) => row.error || row.FAIL > 0)
-    .map(([name]) => name);
+    .filter(([, row]) => row.error || row.FAIL > 0 || row.exit !== 0)
+    .map(([name, row]) => (row.error || row.FAIL > 0
+      ? name
+      : name + ' (exit ' + row.exit + ' with 0 FAIL; the run did not finish cleanly)'));
   const interrupted = withTests
     ? tests.filter((row) => row.interrupted).map((row) => row.file + ' (' + row.interrupted + ')')
     : [];
@@ -231,20 +306,67 @@ export function judge({ doctor, tests, withTests, clamp }) {
     ? tests.filter((row) => !row.interrupted && ((row.fail || 0) > 0 || (row.exit !== undefined && row.exit !== 0)))
       .map((row) => row.file + ' (' + (row.fail || 0) + ' failed, exit ' + row.exit + ')')
     : [];
-  const clampFailures = clamp && clamp.ratio && clamp.ratio.error && !clamp.ratio.missing
-    ? [clamp.ratio.error]
+  // An empty selection is not "0 failures": `PI_DOC_NUMBERS_TEST_FILES=,` printed
+  // withTests:true, executed nothing and exited 0, which is a green report about no suite.
+  const selectionFailures = tests.length === 0
+    ? ['no test files selected (PI_DOC_NUMBERS_TEST_FILES is empty); there is nothing to report']
     : [];
+  // A ratio the script cannot read is a failure - including a config file that is not there.
+  // Skipping `missing` printed a report with no clamp table and exit 0.
+  const clampFailures = clamp && clamp.ratio && clamp.ratio.error ? [clamp.ratio.error] : [];
+  const windowFailures = (windows || []).filter((row) => row.error).map((row) => row.provider + '/' + row.model + ' ' + row.error);
   return {
     doctorFailures,
     testFailures,
     interrupted,
+    selectionFailures,
     clampFailures,
-    failed: doctorFailures.length > 0 || testFailures.length > 0
-      || interrupted.length > 0 || clampFailures.length > 0,
+    windowFailures,
+    failed: doctorFailures.length > 0 || testFailures.length > 0 || interrupted.length > 0
+      || selectionFailures.length > 0 || clampFailures.length > 0 || windowFailures.length > 0,
   };
 }
 
 // ------------------------------------------------------------------ collect
+
+/**
+ * Test files bare `node --test` would discover that are NOT in the list above.
+ *
+ * Node's discovery ignores .gitignore and only skips `node_modules` and dot-directories, so the
+ * gitignored archive under `backups/` is scanned too: one of its files imports a vendor chunk the
+ * archive does not contain, and a bare `node --test` therefore exits 1 on a file no commit owns.
+ * Reported, not failed: the archive belongs to the operator, and the canonical command is the
+ * explicit list the docs print.
+ */
+function untrackedTestFiles() {
+  const tracked = new Set();
+  const listed = spawnSync('git', ['-C', AGENT, 'ls-files', '--', '*.test.mjs'], { encoding: 'utf8' });
+  if (listed.status === 0) {
+    for (const line of listed.stdout.split('\n')) if (line.trim() !== '') tracked.add(line.trim());
+  }
+  const extra = [];
+  const walk = (dir, rel) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+      const next = rel === '' ? entry.name : rel + '/' + entry.name;
+      if (entry.isDirectory()) {
+        // tmp/ holds scratch work, not source.
+        if (rel === '' && entry.name === 'tmp') continue;
+        walk(path.join(dir, entry.name), next);
+      } else if (entry.name.endsWith('.test.mjs') && !tracked.has(next)) {
+        extra.push(next);
+      }
+    }
+  };
+  walk(AGENT, '');
+  return { extra: extra.sort(), tracked: tracked.size };
+}
 
 function collect() {
   const doctor = {};
@@ -273,7 +395,11 @@ function collect() {
       });
     }
   }
-  return { doctor, tests, totals, clamp, withTests };
+  const reserveCap = outputReserveCap();
+  const windows = reserveCap
+    ? windowRows(clamp.ratio.value, reserveCap.value)
+    : WINDOW_MODELS.map(([provider, model]) => ({ provider, model, error: 'OUTPUT_RESERVE_CAP_RATIO not found in the installed bundle' }));
+  return { doctor, tests, totals, clamp, windows, reserveCap, discovery: untrackedTestFiles(), withTests };
 }
 
 // ------------------------------------------------------------------- print
@@ -281,7 +407,7 @@ function collect() {
 const pad = (text, width) => String(text).padEnd(width);
 
 function printText(data) {
-  const { doctor, tests, totals, clamp, withTests } = data;
+  const { doctor, tests, totals, clamp, windows, reserveCap, discovery, withTests } = data;
   console.log('pi-doc-numbers - computed from the installed deployment, not typed by hand');
   console.log('');
   console.log('== doctor: node scripts/pi-doctor.mjs (--json)');
@@ -330,6 +456,32 @@ function printText(data) {
     }
   }
 
+  console.log('');
+  console.log('== usable window: context window minus the output reserve (installed window-geometry.ts)');
+  if (reserveCap) console.log('OUTPUT_RESERVE_CAP_RATIO = ' + reserveCap.value + '   (' + reserveCap.source + ')');
+  console.log(pad('model', 34) + pad('context', 11) + pad('reserve', 9) + pad('usable', 10)
+    + (clamp.ratio.value === undefined ? '-' : Number(clamp.ratio.value) + '% x usable'));
+  for (const row of windows) {
+    if (row.error) {
+      console.log(pad(row.provider + '/' + row.model, 34) + row.error);
+      continue;
+    }
+    console.log(pad(row.provider + '/' + row.model, 34) + pad(thousands(row.context), 11)
+      + pad(thousands(row.reserve), 9) + pad(thousands(row.usable), 10)
+      + (row.ratioTokens === undefined ? '-' : thousands(row.ratioTokens)));
+  }
+
+  console.log('');
+  console.log('== discovery: test files bare `node --test` would also run (not in the list above)');
+  if (discovery.extra.length === 0) {
+    console.log('  none: bare `node --test` runs exactly the ' + discovery.tracked + ' tracked files');
+  } else {
+    console.log('  ' + discovery.extra.length + ' untracked file(s) - bare `node --test` picks them up and can fail on them:');
+    for (const file of discovery.extra) console.log('    ' + file);
+    console.log('  These are operator archives, not source. Renaming them to *.test.mjs.bak (content');
+    console.log('  unchanged) or moving them out of the repo makes the bare invocation match this list.');
+  }
+
   const verdict = judge(data);
   if (verdict.interrupted.length > 0) {
     console.log('');
@@ -341,7 +493,9 @@ function printText(data) {
     console.log('== failures');
     for (const line of verdict.doctorFailures) console.log('  doctor ' + line);
     for (const line of verdict.testFailures) console.log('  test ' + line);
+    for (const line of verdict.selectionFailures) console.log('  tests ' + line);
     for (const line of verdict.clampFailures) console.log('  clamp ' + line);
+    for (const line of verdict.windowFailures) console.log('  window ' + line);
   }
 }
 
