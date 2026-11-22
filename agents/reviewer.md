@@ -2,7 +2,7 @@
 name: reviewer
 description: "独立验收：核对声明与真实证据，给出 PASS/FAIL/BLOCKED"
 tools: read, grep, find, ls, bash, web_search, fetch_content, get_search_content
-model: magpie/auto/gpt-6.1-sol:high
+thinking: high
 toolBudget: {"soft":200,"hard":300,"block":["read","grep","find","ls","bash","web_search","fetch_content","get_search_content"]}
 ---
 

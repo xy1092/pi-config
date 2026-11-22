@@ -2,7 +2,7 @@
 name: analyst-deep
 description: "分析大型日志、文档和复杂上下文"
 tools: read, grep, find, ls, bash, web_search, fetch_content, get_search_content
-model: deepseek/deepseek-v4-pro:high
+thinking: high
 toolBudget: {"soft":200,"hard":300,"block":["read","grep","find","ls","bash","web_search","fetch_content","get_search_content"]}
 ---
 

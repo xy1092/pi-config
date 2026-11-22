@@ -77,7 +77,7 @@ home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项�
 ## 子代理派发
 
 - **主会话只管**目标、决策、任务状态、路由与验收；具体实现和取证交给子代理。
-- **按工具面选角色，不按模型**：`explorer-fast` 侦察只报事实；`analyst-deep` 找证据与方案；`implementer` 写；`reviewer` 验收；`planner` 定计划；`lead` 只在确实需要两层委派时带队。角色文件里的 `model` 是默认档不是绑定，换档在调用上写 `model:`。
+- **按工具面选角色，不按模型**：`explorer-fast` 侦察只报事实；`analyst-deep` 找证据与方案；`implementer` 写；`reviewer` 验收；`planner` 定计划；`lead` 只在确实需要两层委派时带队。角色默认模型集中在 `settings.json` 的 `subagents.agentOverrides`（角色文件只留 `thinking:`），换档在调用上写 `model:`。
 - **只有 `implementer` 与 `lead` 能改文件**：`explorer-fast`/`analyst-deep`/`reviewer` 只读（后两者有 `bash`，只读靠纪律）。
 - **每次委派写清六项**：目标、精确路径与所有权、已知证据、约束与禁区、必跑检查、验收标准。只读角色无法写报告文件，需要落盘报告时改用 `implementer` 或由主会话落盘。
 - **不接受自称完成**：查 diff/build/test/runtime 证据；报告里的数字用脚本从原始日志复算并附命令输出，不心算。

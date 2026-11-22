@@ -1,5 +1,16 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - 子代理默认档位集中到 `settings.json` 的 `subagents.agentOverrides`
+
+- **动因**：5 个角色文件各自钉死 `model:`，模型与档位挤在同一个字符串里（`model: magpie/auto/gpt-6.1-sol:high`），换模型要改 5 个文件。现在模型集中到设置、档位（`thinking:`）留在角色文件。precedence 依据 `npm/node_modules/pi-subagents/docs/models.md:14`：per-run > provider 级 > `agentOverrides.<name>.model` > 角色 frontmatter `model` > `subagents.defaultModel` > 父会话模型。
+- **`settings.json`**：新增顶层 `subagents.agentOverrides`，钉 `explorer-fast` → `deepseek/deepseek-v4-flash`、`analyst-deep` → `deepseek/deepseek-v4-pro`、`implementer` → `magpie/auto/deepseek-v4.1-flash`、`planner`/`reviewer` → `magpie/auto/gpt-6.1-sol`，值里不带 thinking 后缀。
+- **5 个角色文件**（`explorer-fast`/`analyst-deep`/`implementer`/`planner`/`reviewer`）：删 `model:` 行，把原先写在模型后缀里的档位改成显式 `thinking:`（`off`/`high`/`high`/`xhigh`/`high`），档位行为不变。`ecosystem-researcher.md`、`kaoyan-researcher.md`、`lead.md` 仍文件内钉死。
+- **`scripts/pi-doctor.mjs`**：`subagent roles` 先取 `settings.subagents.agentOverrides.<role>.model`，缺了才回落到 `model:` 行；两者都没有才是 FAIL，PASS 的 detail 打印每个角色的解析来源（`explorer-fast <- settings.subagents.agentOverrides`、`lead <- model: line`）。
+- **`AGENTS.md`**：子代理派发一节里「角色文件里的 `model` 是默认档」改成「默认模型集中在 `settings.json` 的 `subagents.agentOverrides`（角色文件只留 `thinking:`）」。
+- **`scripts/pi-doctor.test.mjs`**：原来「模型不在 `models.json`」那条负例改指仍钉死模型的 `agents/lead.md`；新增两条负例——`agentOverrides` 里的模型不在 `models.json`、以及角色既无 `model:` 行又在 override 里被删。`docs/pi-upgrade.md` 的测试清单 62 → 64。
+- 验收：`node scripts/pi-doctor.mjs` → `24 PASS / 4 WARN / 0 FAIL`，`subagent roles` 一行列出 8 个角色、5 个来自 `settings.subagents.agentOverrides`、3 个来自 `model:` 行；`TMPDIR=$HOME/tmp node --test scripts/pi-doctor.test.mjs` → 64 tests / 64 pass / 0 fail。真跑一次子代理（`pi -p` 派 `explorer-fast`，`run=970886db-824f-470f-83cd-46ecc0e61c7c`）：`/tmp/pi-subagents-uid-1000/async-subagent-runs/970886db-.../recovery-descriptor.json` 里 `"model": "deepseek/deepseek-v4-flash:off"`、`"thinking": "off"`、`"tools": ["read","grep","find","ls"]`，证明 override 生效且角色的 `thinking:`/`tools:` 仍来自角色文件；该子代理随后因 `deepseek API error (402): Insufficient Balance` 失败——同一模型字符串在改动前就是这样，不是本轮引入。
+- 回滚：把 5 个 `model:` 行加回角色文件（档位写回后缀，如 `model: deepseek/deepseek-v4-flash:off`）、删掉 `settings.json` 的 `subagents` 段；doctor 在无 override 时自动回落，不必改回。
+
 ## 2026-11-22 - 去自动化：删除备份/回滚闸门脚本，两份文档改回人工核对
 
 - **删除**：`scripts/` 下的集中升级闸门脚本（987 行 Python：快照/还原/配置替换/Git 回滚/归档重命名/Nix 代际判定）与它的测试文件（929 行、39 条用例）。理由：经过 12 轮对抗复审，每一轮都能在它身上找到新的边角语义（WAL 竞态、ACL 被模式位覆盖、nix 代际误判、归档冲突可绕过、临时目录跑到 `/tmp`），到第 12 轮净收益为负——脚本越长，操作者越难判断它到底证明了什么。这些判断退回由人看命令输出完成。

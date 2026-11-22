@@ -11,6 +11,8 @@
 //   mutation expected to FAIL, exit 1
 //     judge model drift, missing judge.headless, unparsable approval config,
 //     Magic Context threshold drift, resident agent model missing from models.json,
+//     an agentOverrides model missing from models.json, a role with neither a
+//     model: line nor an agentOverrides entry,
 //     unresolved placeholder, malformed toolBudget JSON, toolBudget null,
 //     empty string in toolBudget.block, subagent runtime value invalid,
 //     unsupported search fallbackOn kind, unparsable web-search.json,
@@ -166,10 +168,33 @@ test('a drifted Magic Context threshold fails the doctor', (t) => {
 
 test('an agent model missing from the registry fails the doctor', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'agents/reviewer.md'), 'model: magpie/auto/gpt-6.1-sol:high', 'model: magpie/auto/does-not-exist:high');
+  // lead.md still pins its model in frontmatter; the five override roles have no model: line.
+  edit(path.join(dir, 'agents/lead.md'), 'model: magpie/auto/gpt-6.1-sol', 'model: magpie/auto/does-not-exist');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
   assert.equal(result.status, 1);
+});
+
+test('a role model missing from the registry in settings.agentOverrides fails the doctor', (t) => {
+  const dir = fixture(t);
+  edit(path.join(dir, 'settings.json'), '"reviewer": { "model": "magpie/auto/gpt-6.1-sol" }', '"reviewer": { "model": "magpie/auto/does-not-exist" }');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'subagent roles').detail,
+    /model not in models\.json: magpie\/auto\/does-not-exist/);
+  assert.equal(result.status, 1);
+});
+
+test('a role with no model: line and no agentOverrides entry fails the doctor', (t) => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'settings.json');
+  const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete settings.subagents.agentOverrides['explorer-fast'];
+  fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'subagent roles').detail,
+    /no model: line and no subagents\.agentOverrides\.explorer-fast\.model/);
 });
 
 test('an unresolved placeholder fails the doctor', (t) => {

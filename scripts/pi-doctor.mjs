@@ -987,10 +987,18 @@ async function main() {
       return;
     }
     const registry = tryParse(path.join(agent, 'models.json')).value || { providers: {} };
+    // Model defaults may live in settings instead of the role file. pi-subagents ranks
+    // `subagents.agentOverrides.<name>.model` ABOVE the agent's own frontmatter `model`
+    // (npm/node_modules/pi-subagents/docs/models.md:14), so the override is what actually runs.
+    const subagentsSettings = settings.subagents && typeof settings.subagents === 'object'
+      && !Array.isArray(settings.subagents) ? settings.subagents : {};
+    const roleOverrides = subagentsSettings.agentOverrides && typeof subagentsSettings.agentOverrides === 'object'
+      && !Array.isArray(subagentsSettings.agentOverrides) ? subagentsSettings.agentOverrides : {};
     const names = fs.readdirSync(agentsDir).filter((name) => name.endsWith('.md'));
     const problems = [];
     const notes = [];
     const levels = [];
+    const sources = [];
     const unknownTools = new Set();
     const unknownBudgetTools = new Set();
     for (const name of names) {
@@ -1001,14 +1009,23 @@ async function main() {
         problems.push(rel + ': no frontmatter');
         continue;
       }
-      const model = fmField(body, 'model');
+      const roleName = name.replace(/\.md$/, '');
+      const override = roleOverrides[roleName];
+      const overrideModel = override && typeof override === 'object' && !Array.isArray(override)
+        && typeof override.model === 'string' && override.model.trim() !== ''
+        ? override.model.trim() : undefined;
+      const frontmatterModel = fmField(body, 'model');
+      const model = overrideModel ? [overrideModel] : frontmatterModel;
+      const modelSource = overrideModel ? 'settings.subagents.agentOverrides' : 'model: line';
       if (!model || model.length === 0) {
-        problems.push(rel + ': no model: line (local convention requires one)');
+        problems.push(rel + ': no model: line and no subagents.agentOverrides.' + roleName + '.model'
+          + ' (local convention requires one of the two)');
       } else {
         const resolved = resolveModel(registry, model[0]);
         if (resolved.error) {
           problems.push(rel + ': ' + resolved.error);
         } else {
+          sources.push(roleName + ' <- ' + modelSource);
           const declared = fmField(body, 'thinking');
           const effective = (declared && declared[0]) || resolved.parsed.level;
           if (effective) {
@@ -1098,7 +1115,8 @@ async function main() {
       }
     }
     if (problems.length > 0) add('FAIL', 'subagent roles', problems.join('; '));
-    else add('PASS', 'subagent roles', names.length + ' role(s): every model resolves in models.json');
+    else add('PASS', 'subagent roles', names.length + ' role(s): every model resolves in models.json ('
+      + sources.join(', ') + ')');
     if (levels.length > 0) add('WARN', 'agent thinking level drift', levels.join('; '));
     if (unknownTools.size > 0) {
       add('WARN', 'agent tools unknown', [...unknownTools].join(', ') + ' (extend KNOWN_TOOLS if a package added them)');

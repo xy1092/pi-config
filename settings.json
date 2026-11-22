@@ -33,6 +33,15 @@
     "maxRetries": 2,
     "baseDelayMs": 2000
   },
+  "subagents": {
+    "agentOverrides": {
+      "explorer-fast": { "model": "deepseek/deepseek-v4-flash" },
+      "analyst-deep": { "model": "deepseek/deepseek-v4-pro" },
+      "implementer": { "model": "magpie/auto/deepseek-v4.1-flash" },
+      "planner": { "model": "magpie/auto/gpt-6.1-sol" },
+      "reviewer": { "model": "magpie/auto/gpt-6.1-sol" }
+    }
+  },
   "extensions": [
     "-builtin:codemode",
     "+~/.pi/agent/extensions/pi-approval/index.ts",
