@@ -10,10 +10,13 @@
 #
 # Usage: bash scripts/run-tests.sh [extra node --test flags]
 #
-# Wall time: one file dominates. scripts/pi-upgrade-gates.test.mjs initialises a throwaway Restic
-# repository per case and really backs up, restores and re-lists it (measured ≈323 s for 39 cases),
-# so wrap this entry point in `timeout 600`, not `timeout 300`: a run cut off by the timeout is a
-# failed run, not a smaller one.
+# Wall time: no single file dominates any more (the Restic backup/rollback gate file, which
+# initialised a repository per case and took ≈323 s, was removed on 2026-11-22). The suite now
+# finishes in a few tens of seconds; still wrap this entry point in `timeout 600`: a run cut off
+# by the timeout is a failed run, not a smaller one.
+#
+# The list below is `git ls-files`, so a test file that is added or deleted changes the suite
+# without editing this script; docs/pi-upgrade.md quotes the same list and the case counts.
 #
 # A flag that hides cases is refused: this script is the acceptance command, and a run that
 # executed nothing must not look green. `NODE_OPTIONS=--test-name-pattern=review-probe-no-match
@@ -63,7 +66,6 @@ if [ -n "${NODE_TEST_CONTEXT:-}" ]; then
   exit 2
 fi
 
-# This includes the shared upgrade-gate regressions as soon as the new test is tracked.
 mapfile -t files < <(git ls-files -- '*.test.mjs' | sort)
 if [ "${#files[@]}" -eq 0 ]; then
   echo "run-tests: git ls-files found no *.test.mjs; nothing to run" >&2

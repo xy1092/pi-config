@@ -55,7 +55,6 @@ const DEFAULT_TEST_FILES = [
   // either --no-tests or a fixture file list; the depth guard (line 56) is the backstop if that
   // ever stops being true. Leaving the file out made the docs' "8 test files" unverifiable.
   'scripts/pi-doc-numbers.test.mjs',
-  'scripts/pi-upgrade-gates.test.mjs',
 ];
 // Hard stop for the recursion described above: a second nest level is always a bug, never work.
 if (Number(process.env.PI_DOC_NUMBERS_DEPTH || 0) >= 2) {
@@ -177,10 +176,9 @@ function executedCount(rel) {
   // re-ran the whole suite (including that file) and each level forked another runner.
   const depth = Number(process.env.PI_DOC_NUMBERS_DEPTH || 0);
   env.PI_DOC_NUMBERS_DEPTH = String(depth + 1);
-  // A restic end-to-end file is the slow one: scripts/pi-upgrade-gates.test.mjs initialises a
-  // throwaway repository per case and really backs up, restores and re-lists it (measured ≈250 s
-  // for 30 cases). A 300 s cap sat right on that edge, so the executed run gets twice it while
-  // the doctor modes keep the original budget.
+  // A file that hangs must be reported as interrupted, not stall the whole report, so every
+  // executed file gets a cap. Since the Restic gate file was removed (2026-11-22) no file comes
+  // near it: the slowest one starts a few subprocesses and finishes in seconds.
   const result = runNode(['--test', '--test-reporter=tap', rel],
     { cwd: AGENT, env, timeout: 600000 });
   const signal = result.signal === null || result.signal === undefined ? undefined : String(result.signal);
