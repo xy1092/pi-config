@@ -1,408 +1,478 @@
 # 升级与回滚
 
-原则：**一次只升一个组件，升完立刻验收，未通过立刻回滚**。Pi ↔ 插件 ↔ Magic Context ↔ 知识库 ↔ Magpie 之间有隐式依赖，同时升多个版本时异常无法定根因。
+原则：**一次只升一个组件，升完立刻验收，未通过立刻回滚**。Pi ↔ 插件 ↔ Magic Context ↔ 知识库 ↔
+Magpie 之间有隐式依赖，同时升多个版本时异常无法定根因。
 
-体检入口只有一条命令，升级前后各跑一次并保存输出：
+**本流程不含任何自动闸门脚本，关键判断由操作者完成。** 备份是否完整、还原出来的东西是不是你要的、
+当前代际能不能回滚，全部由下面列出的命令输出加人眼核对决定；仓库里没有备份/回滚/代际判断的替身脚本。
+撤掉旧脚本的理由写在 `CHANGELOG.md` 2026-11-22 那条：12 轮对抗复审后净收益为负。
+
+## 推荐升级顺序
+
+1. Pi 本体 → 2. npm 插件 → 3. Magic Context（vendor 包）→ 4. pi-knowledge 补丁 → 5. 外部模块（Magpie）→
+6. 配置文件与角色
+
+从底层往上推，底层不稳时不要排查上层问题。
+
+## 升级前：保存基线
 
 ```bash
 set -euo pipefail
-cd ~/.pi/agent
-node scripts/pi-doctor.mjs                                     # 人读
-python3 scripts/pi-upgrade-gates.py doctor-report
-node scripts/pi-doctor.mjs --modules core | tail -1             # 分组复核
-node scripts/pi-doctor.mjs --modules memory | tail -1
+cd "$HOME/.pi/agent"
+node scripts/pi-doctor.mjs | tee "$HOME/tmp/pi-doctor-before-$(date +%Y%m%d).txt"
+bash scripts/run-tests.sh 2>&1 | tee "$HOME/tmp/pi-tests-before-$(date +%Y%m%d).log"
+cp -p "$HOME/.pi/agent/settings.json" "$HOME/.pi/agent/settings.json.bak-$(date +%Y%m%d)"
+ls -l "$HOME/.pi/agent/settings.json.bak-"*
 ```
 
-`pi-doctor` 只读：`doctor-report` 每次在 `~/tmp` 创建独立的 0600 报告文件，Node 失败、报告为空或 JSON 无效都非零退出，
-只有成功生成报告才打印存档位置。它不安装、不下载、不写配置，也**不调用 `pi list`**（Pi 1.5.2 上该命令会按 `settings.json` 补装缺失包，属于写操作）。包状态直接读 `npm/node_modules/<pkg>/package.json`。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
+`tee` 的退出码是管道末端的，真正的判据是 `log` 里有没有 `FAIL` 与非零用例；`set -o pipefail` 让
+`pi-doctor` 的失败也能终止这一块。
 
-## 验收：一次跑完全部负例
-
-doctor 的每个 FAIL 都有一条对应的负例（把配置改坏后必须真报 FAIL），常驻记忆另有自己的单测。复跑全部负例只需一条命令（仓库里有 9 个 `*.test.mjs`，`git ls-files '*.test.mjs'` 可对账，`scripts/docs-commands.test.mjs` 会断言这份清单与仓库一致）：
+## 每一步的验收命令（固定两条）
 
 ```bash
-cd ~/.pi/agent && bash scripts/run-tests.sh          # 显式入口：只取 git 跟踪的 9 个测试文件
+set -euo pipefail
+cd "$HOME/.pi/agent"
+node scripts/pi-doctor.mjs      # 期望 24 PASS / 4 WARN / 0 FAIL，退出码 0
+bash scripts/run-tests.sh       # 期望 8 个测试文件全绿，退出码 0
 ```
 
-同一个清单展开写（与 `run-tests.sh` 等价，方便单独跑某一个）：
+- `pi-doctor` 只读：它不安装、不下载、不写配置，也不调用 `pi list`（该命令会按 `settings.json` 补装缺失包，
+  属于写操作）。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
+- 分组复核（同一个脚本的子集，可相互对账）：默认 28 项 = `--modules core` 22 项 + `--modules memory` 5 项 +
+  `--modules magpie` 1 项，期望分别是 `19 PASS / 3 WARN`、`4 PASS / 1 WARN`、`1 PASS / 0 WARN`。
+- `run-tests.sh` 只跑 `git ls-files` 里的 `*.test.mjs`，并拒绝会隐藏用例的过滤参数
+  （`--test-name-pattern`、`--test-only`、`--test-skip-pattern` 等一律退出 2）。不要用裸 `node --test`
+  当验收命令：Node 的发现规则不看 `.gitignore`，`backups/` 里的归档会被扫进去。
+- 测试清单（文件数与本仓库一致，改测试文件时这里也要改；`scripts/docs-commands.test.mjs` 会核对）：
 
-```bash
-cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-config.test.mjs \
-  extensions/resident-memory.test.mjs scripts/magic-context-home.test.mjs \
-  scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs \
-  scripts/docs-commands.test.mjs scripts/pi-doc-numbers.test.mjs scripts/pi-upgrade-gates.test.mjs
-```
+| 测试文件 | 用例数 | 覆盖 |
+|---|---|---|
+| `scripts/pi-doctor.test.mjs` | 62 | doctor 全部检查项的正例与逐项变异负例 |
+| `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析与真 Pi 加载 |
+| `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗、预算、截断与 IO |
+| `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home 与配置副本解析 |
+| `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 |
+| `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 |
+| `scripts/docs-commands.test.mjs` | 9 | 文档围栏可粘贴性、验收入口的过滤拒绝、测试清单对账 |
+| `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本自身（TAP 汇总、Node 发现规则、配置解析） |
 
-**跑测试用 `bash scripts/run-tests.sh`；不要把不带参数的 `node --test` 当验收命令。**
-耗时几乎全在一个文件上：`scripts/pi-upgrade-gates.test.mjs` 每个用例都 `restic init` 一个临时仓库，
-再真做备份、还原与重列（实测 **39 条 ≈323 秒**），所以包一层 `timeout 600` 而不是 `timeout 300`；
-被 timeout 截断的运行是失败的运行，不是“用例少一点的运行”。
-Node 24 的测试发现不看 `.gitignore`（只跳过 `node_modules` 与点目录），所以 `backups/` 里的
-归档也会被扫进去。那个归档里的 `magic-context-overflow.test.mjs` 引用了备份时没带上的 vendor
-chunk，裸跑会以 `ERR_MODULE_NOT_FOUND` 退出 1；另一个归档测试能跑通，但会把它的用例算进总数：
-两种情况下报出来的数字都与本仓库当前的测试文件无关（当时实测 121 通过 / 1 失败，
-其中 14 条来自归档）。
-归档重命名使用下面的幂等闸门；已有 `.bak` 且原名已消失时重复执行成功。执行前须确认归档原名与 `.bak` 没有冲突，以下仅是操作命令，本轮没有改动既有归档：
-
-```bash
-python3 scripts/pi-upgrade-gates.py archive-check "$HOME/.pi/agent/backups/pi-baseline-20261113-143834" scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs
-```
-
-归档闸门先把**整批**目标做完预检再动手：同一批里 `x` 与 `x.bak` 互为原名与 `.bak`、
-或目录里已经有 `x.bak.bak`（说明现状不是本闸门留下的）都算冲突，任一冲突整体退出 1、一个都不改名。
-名字先按 `normpath` 归一后再比：`x.bak` 与 `./x.bak` 是同一个文件，混在一批里同样算冲突
-（旧版比原始字符串，`archive-check DIR x ./x.bak` 会退出 0 并把唯一的 `x.bak` 改名成 `x.bak.bak`）。
-执行期间普通异常会撤销已做的重命名，SIGINT/SIGTERM 延后到整批完成；重复执行直接核对已有 `.bak`。
-
-现在裸 `node --test` 与 `run-tests.sh` 跑的是同一批文件、同一份总数；`node scripts/pi-doc-numbers.mjs`
-的 `== discovery` 一节按 Node 自己的发现规则把这件事变成一条闸门：出现多余文件、
-或清单里的文件不在这些规则里，脚本就退出 1，而不是只在报告里列一行。规则是 Node v24.21.0
-逐文件实测的：文件名形状 `*.test`/`*-test`/`*_test`/`test-*`/`test` 加 `test/**`（含 `tmp/`），
-**扩展名是 `js/cjs/mjs`，启用类型剥离时再含 `ts/mts/cts`**（`.jsx/.tsx` 不在发现范围内），
-只跳 `node_modules` 与点目录；`test-*` 是通配而不是 `test-?`，`test-.mjs` 也算。
-`scripts/pi-doc-numbers.test.mjs` 里有一条用例把同一组文件名交给真正的 `node --test`，
-分别在默认模式和 `--no-experimental-strip-types` 下与 walker 逐项对齐。
-
-**跑测试的唯一入口是 `bash scripts/run-tests.sh`，它会拒绝会隐藏用例的过滤参数**：
-`NODE_OPTIONS=--test-name-pattern=…`（匹配不到任何用例时 Node 把**文件**当一条通过用例，
-于是打印 `9 tests / 9 pass / 0 fail` 并退出 0）；本例数字来自
-`NODE_OPTIONS=--test-name-pattern=THIS_NEVER_MATCHES_INDEPENDENT_REVIEW node --test` 的当前实跑。
-`--test-only`（没有 `only` 标记时就什么都不跑）、
-`--test-skip-pattern`、`--test-shard` 与 `--experimental-test-tag-filter` 都会被拒（退出 2），
-含 `NODE_OPTIONS` 的引号和拼接引号形式；`--help` / `--version` 等提前退出模式也会被拒。
-入口只接受 `--test-reporter=tap`、`--test-reporter=spec` 和 `--no-experimental-strip-types`；
-`NODE_OPTIONS` 只允许空值或单个 `--no-experimental-strip-types`，其他选项失败关闭。
-入口还会拒绝任何非空的 `NODE_TEST_CONTEXT`（包括 `1`、`child-v8`）：这是 Node 内部测试
-worker 的标记，继承它会打印 `skipping running files` 并退出 0。最终输出还必须带非零用例汇总，
-没有汇总或用例数为零都退出非零；测试临时输出只放在 `~/tmp`。
-要跑子集就点名文件，不要拿它的数字当整个套件。
-
-| 文件 | 用例数 | 覆盖的检查 | 负例来源 |
-|---|---|---|---|
-| `scripts/pi-doctor.test.mjs` | 62 | doctor 全部 28 个检查项 | 基线 3 条 + 逐项变异，含 F4–F10、C2/C4–C7、第六轮四项、第七轮 C4/C6 与第八轮 C4/C6 的形状（百分号编码 + 畸形转义、前导零与 build metadata） |
-| `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗/预算/截断/IO | F2（budget=1/3、emoji 码点）、F3（注释与 frontmatter 交错）、C1（budget=86/109、空 frontmatter） |
-| `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析 + 真 Pi 加载 | F16（`subagents_enable` 必须在排除名单里） |
-| `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home/配置副本解析 | — |
-| `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 | — |
-| `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
-| `scripts/docs-commands.test.mjs` | 34 | 文档源码及渲染后的 Bash 语法、粘贴规则、真实 Git HEAD/索引恢复、Node 环境与过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS/向量与三处包 pin 闸门、配置原子替换、向量隔离、报告独立存档与生产目录清理 | review-3 原负例；review-sol-2：NODE_TEST_CONTEXT、零汇总、PYTHONOPTIMIZE、部分路径、缺失/短读/错配向量、同秒报告与隔离变量遗留；review-sol-3：快照向量成员、链接配置捕获与篡改、缺 MC 文件和报告生成失败 |
-| `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
-| `scripts/pi-upgrade-gates.test.mjs` | 39 | 集中快照/配置/Git/归档/Nix 代际闸门，真 Restic 每次先 init，固定成员/SHA256/模式、链接捕获与隔离截断 | review-sol-5：已提交 WAL、MC 状态/零字节成员、无知识库 pin 的通用配置、access/default ACL、rollback/WAL 写锁、真实 SIGINT/SIGKILL 与日志恢复、后置归档冲突；review-sol-6：回滚 flock 互斥与日志归属、WAL 读事务前置条件与 `--force-after-stop`、零字节 WAL、缺 SHM 的快照、源侧 ACL、符号链接目录的 realpath、批内归档冲突、代际必须是 system 目录；review-sol-7：日志恢复不得绕过 WAL 前置条件、验证期间开读事务不得交换、SQLite 校验不在源库留 `-shm`/`-wal`、链接配置的 ACL 原样复制、`nixos-version` 代际与本 profile 内的 system 链接、归一化后的归档批内冲突、链接存储/知识库目录真的入档、文档通用配置恢复用 `realpath` |
-| **合计** | **190** | | |
-
-doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
-`--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
-（同一个脚本的输出，能相互对账）。
-
-退回旧代码时这些用例会红（例如 F7 的 `local embedding` 在旧版只报 WARN，负例会得到 `'WARN' !== 'FAIL'`），所以“绿”不是空转。
-
-## 升级顺序
-
-1. Pi 本体 → 2. npm 插件 → 3. Magic Context（vendor 包）→ 4. 外部模块（Magpie）→ 5. 配置文件与角色
-
-从底层往上升，底层不稳时不要排查上层问题。`extensions/subagent/config.json` 的 `checkpointBeforeDeadlineMs`（300000）只对带截止时限的异步单代理 run 生效：截止前 5 分钟让子代理收束并报告改动、构建/测试状态与剩余工作；它不是超时后的补救边界。
+单独重跑某一个文件只需要点名它，例如 `node --test scripts/pi-doctor.test.mjs`。
 
 ## 1. Pi 本体
 
-当前锁定 **1.5.2**（`settings.lastChangelogVersion` = `1.5.2`，二进制由 NixOS 提供，不在 `~/.pi` 内安装）。
+**版本策略**：`pinned`，当前 **1.5.2**（`settings.json` 的 `lastChangelogVersion`）。二进制由 NixOS 提供
+（`/etc/nixos/flake.nix` 的 `llm-agents.packages.${system}.pi`），**不要**用 `npm install -g` 覆盖，
+否则 PATH 上会出现两个版本、Nix 代际回滚也带不回来。
 
-**升级后检查**
+**升级命令**：
 
 ```bash
-pi --version
-node ~/.pi/agent/scripts/pi-doctor.mjs              # 期望 0 FAIL
-pi -p 'answer with the number of tools you can call directly, and nothing else' --no-session
+set -euo pipefail
+cd "$HOME/.pi/agent"
+grep -n 'lastChangelogVersion' settings.json
+readlink -f "$(command -v pi)"
+cd /etc/nixos
+sudo nix flake update llm-agents
+sudo nixos-rebuild switch --flake "/etc/nixos#nixos"
 ```
 
-判据：顶层工具数不突变（本机 codemode 模式下是少数几个：`codemode`、`ask_user`、`subagent`、`contact_supervisor`、`subagent_supervisor`、`bg_wait`）。突然出现几十个说明 `codemode.mode` 解析有变，先查该版本 CHANGELOG，不要改配置凑数。
+HM 是这个 flake 里的一个 NixOS 模块，所以一次 `switch` 同时更新系统代际与 HM 代际；
+不要另外跑 `home-manager switch`（本机没有那个 CLI）。
 
-**回滚**：切 Nix 代际（见下文「Nix 代际」），或让 home-manager 回到上一个 flake revision；之后用 `pi --version` 与 `pi-doctor` 复核。
+**升级后检查**：
+
+```bash
+set -euo pipefail
+pi --version
+readlink -f "$(command -v pi)"
+cd "$HOME/.pi/agent" && node scripts/pi-doctor.mjs
+```
+
+判据：`pi --version` 是你要的那一版；`readlink -f "$(command -v pi)"` 指向 `/nix/store/...`（不是
+`~/.local/bin/pi` 这类旧包装器）；doctor 无 FAIL。顶层工具数不应突变（本机 codemode 模式下是少数几个：
+`codemode`、`ask_user`、`subagent`、`contact_supervisor`、`subagent_supervisor`、`bg_wait`）；突然出现几十个
+说明 `codemode.mode` 解析有变，先查该版本 CHANGELOG，不要改配置凑数。
+
+**回滚方案**：切 Nix 代际（见下文「NixOS 代际回滚」），或让 flake 回到上一个 revision 再 `switch`。
+之后用 `pi --version`、`readlink -f "$(command -v pi)"`、`node scripts/pi-doctor.mjs` 复核。
 
 ## 2. npm 插件
 
-清单在 `settings.json` 的 `packages`，实际安装目录 `~/.pi/agent/npm/node_modules/`。当前：pi-web-access 0.44.0、pi-ask-user 0.17.0、pi-atelier 0.16.0、pi-subagents 0.83.0、pi-compact-tools 0.16.6、pi-powerpoint 1.0.0、pi-knowledge 0.12.0。
+**版本策略**：`pinned`，清单在 `settings.json` 的 `packages`，实际安装目录 `~/.pi/agent/npm/node_modules/`。
+当前：pi-web-access 0.44.0、pi-ask-user 0.17.0、pi-atelier 0.16.0、pi-subagents 0.83.0、
+pi-compact-tools 0.16.6、pi-powerpoint 1.0.0、pi-knowledge 0.12.0。
 
-一次只改一个条目的版本号，然后：
+**升级命令**：一次只改一个条目的版本号，然后重启 Pi（`packages` 在进程启动时读取）：
 
 ```bash
-node ~/.pi/agent/scripts/pi-doctor.mjs | grep 'packages installed'   # 期望 PASS，且没有版本漂移 WARN
+set -euo pipefail
+cd "$HOME/.pi/agent"
+grep -n 'npm:pi-' settings.json
+git diff -- settings.json
+node scripts/pi-doctor.mjs | grep -E 'packages installed|web-search'
 ```
 
-判据：doctor 的 `packages installed` 为 PASS；插件导出的**工具名**未变（工具名是 `APPEND_SYSTEM.md` 与 `agents/*.md` 的调用契约，改名会静默失效）；`web-search fallbackOn` 与 `web-search providers` 仍 PASS：pi-web-access 在加载配置时校验这两项，未知值直接抛错（doctor 从已装包源码里提 `VALID_ROUTING_KINDS` 与 `RESOLVED_SEARCH_PROVIDERS`，所以升级后能直接看出旧配置里的值是否还合法）；有 UI 的插件在终端实看渲染效果。
+**升级后检查**：
 
-**回滚**：把 `packages` 里那一行改回旧版本号让 Pi 装回旧版；不要用批量升级命令，一次升全部包会让故障无法归因。
+- doctor 的 `packages installed` 为 PASS，且没有版本漂移 WARN；
+- 插件导出的**工具名**未变（工具名是 `APPEND_SYSTEM.md` 与 `agents/*.md` 的调用契约，改名会静默失效）；
+- `web-search fallbackOn` 与 `web-search providers` 仍 PASS：pi-web-access 在加载配置时校验这两项，
+  未知值直接抛错（doctor 从已装包源码里提取合法值，所以升级后能直接看出旧配置里的值是否还合法）；
+- 有 UI 的插件（如 compact-tools）在终端实看一次渲染效果。
+
+**回滚方案**：把 `packages` 里那一行改回旧版本号，重启 Pi；`git diff -- settings.json` 核对改动只剩那一行。
+不要用批量升级命令，一次升全部包会让故障无法归因。
 
 ## 3. Magic Context
 
-vendor 包 `vendor/node_modules/@cortexkit/pi-magic-context`，当前 **0.49.12**，由 `extensions/magic-context-loader.ts` 加载，存储目录 `~/.pi/agent/magic-context-storage`。
+**版本策略**：`pinned-reason`，当前 **0.49.12**（`vendor/node_modules/@cortexkit/pi-magic-context`，
+由 `extensions/magic-context-loader.ts` 加载），存储目录 `~/.pi/agent/magic-context-storage`。
 
-升级前先读新版 CHANGELOG 里的 **database migration**。它有自己的持久化记忆库，破坏性迁移之后仅退回旧版本包，旧版可能读不了新库。
+升级前先读新版 CHANGELOG 里的 **database migration**：它有自己的持久化记忆库，破坏性迁移之后仅退回旧版包，
+旧版可能读不了新库。
 
-```bash
-# 操作数据库前退出所有 Pi 进程，避免 SQLite WAL 并发写
-node ~/.pi/agent/scripts/pi-doctor.mjs | grep -E 'magic context|vendor packages'
-```
-
-判据：doctor 的 `magic context thresholds` 为 PASS（5 个钉住值：`memory.injection_budget_tokens` 16000、`execute_threshold_percentage` 60、`protected_tokens` 96000、`history_budget_percentage` 0.25、`historian_timeout_ms` 600000）；`vendor packages` 同时给出已装版本与「declared range and lock file agree」（这个检查项从 `magic context package` 改名而来，按旧名字 `grep` 会什么都查不到）；开一个小会话走一次压缩，确认摘要正常。
-
-**回滚**：Restic 还原 `magic-context-storage/`（在备份范围内），退出 Pi 后再还原；`vendor/` 与 `~/.config/cortexkit` 不在日常备份里（见「Restic 快照」的排除说明），包版本靠 git 或升级前的手工快照。
-
-## 4. 外部模块：Magpie
-
-`models.json` 的 `providers.magpie` 指向 `http://127.0.0.1:3425/v1`，judge 和多个角色都走这条路由。
-
-判据：Magpie 服务在 `127.0.0.1:3425` 可用；重启 Pi 后开新会话，首个回复正常（模型解析成功即说明路由通）；`pi-doctor` 的 `credential references` 仍为 PASS。
-
-**回滚**：把 Magpie 二进制降回上一版本并重启服务；配置侧不用改（`models.json` 只写 baseUrl 与模型 id）。
-
-## 5. 配置文件与角色
-
-改 `settings.json`、`AGENTS.md`、`APPEND_SYSTEM.md`、`agents/*.md`、`prompts/*.md` 之后：
+**升级命令**：先退出所有 Pi 进程，再备份包目录和线上配置（线上配置与仓库副本在本机是同一个 inode，
+`cp` 会以「为同一文件」退出 1，所以先用 `test -ef` 判断）：
 
 ```bash
-cd ~/.pi/agent && git diff
-node scripts/pi-doctor.mjs          # 期望 0 FAIL
+set -euo pipefail
+if pgrep -x pi > /dev/null; then echo '还有 Pi 在跑，先退出' >&2; exit 1; fi
+cd "$HOME/.pi/agent"
+tar -C vendor/node_modules/@cortexkit -czf "$HOME/tmp/pi-mc-0.49.12-$(date +%Y%m%d).tgz" pi-magic-context
+SRC="$HOME/.config/cortexkit/magic-context.jsonc"
+DST="$HOME/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc"
+[ "$SRC" -ef "$DST" ] || cp -p -- "$SRC" "$DST"
+git status --porcelain magic-context-config
 ```
 
-判据：doctor 的 `judge config vs AGENTS.md`（AGENTS.md 描述的 judge 必须等于 `extensions/pi-approval/config.json`）、`APPEND_SYSTEM.md budget`（≤800 字符，约 200 token/轮）、`subagent roles`（每个角色都有 `model:` 且能在 `models.json` 解析）、`subagent config`（`extensions/subagent/config.json` 的数值键合法，非法值会让 pi-subagents 加载失败而不是回退默认）、`placeholders resolved` 全部 PASS。
+然后把新版本装进 `vendor/node_modules/@cortexkit/pi-magic-context`（按 `vendor/` 现有的安装方式，不要改
+`~/.pi/agent/npm`），重启 Pi。
 
-下面的 Git 闸门从仓库根目录执行。先用 `git -C "$HOME/.pi/agent" diff --stat` 或
-`git -C "$HOME/.pi/agent" show --stat HEAD` 核对范围，再把 `--selected` 换成目标文件或提交。
-脚本在指定仓库内运行 Git，拒绝不存在的目录或属于其他仓库的子目录，并清除继承的 `GIT_*` 定位变量。
-两段二选一：
+**升级后检查**：
+
+```bash
+set -euo pipefail
+cd "$HOME/.pi/agent"
+node scripts/pi-doctor.mjs | grep -E 'magic context|vendor packages'
+```
+
+判据：`magic context thresholds` 为 PASS（5 个钉住值：`memory.injection_budget_tokens` 16000、
+`execute_threshold_percentage` 60、`protected_tokens` 96000、`history_budget_percentage` 0.25、
+`historian_timeout_ms` 600000）；`vendor packages` 同时给出已装版本与「declared range and lock file agree」；
+再开一个小会话走一次压缩，确认摘要正常。
+
+**回滚方案**：退出 Pi → `tar -xzf` 那份 `.tgz` 到 `vendor/node_modules/@cortexkit/` →
+`magic-context-storage/` 用 Restic 还原（见「还原：手工核对再切换」，存储目录操作前必须先退出 Pi，
+否则 SQLite WAL 会并发写）→ 配置用 `git restore -- magic-context-config`。
+日常备份默认排除 `vendor/`，所以包版本只能靠这份 tar 或 git 记录。
+
+## 4. pi-knowledge 补丁
+
+**版本策略**：`pinned`，当前生产 **0.12.0**；0.15.0 + 4 个补丁先在 `~/tmp` 隔离构建与验证，步骤、验收判据与
+手工回滚写在 [pi-knowledge-validation.md](pi-knowledge-validation.md)。本节只列升级顺序上的位置：
+它排在第 3 项之后：知识库与 Magic Context 共用同一份 `settings.json` 与同一批语料，MC 换版要先定下来。
+
+**升级命令**：改 `settings.json` 的 `npm:pi-knowledge@0.12.0` 一行 → 重启 Pi → 按知识库文档的隔离验证跑一遍。
+
+**升级后检查**：`node scripts/pi-doctor.mjs | grep -E 'packages installed|knowledge'`；
+在 Pi 里跑 `knowledge_status` 看 schema 版本；对照知识库文档里的 Markdown 锚点与查询延迟表。
+
+**回滚方案**：把 `settings.json` 改回 `npm:pi-knowledge@0.12.0`，重启 Pi，再按知识库文档的「回滚」还原
+`~/.pi/knowledge` 与 `settings.json`（先还原到新目录、人工核对、再切换）。
+
+## 5. 外部模块：Magpie
+
+**版本策略**：必装，`models.json` 的 `providers.magpie` 指向 `http://127.0.0.1:3425/v1`，judge 与多个角色
+都走这条路由。
+
+**升级命令**：按 Magpie 自己的发布流程升级二进制与配置，然后重启服务与本机 Pi 进程。
+
+**升级后检查**：`curl -fsS http://127.0.0.1:3425/v1/models > /dev/null` 能通过；重启 Pi 后开新会话，
+首个回复正常（模型解析成功即路由通）；`node scripts/pi-doctor.mjs` 的 `credential references` 仍为 PASS。
+
+**回滚方案**：Magpie 二进制降回上一版本并重启服务；配置侧不用改（`models.json` 只写 baseUrl 与模型 id）。
+
+## 6. 配置文件与角色
+
+**版本策略**：配置跟仓库走（`settings.json`、`AGENTS.md`、`APPEND_SYSTEM.md`、`agents/*.md`、`prompts/*.md`）。
+
+**升级命令**：
+
+```bash
+set -euo pipefail
+cd "$HOME/.pi/agent"
+git add -- settings.json AGENTS.md APPEND_SYSTEM.md
+git diff --cached --stat
+git commit -m 'config: 升级后调整（一个组件一条提交）'
+```
+
+**升级后检查**：
+
+```bash
+set -euo pipefail
+cd "$HOME/.pi/agent"
+git status --porcelain
+node scripts/pi-doctor.mjs
+```
+
+判据：doctor 的 `judge config vs AGENTS.md`（AGENTS.md 描述的 judge 必须等于
+`extensions/pi-approval/config.json`）、`APPEND_SYSTEM.md budget`（≤800 字符）、`subagent roles`
+（每个角色都有 `model:` 且能在 `models.json` 解析）、`subagent config`、`placeholders resolved` 全部 PASS；
+`git status --porcelain` 只剩你预期的那几个文件。
+
+**回滚方案**：见下文「Git 回滚」。
+
+## 备份：Restic 手工流程
+
+备份必须覆盖三处：`~/.pi/agent`（仓库与 MC 存储）、`~/.pi/knowledge`（知识库）、
+`~/.config/cortexkit`（MC 线上配置）。日常的 `scripts/backup-restic.sh` 只带上 `~/.pi/agent` 这一处（还排除 `npm/`、`vendor/`），
+**不包含后两处**，所以升级前要单独做一次。
+
+```bash
+set -euo pipefail
+REPO=/run/media/xy/shandisk/restic-nixos
+cd "$HOME/.pi/agent"
+if ! bash scripts/backup-restic.sh --ready; then
+  echo '备份盘未挂载或仓库不可用，先挂载 /run/media/xy/shandisk' >&2
+  exit 1
+fi
+SUMMARY=$(restic -r "$REPO" backup \
+  "$HOME/.pi/agent" "$HOME/.pi/knowledge" "$HOME/.config/cortexkit" \
+  --exclude="$HOME/.pi/agent/npm" --exclude="$HOME/.pi/agent/vendor" \
+  --exclude="$HOME/.pi/agent/tmp" --exclude="$HOME/.pi/agent/archive" \
+  --tag pre-upgrade --json) || { echo "restic backup 失败，退出码 $?" >&2; exit 1; }
+SNAP=$(printf '%s\n' "$SUMMARY" | sed -n 's/.*"snapshot_id":"\([0-9a-f]\{64\}\)".*/\1/p')
+: "${SNAP:?summary 里没有 snapshot_id，这次备份不能当回滚点}"
+printf '%s\n' "$SNAP" > "$HOME/tmp/pi-last-snapshot-id"
+echo "本次快照 $SNAP（已写入 ~/tmp/pi-last-snapshot-id）"
+restic -r "$REPO" snapshots "$SNAP" --json
+```
+
+要点：
+
+- `--ready` 检查盘与仓库（`mountpoint` + 仓库 `config` 文件），返回非零就停下，不要继续备份。
+- **退出码含义**：`3` = 源文件读取不全（有文件没读到，快照不完整，**不能当回滚点**）；
+  `11` = 仓库已锁定（另一个 restic 正在跑，等它结束再重试）。任何非零都停下，不要拿上一次的 ID 凑数。
+- ID 只取本次 `backup --json` 的 `summary.snapshot_id`。不要用 `--latest 1`：restic 默认按 host+paths
+  分组，每组各给你一条，你会拿到别的路径的同标签快照。
+- 标签写死 `pre-upgrade`，不要写 `pre-upgrade-$(date +%F)`：`--tag` 是精确匹配，带日期的标签再用
+  `--tag pre-upgrade` 查会一条都查不到（日期本来就在快照的 `time` 字段里）。
+- 备份前退出所有 Pi 进程：SQLite 的 WAL 与向量目录不能被并发写。
+
+成员自查（人眼看输出，缺项就重做备份）：
+
+```bash
+set -euo pipefail
+REPO=/run/media/xy/shandisk/restic-nixos
+SNAP=$(cat "$HOME/tmp/pi-last-snapshot-id")
+: "${SNAP:?先把备份公布的 ID 写进 ~/tmp/pi-last-snapshot-id}"
+restic -r "$REPO" ls "$SNAP" --json > "$HOME/tmp/pi-snapshot-$SNAP.json"
+grep -E '"path":"[^"]*(knowledge\.db|/vectors/|settings\.json|magic-context\.jsonc)"' "$HOME/tmp/pi-snapshot-$SNAP.json"
+wc -l < "$HOME/tmp/pi-snapshot-$SNAP.json"
+```
+
+要核对的是四类成员都在：`knowledge.db`、`vectors/` 下的向量文件、`settings.json`、`magic-context.jsonc`。
+`grep` 没有输出（退出 1）就说明快照不全，重做备份。
+
+## 还原：手工核对再切换
+
+顺序不能反：**退出 Pi → 列成员 → 还原到新目录 → 人工比对 → 才切换**。没有任何一步是脚本替你判断的。
+
+```bash
+set -euo pipefail
+REPO=/run/media/xy/shandisk/restic-nixos
+SNAP=$(cat "$HOME/tmp/pi-last-snapshot-id")
+: "${SNAP:?先把要回滚的快照 ID 写进 ~/tmp/pi-last-snapshot-id}"
+if pgrep -x pi > /dev/null; then echo '还有 Pi 在跑，先退出再还原' >&2; exit 1; fi
+restic -r "$REPO" snapshots "$SNAP" --json
+restic -r "$REPO" ls "$SNAP" --json | grep -E 'knowledge\.db|/vectors/|settings\.json|magic-context\.jsonc'
+RESTORE="$HOME/tmp/restore-$(date +%s)"
+mkdir -p "$RESTORE"
+restic -r "$REPO" restore "$SNAP" --target "$RESTORE"
+printf '%s\n' "$RESTORE" > "$HOME/tmp/pi-last-restore-dir"
+echo "已还原到 $RESTORE（下一步人工核对，别删它）"
+```
+
+`restic restore` 默认还原成原绝对路径，所以文件在 `$RESTORE$HOME/...` 下面。人工核对：
+
+```bash
+set -euo pipefail
+RESTORE=$(cat "$HOME/tmp/pi-last-restore-dir")
+: "${RESTORE:?先完成上一步的还原}"
+find "$RESTORE$HOME" -maxdepth 4 \( -name 'knowledge.db' -o -name 'settings.json' -o -name 'magic-context.jsonc' \) -print
+find "$RESTORE$HOME/.pi/knowledge/vectors" -maxdepth 1 -type f -printf '%s %p\n'
+stat -c '%A %U:%G %s %n' \
+  "$RESTORE$HOME/.pi/agent/settings.json" "$HOME/.pi/agent/settings.json" \
+  "$RESTORE$HOME/.pi/knowledge/knowledge.db" "$HOME/.pi/knowledge/knowledge.db"
+sha256sum "$RESTORE$HOME/.pi/agent/settings.json" "$HOME/.pi/agent/settings.json"
+diff -u "$RESTORE$HOME/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc" \
+  "$HOME/.config/cortexkit/magic-context.jsonc" || true
+```
+
+逐条看：文件在不在；向量文件是不是**成套**（数量与升级前记录一致、大小不为 0）；权限是不是仍然只给属主
+（`-rw-------` 这类，别出现 `-rw-r--r--`）；`sha256sum` 两行相同说明内容一致；`diff` 的差异是不是你预期的。
+
+核对通过后再切换（切换前再确认一次 Pi 已退出；旧目录改名留底，不要直接删）：
+
+```bash
+set -euo pipefail
+RESTORE=$(cat "$HOME/tmp/pi-last-restore-dir")
+: "${RESTORE:?先完成还原与人工核对}"
+if pgrep -x pi > /dev/null; then echo '还有 Pi 在跑，先退出再切换' >&2; exit 1; fi
+STAMP=$(date +%Y%m%d%H%M%S)
+mv "$HOME/.pi/knowledge" "$HOME/.pi/knowledge.pre-restore-$STAMP"
+mv "$RESTORE$HOME/.pi/knowledge" "$HOME/.pi/knowledge"
+mv "$HOME/.pi/agent/magic-context-storage" "$HOME/.pi/agent/magic-context-storage.pre-restore-$STAMP"
+mv "$RESTORE$HOME/.pi/agent/magic-context-storage" "$HOME/.pi/agent/magic-context-storage"
+cp -p "$RESTORE$HOME/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc" \
+  "$HOME/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc"
+cp -p "$RESTORE$HOME/.pi/agent/settings.json" "$HOME/.pi/agent/settings.json"
+cd "$HOME/.pi/agent" && node scripts/pi-doctor.mjs
+```
+
+验收（`pi-doctor` 无 FAIL、开一个新会话搜索/压缩正常）通过后再删 `*.pre-restore-$STAMP`；不通过就把旧目录
+改回来，旧目录就是你的回滚点。
+
+## Git 回滚
+
+先 `cd` 进仓库并在同一个仓库里执行，`set -euo pipefail` 保证失败即停。先用 `git status` 与
+`git diff --stat`（或 `git show --stat HEAD`）核对范围，再把文件名换成你要回滚的那个。
 
 未提交的改动（工作树回到索引里的版本）：
 
 ```bash
-python3 scripts/pi-upgrade-gates.py git-rollback --repo "$HOME/.pi/agent" --action restore --selected AGENTS.md
+set -euo pipefail
+cd "$HOME/.pi/agent"
+git status --porcelain
+git diff --stat
+git restore -- AGENTS.md
+git status --porcelain
 ```
 
-已提交的改动（以 commit 为回滚单位；不在会话里手改回来）：
-
-```bash
-python3 scripts/pi-upgrade-gates.py git-rollback --repo "$HOME/.pi/agent" --action revert --selected HEAD
-```
-
-不要写 `git checkout -- <path>`：尖括号同样会失效，用 `git restore -- "$FILE"`。
-
-## Restic 快照
-
-以下闸门从仓库根目录 `~/.pi/agent` 执行；`--repo` 显式指定磁盘仓库。
-`backup` 在任何预检或 Restic 失败时非零退出，完整验证后才输出可用于回滚的 ID。
-
-```bash
-# 候选 ID 只有在快照元数据、成员、内容与权限都通过后才输出。
-unset SNAP
-SNAP=$(python3 scripts/pi-upgrade-gates.py backup --repo /run/media/xy/shandisk/restic-nixos --profile general) || exit "$?"
-echo "$SNAP"
-```
-
-标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
-
-备份前要求两处源目录及 `magic-context-storage/` 都存在，`AGENTS.md`、`settings.json`、
-`magic-context.jsonc` 都是非空常规文件。**符号链接本身是合法的部署形状**（本机 `~/.config/cortexkit`
-就是指回仓库的链接），所有路径先 `realpath` 解析：Restic 把符号链接存成链接而不是内容，
-所以归档与成员检查都按解析后的路径；只有资产**文件**本身是链接时才拒绝。
-`magic-context-storage/` 与 `.pi/knowledge/` 本身是链接时同样按解析后的目录处理，
-并把该目录单独列为一条 Restic 路径：只归档链接的话，还原后根本找不到解析后的资产。
-MC 存储至少有非空常规状态库 `context.db` 或 `state.sqlite`。整个存储目录的文件递归列入清单，
-包含零字节成员；每项固定相对路径、大小、SHA256 与模式，备份还原后缺项、多项或变化均失败。
-通用配置只校验 JSON 对象、`packages` 列表且不含被否决的 `defaultProjectTrust`，允许 `{"packages":[]}`。
-共享 `backup` 闸门固定预检文件成员、SHA256 与模式，完成本次备份后按唯一 ID 在 `~/tmp` 全新目录还原，
-再检查 host/tag/精确路径与全部资产。任何缺失、类型变更、内容或模式变化都不会发布 `$SNAP`。
-Restic 非零退出（包括带 summary 的 3）直接失败，闸门在 `PYTHONOPTIMIZE=1` 下仍有效。
-
-`--latest 1` 单独用会返回**多条**：restic 默认按 host+paths 分组，`/home/xy/.pi/agent` 与
-`~/.pi/agent/magic-context-storage`、`~/.pi/knowledge` 这些路径各成一组，每组都给你一条。实测
-（本地临时仓库，两个不同路径各备份一次）：`restic snapshots --latest 1 --json` 返回两
-条，`--group-by host,paths` 则把两组分开打印成 `snapshots for (host [nixos], paths
-[...])`（带 `--json` 时是 `[{group_key, snapshots:[…]}]`，不是快照数组）。
-创建备份及紧接着的回滚始终用本次成功 `backup --json` 的 `summary.snapshot_id`，不按时间重新查询。
-下方回滚块要求 `$SNAP` 已存在；换 shell 时只能填入此前整块退出 0 后记录的成功 ID。
-未来时间的旧快照与 exit 3 留下的不完整快照都不能凭“同标签最新”充当本次回滚点。
-
-**日常备份不含 Magic Context 回滚所需的两处**：`scripts/backup-restic.sh` 用 `--exclude="$HOME/.pi/agent/vendor"` 把 MC 包本体（含 `pi-magic-context`）排除了，`~/.config/cortexkit` 也不在它列举的备份路径里（只备份了 `.config/{niri,clavis,magpie,fish,kitty,fcitx5,herdr}`）。因此 MC 的回滚是两段：`magic-context-storage/` 从 Restic 恢复；包版本与配置靠 git（`extensions/`、`magic-context-config/cortexkit/magic-context.jsonc`、`settings.json` 的 `packages` 条目）或升级前的手工快照。升级前把线上配置同步回仓库副本，这样 git 里才有可回滚的那份：
-
-```bash
-python3 scripts/pi-upgrade-gates.py sync-config "$HOME/.config/cortexkit/magic-context.jsonc" "$HOME/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc"
-```
-
-源和目标为同一 inode 时 `sync-config` 直接通过（比较用 `realpath` 解析后的路径，硬链接仍算同一个文件）；
-否则同目录暂存、原子替换，保留更严格的模式。
-源/目标拒绝目录与符号链接**文件**。**源带 ACL 时按 `getfacl` 原样复制到新文件**
-（`setfacl --set-file` 写入后再比对两边 ACL，不一致就失败），目标或目标父目录带 ACL 直接失败：
-不凭模式位覆盖别人的 ACL，也不会把 `group::---` 静默放宽成 `group::r--`。
-源路径上的符号链接目录（如 `~/.config/cortexkit`）先解析再判断。同步成功后再用 `git status` 检查改动。
-
-回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
+已提交的改动（以 commit 为回滚单位，不要在会话里手改回来）：
 
 ```bash
 set -euo pipefail
-: "${SNAP:?先保存备份闸门成功公布的 ID}"
-mkdir -p "$HOME/tmp"
-TMPROOT=$(mktemp -d "$HOME/tmp/pi-restore.XXXXXX")
-python3 scripts/pi-upgrade-gates.py snapshot --repo /run/media/xy/shandisk/restic-nixos --profile general --id "$SNAP" --target "$TMPROOT"
-echo "还原到 $TMPROOT，核对完再覆盖原位；$TMPROOT 用完确认后再删"
-cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
+cd "$HOME/.pi/agent"
+git show --stat HEAD
+git revert --no-edit HEAD
+git log --oneline -3
 ```
 
-确认暂存产物后，单独恢复 `settings.json` 可调用同一个配置闸门。
-目标必须是常规文件；模式取快照与现有权限的交集，0600 不会扩成 0644。
-目标或目标父目录带 access/default ACL 时直接失败（不凭模式位覆盖别人的 ACL）。
-**源带 ACL 时原样复制到暂存文件并比对**：`settings.json` 本身是链接时，捕获分支把 ACL 一起写进
-快照副本与 manifest，快照核验时再比对；无法原样应用（缺 `setfacl`、文件系统不支持）就失败并说明，
-既不静默去 ACL，也不会把 `group::---` 还原成 `group::r--`。
-**目标路径必须先 `realpath`**：`.pi/agent` 本身可能是目录链接（本机不是，但这个部署形状合法），
-快照只按解析后的路径归档，配置闸门也拒绝父目录含符号链接的目标；拿
-`$HOME/.pi/agent/settings.json` 直接当目标会以「配置目标父目录不能含符号链接」退出 1。
-通用配置恢复不要求 pi-knowledge pin；知识库版本 pin 由知识库回滚单独核对。
+不要写 `git checkout --` 加尖括号占位符的形式：尖括号是重定向，`bash -n` 都过不了。
+用 `git restore -- "$FILE"`，文件名先赋给变量。
+
+## NixOS 代际回滚
+
+两点前提：`nix-env --list-generations --profile /nix/var/nix/profiles/system` 不加 `sudo` 会因
+`system.lock` 权限被拒；本机没有 `home-manager` CLI（HM 只作为 flake 里的 NixOS 模块引入），HM 代际
+只能读 `~/.local/state/nix/profiles/home-manager-编号-link` 这些链接，不要照抄 `home-manager generations`。
+
+回滚前先**只做比较，不改系统**。本机的 `nixos-rebuild` 是 nixos-rebuild-ng 26.05：
 
 ```bash
-AGENT_REAL=$(realpath "$HOME/.pi/agent")   # 目录链接也是合法部署，快照按解析后的路径
-python3 scripts/pi-upgrade-gates.py restore-config --source "${TMPROOT:?先完成快照核对}$AGENT_REAL/settings.json" --target "$AGENT_REAL/settings.json" --boundary "$TMPROOT"
+set -euo pipefail
+readlink -f /nix/var/nix/profiles/system
+ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'
 ```
 
-失败时先保留全部现场、退出 Pi，检查父目录与配置的 ACL 后再重试；不要以 chmod 的模式位代替 ACL 核对。
+人工判据：`system` 指向的代际号必须是上面列表里**最大**的那个。若不是（之前回滚过，存在比当前更新的代际），
+`nixos-rebuild test --rollback` 会把你送到那个更新的一代而不是上一代（它对 `test`/`build` 取「非当前代际里
+id 最大的那一代」），这种情况不要用 `--rollback`，直接跳到下面「跳到指定代际」的写法。
 
-`$SNAP` 是变量，不是占位符：写成 `restore 快照的短 ID` 一类的尖括号占位会被 shell 当成输入重定向。
+不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：`system -> …`
+这一行排在名称序第一位，`tail -3` 会把它截掉，看不到当前指向。
 
-## Nix 代际
-
-```bash
-sudo nixos-rebuild list-generations | tail -5        # 系统代际（root 的 system profile）
-nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | tail -5   # HM 代际
-```
-
-两点前提：`nix-env --list-generations --profile /nix/var/nix/profiles/system` 不加 `sudo` 会因 `system.lock` 权限被拒；本机没有 `home-manager` CLI（HM 只作为 flake 里的 NixOS 模块引入），所以 HM 代际只能读 `~/.local/state/nix/profiles/home-manager-N-link` 这些链接，不要照抄 `home-manager generations`。
-
-系统回滚分两种：回上一代用 `--rollback`；跳到更早的某一代用那一代自己的 `system-编号-link`（把“编号”换成代际号）。本机的 `nixos-rebuild` 是 **nixos-rebuild-ng 26.05**（`readlink -f "$(command -v nixos-rebuild)"` → `/nix/store/bfmy3lkvwjd00pspa874jn4s7sbizv2d-nixos-rebuild-ng-26.05/bin/nixos-rebuild`），下面的行为都是从它的 help 与 Python 源码核过的，不是按旧版 nixos-rebuild 的印象写的。
-
-**回上一代（`--rollback`）**
-
-先**只做比较**，不改系统；这一步不过就不要跑后面的 `--rollback`：
-
-```bash
-python3 scripts/pi-upgrade-gates.py nix-check /nix/var/nix/profiles
-```
-
-比较过了才跑第一步（`test` 只切当前系统，不写 boot 默认项）：
+回上一代（`--rollback`）：
 
 ```bash
 sudo nixos-rebuild test --rollback
 ```
 
-这一步之后必须**停下来验收**，通过后再落盘：
+`test` 只切当前系统、不写 boot 默认项，所以这里是**验收点**，通过后再落盘：
 
 ```bash
+set -euo pipefail
 pi --version
-node ~/.pi/agent/scripts/pi-doctor.mjs      # 期望 0 FAIL
-# 再确认关键服务，没问题才执行下一段
-```
-
-实际激活的是哪一代，看 `test` 的产物，不看 system profile：
-
-```bash
-python3 scripts/pi-upgrade-gates.py nix-active /nix/var/nix/profiles /run/current-system
+readlink -f "$(command -v pi)"
+cd "$HOME/.pi/agent" && node scripts/pi-doctor.mjs
 ```
 
 ```bash
-sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是旧代际
+sudo nixos-rebuild switch --rollback
 ```
 
-`nix-active` 核对的是**非当前代际里 id 最大的那一代**，而不是 `CUR-1`。
-代际必须**真的是一代**：链接名匹配 `system-<数字>-link`，解析后的目标是目录，且目录里至少有
-`kernel` 或 `nixos-version`（`nixos` 也算，但不要求固定文件名集合）；指向普通文件的 `system-2-link`
-不算代际（旧版会把它当成 current=2 并放行）。本机 26.05 的代际只有 `kernel` 与 `nixos-version`、
-没有 `nixos` 文件，只认 `nixos` 会把真实代际全部判掉（回归）。
-`system` 链接的**目录部分也算声明**：两边都 `realpath` 解析后比较，`readlink` 的结果必须是本
-profile 里的代际链接（相对名，或指向同一目录的绝对路径）；指向别处同名 `system-3-link` 不算当前代际，
-闸门拒绝。
-代际是 `18,22*` 时 `test --rollback` 会去 `system-18-link`；闸门拒绝缺失的代际或运行时链接。
-`nix-check` 要求当前代际等于最高代际，否则停止并提示显式选择 `$GEN`。
-不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：
-`system -> …` 这一行排在名称序第一位，`tail -3` 会把它截掉（实测只输出
-`system-187-link`、`system-188-link`、`system-189-link`，看不到指向当前代际的链接）。
-
-`--rollback` 不评估 `/etc/nixos`，所以不会被「当前配置」又切回新版。但**两条动作不一定选同一代**：
-只有当前代际就是最高代时两者才对得上（都是现存的上一代，编号可能不连续）；一旦存在比当前更新的代际，
-`test --rollback` 会跳到那一代去。这一点按已装源码实测过（验证脚本 `/home/xy/tmp/akis-pi-review/exp-nix-rollback.py` 用已装 `nix.py` 的原函数，
-输出存在同目录的 `exp-nix-rollback.log`（不在仓库里，见该文件头部的复跑命令））：
-
-- `switch|boot --rollback` 走 `nix-env --rollback -p /nix/var/nix/profiles/system`
-  （`nix.py:603` 的 `rollback()`），这是 profile 语义下的**上一代**；
-- `test|build --rollback` 走 `rollback_temporary_profile`（`nix.py:614`，`services.py:137`）：
-  它遍历 `get_generations_from_nix_env` 的**升序**列表（`nix.py:487-490` 按 id 排序），
-  把每个非当前代际依次赋给 `previous_gen_id` 且不 break，所以最后选中的是
-  **非当前代际里 id 最大的那一代**（`system-<那个 id>-link`），不动 profile。
-
-由此得到两个实际结论（代际列表用固定数据喂给原函数，不依赖 root）：
-
-| 代际布局（* = 当前） | `test --rollback` 选中 | 是不是“上一代” |
-|---|---|---|
-| 1, 2, 3* | `system-2-link` | 是 |
-| 1, 2*, 3, 4 | `system-4-link` | **不是**：跳到了比当前还新的 4 |
-| 7*（只有一代） | 报 `could not find previous generation` | — |
-
-所以：**回滚前先确认当前就是最高代际**（运行 `nix-check`）；若之前已经回滚过、
-存在比当前更新的代际，`test --rollback` 会把你送到那一代，而不是 N-1。
-这种情况下不要靠 `--rollback`，直接用下面的 `$GEN` 写法显式指定。
-
-**跳到任意一代（不是上一代）**
-
-`--rollback` 没有“回第 N 代”的参数，也不能写成 `--rollback 188`；要指定代际就用那一代对应的链接：
+跳到指定代际（`--rollback` 没有「回第 N 代」的参数，也不能写成 `--rollback 188`）：
 
 ```bash
-ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'   # 代际列表（每行是 system-编号-link → /nix/store/...）
-GEN=188         # 示例：本机当前是 189（system -> system-189-link），这里回到 188
-# 1. 只试：直接激活那一代自己的 switch-to-configuration，不动 profile（与 test --rollback 同一机制）
+set -euo pipefail
+GEN=188
+readlink -f "/nix/var/nix/profiles/system-$GEN-link"
+ls "/nix/var/nix/profiles/system-$GEN-link"
 sudo "/nix/var/nix/profiles/system-$GEN-link/bin/switch-to-configuration" test
 ```
 
-`$GEN` 是变量：写成带尖括号的占位符会被 shell 当成输入重定向，命令直接不执行。
-
-第 1 步之后同样是验收点：`pi --version`、`node ~/.pi/agent/scripts/pi-doctor.mjs`、关键服务都正常，
-再做第 2 步。把验收插在两段之间，不要整段粘贴：
+`GEN` 是变量，先赋值再用；尖括号占位符会被 shell 当成输入重定向，命令直接不执行。第一步之后同样是验收点
+（`pi --version`、`pi-doctor`、关键服务），通过后再固定成新代际：
 
 ```bash
-# 2. 验收通过后，再把它固定成新的系统代际（新建一代，指向旧系统）
+set -euo pipefail
+GEN=188
 sudo nixos-rebuild switch --store-path "$(readlink -f "/nix/var/nix/profiles/system-$GEN-link")"
 ```
 
-第 2 步是 `nixos-rebuild-ng` 支持的路径：`switch --store-path X` 会先 `nix-env -p /nix/var/nix/profiles/system --set X` 再激活（`services.py:230` 的 `nix.set_profile` + `nix.py:634` 的 `set_profile`），所以它会成为一代真正的回退点。注意 `--store-path` 与 `--rollback` 互斥（`__init__.py:303` 直接报 `--store-path and --rollback are mutually exclusive`），不要两个一起写。
+`switch --store-path` 会先 `nix-env -p /nix/var/nix/profiles/system --set` 再激活，所以它会成为一代真正的
+回退点；它与 `--rollback` 互斥，不要两个一起写。**不要**先 `nix-env --switch-generation` 再从
+`/run/current-system` 执行 `switch-to-configuration`：那条命令会把正在运行的新系统再激活一遍。
 
-**不要**先 `nix-env --switch-generation` 再从 `/run/current-system` 执行 `switch-to-configuration`：切换后 profile 已经指向旧代际，而 `/run/current-system` 仍指向正在运行的新系统，那条命令会把新系统再激活一遍。
-
-home-manager 回滚要切换 profile 再跑该代际的 activate（只切链接不会激活）：
+HM 回滚要切 profile 再跑该代际的 activate（只切链接不会激活）：
 
 ```bash
-set -euo pipefail              # 切代失败就停止，不能激活仍指向当前代际的 profile
-nix-env --list-generations --profile ~/.local/state/nix/profiles/home-manager | tail -5  # 先看编号
-GEN=42          # 示例：换成你要回到的 HM 代际编号
-nix-env --switch-generation "$GEN" --profile ~/.local/state/nix/profiles/home-manager
-~/.local/state/nix/profiles/home-manager/activate
+set -euo pipefail
+nix-env --list-generations --profile "$HOME/.local/state/nix/profiles/home-manager" | tail -5
+GEN=42
+nix-env --switch-generation "$GEN" --profile "$HOME/.local/state/nix/profiles/home-manager"
+"$HOME/.local/state/nix/profiles/home-manager/activate"
 ```
 
-**`nh clean` 会吃掉回滚余地**：本机用 `nh clean all` 清代际，默认 `-k 1`（每个 profile 只留 1 代）、`-K 0h`，跑完就只剩当前代际，`--rollback` 与那一代的 `system-编号-link` 同时失效（旧代际的 store path 会被 gc）。要给回滚留余地就用 `nh clean all -k 5 -K 30d`，或在升级验收通过前先不清理。
+`GEN` 先按上一行看到的编号赋值。`set -euo pipefail` 保证切代失败时不会去激活仍指向当前代际的 profile。
 
-清理前后都看一眼 `ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'`：被清掉的代际，那一代的 `system-编号-link` 就不存在了，上面的「跳到任意一代」也没得跳。
+**`nh clean` 会吃掉回滚余地**：本机用 `nh clean all` 清代际，默认 `-k 1`、`-K 0h`，跑完只剩当前代际，
+`--rollback` 与那一代的 `system-编号-link` 同时失效（旧代际的 store path 会被 gc）。要给回滚留余地就用
+`nh clean all -k 5 -K 30d`，或在升级验收通过前先不清理。清理前后都看一眼
+`ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'`。
 
-切换后用 `which pi`、`pi --version`、`node ~/.pi/agent/scripts/pi-doctor.mjs` 复核二进制路径和版本，不要只看 `pi --version`：PATH 可能仍指向旧包装器 `~/.local/bin/pi`。
+## 人工核对清单
 
-## 平台差异
+每条都是「跑这条命令，看这个输出，不符合就回滚」：
 
-只支持 NixOS/Linux：
-
-- 凭据只有 `$VAR` 引用（没有 macOS Keychain 的 `!command` 形式）；
-- Magic Context 配置在 XDG 的 `~/.config/cortexkit/magic-context.jsonc`，仓库内另存一份 `magic-context-config/cortexkit/magic-context.jsonc`，doctor 两处都比对；
-- 无 launchd、Keychain、`.app` 路径；后台任务用 user systemd 单元（`scripts/systemd/`）。
+1. `node scripts/pi-doctor.mjs` → `24 PASS / 4 WARN / 0 FAIL`，退出码 0。
+2. `bash scripts/run-tests.sh` → 8 个文件全绿、退出码 0。
+3. `git status --porcelain` → 只有你改的那几个文件。
+4. `bash scripts/backup-restic.sh --ready` → 退出码 0（盘与仓库可用）。
+5. 备份后 `restic -r "$REPO" snapshots "$SNAP" --json` → `id`/`hostname`/`paths`/`tags` 是本次这一条。
+6. `restic -r "$REPO" ls "$SNAP" --json | grep -E 'knowledge\.db|/vectors/|settings\.json|magic-context\.jsonc'`
+   → 四类成员都有输出。
+7. 还原后 `find "$RESTORE$HOME" -maxdepth 4 \( -name 'knowledge.db' -o -name 'settings.json' \) -print`
+   → 文件都在新目录里。
+8. `stat -c '%A %U:%G %s %n'` 比对还原文件与原文件 → 权限集合不变、大小合理。
+9. `sha256sum` 比对 `settings.json` → 两行相同（内容一致）。
+10. 切换前 `pgrep -x pi` → 无输出（Pi 已退出）。
+11. `readlink -f /nix/var/nix/profiles/system` 与 `ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'`
+    → 当前代际就是最大代际，否则改用「跳到指定代际」。
+12. `pi --version`、`readlink -f "$(command -v pi)"` → 版本与路径都是你要的那一版。
 
 ## 暂缓升级的情形
 
 - 正在跑长任务或跨模块工作流：等它交付归档再升。
 - Magic Context 发布数据库迁移且还没做冷备。
 - 系统里还有未定位的异常（偶发超时、某个工具报错）：先查清现状。
-- 锁定理由仍然成立（例如 `pi list` 在当前 Pi 版本会补装包，升级前先确认新版本行为）。
+- 锁定理由仍然成立（例如 `pi list` 在当前 Pi 版本会补装包）。
+- 备份盘不可用（`--ready` 非零）或上一次备份退出码是 3/11。
 
 ## 旧会话与新配置
 
-`settings.json` 在进程启动时读取，`/reload` 只重载扩展与角色，不重读 settings；改配置后要新起进程。工具面每轮按当前设置重算，旧会话 resume 后拿到的是当前工具集，但历史里「直接调 `read`」这类用法会被模仿，可能得到 tool not found。规整做法是用 `/new` 起新会话，把要交接的内容贴进去。
+`settings.json` 在进程启动时读取，`/reload` 只重载扩展与角色，不重读 settings；改配置后要新起进程。
+工具面每轮按当前设置重算，旧会话 resume 后拿到的是当前工具集，但历史里「直接调 `read`」这类用法会被模仿，
+可能得到 tool not found。规整做法是用 `/new` 起新会话，把要交接的内容贴进去。

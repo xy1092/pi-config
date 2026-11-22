@@ -1,5 +1,16 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - 去自动化：删除备份/回滚闸门脚本，两份文档改回人工核对
+
+- **删除**：`scripts/` 下的集中升级闸门脚本（987 行 Python：快照/还原/配置替换/Git 回滚/归档重命名/Nix 代际判定）与它的测试文件（929 行、39 条用例）。理由：经过 12 轮对抗复审，每一轮都能在它身上找到新的边角语义（WAL 竞态、ACL 被模式位覆盖、nix 代际误判、归档冲突可绕过、临时目录跑到 `/tmp`），到第 12 轮净收益为负——脚本越长，操作者越难判断它到底证明了什么。这些判断退回由人看命令输出完成。
+- **文档改回人工流程**：`docs/pi-upgrade.md` 按「一次只升一个组件、升完立即验收、未通过立即回滚」重写，每个组件固定四段（版本策略 → 升级命令 → 升级后检查 → 回滚方案），末尾是 Restic 备份、手工还原、Git 回滚、NixOS 代际回滚与人工核对清单。备份写清 `--ready` 先查盘、ID 只取本次 `summary.snapshot_id`、退出码 `3`（源读取不全）与 `11`（仓库已锁定）的含义；还原是「退出 Pi → `restic ls` 人工核对成员 → 还原到 `~/tmp/restore-$(date +%s)` → 人工比对内容与权限 → 才切换」，不再有「脚本校验后自动切换」。
+- **`docs/pi-knowledge-validation.md`** 只保留 0.12.0 → 0.15.0 + 4 补丁在 `~/tmp` 的隔离构建、锚点行号与查询 p95 对照、库快照与手工回滚、以及「向量文件必须成套出现」「`settings.json` 需与库版本匹配」这类人工检查项；补丁版身份用 `git rev-parse HEAD` 固定，回滚就是切回该提交再重建。
+- **两份文档都写明**「本流程不含任何自动闸门脚本，关键判断由操作者完成」，并各自列出每条人工核对的具体命令。删掉的脚本名下所有调用点、以及依赖它们的 25 条文档用例一并移除；留下的 `scripts/docs-commands.test.mjs` 只检查机器仍能判断的事：围栏 `bash -n` 与渲染后一致、命令里没有尖括号占位符、一个块只跑一种回滚方式、还原目标是新目录、`--ready` 退出码被检查、备份失败不吞、配置同步先比 `test -ef`、测试清单与用例数对账、验收入口拒绝隐藏用例的过滤参数。
+- **列表同步**：`scripts/run-tests.sh` 的墙钟说明不再引用那个每用例 `restic init` 的文件（套件从 190 条降到 126 条、9 个文件降到 8 个）；`scripts/pi-doc-numbers.mjs` 的 `DEFAULT_TEST_FILES` 与 `docs/pi-upgrade.md` 的测试清单一并改到 8 个文件，`discovery` 一节实跑仍然是「exactly the 8 listed files」。
+- 收尾实跑：`TMPDIR=$HOME/tmp timeout 600 bash scripts/run-tests.sh` → 8 个文件、`tests 126 / pass 126 / fail 0`、退出 0；`TMPDIR=$HOME/tmp timeout 300 node scripts/pi-doc-numbers.mjs` → 分项 62/4/8/4/3/19/9/17、total 126、doctor 四模式 `24 PASS / 4 WARN / 0 FAIL`、`19/3/0`、`4/1/0`、`1/0/0`、退出 0；`node scripts/pi-doctor.mjs` → 24 PASS / 4 WARN / 0 FAIL，退出 0。两份文档的 33 个 Bash 围栏（升级 23、知识库 10）逐个 `bash -n` 通过。
+- 未执行：生产 Restic 盘上的真实备份/还原、真实 `nixos-rebuild test --rollback`/`switch`、真实 0.15.0 隔离构建与在线检索。本轮只改仓库内的脚本、文档与测试清单；`settings.json`、MC 生产参数、既有 `backups/` 快照与 `extensions/herdr-desktop-observer.ts` 的工作树改动均未触碰。
+- 阅读提示：下面几轮的历史条目（2026-11-21 及更早）仍会提到那个脚本和它的命令——那是当时的证据，不要照着执行；本提交之后仓库里已经没有这个文件。
+
 ## 2026-11-22 - review-sol-7：真实环境回归、WAL 前置条件与 ACL 原样复制
 
 - **回归修复：`nix-check` 拒收本机真实代际**。原规则要求代际目录里有 `nixos` 文件，本机 26.05 的代际只有 `kernel` 与 `nixos-version`。判定改为：链接名匹配 `system-<数字>-link`、解析后的目标是目录、目录里至少有 `kernel`/`nixos-version`/`nixos` 之一。改后本机实跑：`timeout 60 python3 scripts/pi-upgrade-gates.py nix-check /nix/var/nix/profiles` → `current=189 highest=189`，退出 0。
