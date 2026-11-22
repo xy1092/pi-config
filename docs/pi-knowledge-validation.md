@@ -1,11 +1,57 @@
 # pi-knowledge 0.12.0 → 0.15.0 + 4 补丁：隔离构建、验收与手工回滚
 
-当前生产是 `pi-knowledge@0.12.0`（`~/.pi/agent/settings.json` 的 `packages`）。升级目标 **0.15.0 + 4 个补丁**，
-先在 `~/tmp` 里隔离构建与验证，确认了再动生产；不通过就不动。
+**当前生产已是 `pi-knowledge@0.15.0` + 4 补丁**（2026-11-22 装上；`~/.pi/agent/settings.json` 的 `packages`
+里写的是 `npm:pi-knowledge@0.15.0`）。补丁来源是 `~/tmp/pi-knowledge-probe` 的本地提交
+`df4076c1aed1f4916a5a30e88e7cda3c182cf521`（分支 `patched-0.15.0`，也在
+`~/tmp/pi-knowledge-patched-head`）——**补丁不在上游仓库里**，跟上游时必须先切回这个提交再重建。
+下面第 1–5 节保留的是升级前的隔离验证流程（可重跑），第 6 节是回滚；本次安装与回滚的准确命令见
+「当前安装状态」一节。
 
 **本文件不含任何自动闸门脚本，关键判断由操作者完成。** 这里只有「跑哪条命令、看什么输出、不符合就回滚」。
 原先那套集中式备份/回滚脚本已在 2026-11-22 删除（理由见 `CHANGELOG.md` 那条），本文件随之改回
 由操作者核对。
+
+## 当前安装状态（2026-11-22）
+
+装了 **0.15.0 + 4 补丁**，方式分两步：
+
+```bash
+set -euo pipefail
+cd "$HOME/.pi/agent"
+# 1) 先把上游 0.15.0 装成 npm 包（这步会重写 settings.json 里的包版本条目）
+pi install npm:pi-knowledge@0.15.0
+# 2) 再把补丁产物盖到已装包上（只盖产物，不整目录覆盖 node_modules）
+cp -a "$HOME/tmp/pi-knowledge-probe/dist/." "$HOME/.pi/agent/npm/node_modules/pi-knowledge/dist/"
+cp -a "$HOME/tmp/pi-knowledge-probe/src" "$HOME/.pi/agent/npm/node_modules/pi-knowledge/src"
+```
+
+`package.json` 只同步补丁改过的那一个字段：把 `tree-sitter-qmljs`（`0.3.1`）从 `dependencies`
+移到 `optionalDependencies`（QML 在装不上的主机上降级为文本分块，不阻断其他语言）。
+覆盖面用 `diff -r --brief ~/tmp/pi-knowledge-probe/dist \
+"$HOME/.pi/agent/npm/node_modules/pi-knowledge/dist"` 核对：无输出，说明产物与补丁构建一致；
+`src/` 同样无输出。
+
+本次验收输出：`node -e "import('file:///home/xy/.pi/agent/npm/node_modules/pi-knowledge/dist/index.js')
+.then(m=>console.log('loaded',typeof m.default))"` → `loaded function`；`node scripts/pi-doctor.mjs` →
+`24 PASS / 4 WARN / 0 FAIL`；`node scripts/pi-doc-numbers.mjs` → discovery「exactly the 8 listed files」、
+无失败项；`package.json` 的 `version` → `0.15.0`。
+
+回滚（两步都要做，顺序不能省）：
+
+```bash
+set -euo pipefail
+# 1) 包版本回 0.12.0（会重写 settings.json 的条目）
+pi install npm:pi-knowledge@0.12.0
+# 2) 用升级前的整包备份盖回去（补丁产物与 package.json 改动一并消失）
+B="$HOME/tmp/pi-knowledge-0.12.0.bak-202611221831"
+test -d "$B" || { echo '备份目录不在，先确认备份名' >&2; exit 1; }
+cp -a "$B/." "$HOME/.pi/agent/npm/node_modules/pi-knowledge/"
+# 3) 知识库若已被 0.15.0 迁移过，再用升级前的库备份还原（先退出所有 Pi）
+#    cp -a "$HOME/tmp/knowledge-db.bak-202611221831/." "$HOME/.pi/knowledge/"
+node -p "require('$HOME/.pi/agent/npm/node_modules/pi-knowledge/package.json').version"
+```
+
+最后一条应当打印 `0.12.0`；`settings.json` 若还写着 `0.15.0` 就以 `git diff settings.json` 核对。
 
 ## 本机事实（三条，别照抄评审笔记）
 
@@ -42,7 +88,8 @@ git status --porcelain
 git status --porcelain | wc -l
 ```
 
-`git status --porcelain` 应该列出 **10 个文件**的改动，这就是 4 个补丁（搜索与更新尾延迟优化、
+`git status --porcelain` 应该列出 **10 个改动文件**，外加 4 个新增文件（`src/storage/kb-lock.ts`、
+`src/types/` 与两个测试），这就是 4 个补丁（搜索与更新尾延迟优化、
 markdown chunk 真实 source span 行号对齐、边界复核修复、QML 可选依赖）。输出为空说明补丁丢了，先别往下走。
 
 工作树不存在时，先 `git clone https://github.com/nczz/pi-knowledge.git ~/tmp/pi-knowledge-probe`、

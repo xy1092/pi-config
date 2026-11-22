@@ -1,5 +1,16 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - pi-knowledge 0.12.0 → 0.15.0 + 4 补丁
+
+- **先备份（三步都做了）**：`cp -a npm/node_modules/pi-knowledge` → `~/tmp/pi-knowledge-0.12.0.bak-202611221831`（2.9M）；`cp -a ~/.pi/knowledge` → `~/tmp/knowledge-db.bak-202611221831`（120K）；`cp -p settings.json` → `~/tmp/settings.json.bak-202611221831`。
+- **装上游 0.15.0**：`pi install npm:pi-knowledge@0.15.0`（`changed 1 package in 1s`），`settings.json` 的 `packages` 从 `npm:pi-knowledge@0.12.0` 改成 `npm:pi-knowledge@0.15.0`。命令会把整个 settings.json 重写成展开格式并去掉末尾换行，已手工改回紧凑写法，最终这一文件只剩上面那一行的 diff。
+- **盖补丁产物**：`~/tmp/pi-knowledge-probe` 的 `dist/`、`src/` 覆盖到 `npm/node_modules/pi-knowledge/`，并同步 package.json 里补丁改过的那一个字段——`tree-sitter-qmljs@0.3.1` 从 `dependencies` 移到 `optionalDependencies`；顺带同步 README 与 `docs/{configuration,known-pitfalls}.md` 里描述该降级的段落。`diff -r --brief` 对比 probe 与已装包的 `dist/`、`src/` 均无输出。
+- **补丁身份**：probe 里已把 4 个补丁固化成提交 `df4076c1aed1f4916a5a30e88e7cda3c182cf521`（分支 `patched-0.15.0`，head 写在 `~/tmp/pi-knowledge-patched-head`）。补丁不在上游仓库，也不在本仓库里；以后跟上游必须先切回这个提交再重建。
+- **验收**：`node -e "import('file:///home/xy/.pi/agent/npm/node_modules/pi-knowledge/dist/index.js')..."` → `loaded function`；`node scripts/pi-doctor.mjs` → `24 PASS / 4 WARN / 0 FAIL`；`node scripts/pi-doc-numbers.mjs` → discovery 「exactly the 8 listed files」、无失败项；已装包 `package.json` 的 `version` → `0.15.0`；全量 `TMPDIR=$HOME/tmp bash scripts/run-tests.sh` → 128 tests / 128 pass / 0 fail、退出 0。
+- **未做**：没让新版打开过生产库 `~/.pi/knowledge`（所以没触发 schema 迁移）；锚点行号（7:7 → 4:4/6:6）与 p95（10.96 → 5.18ms）两个数字来自 probe 的隔离库实验，不是本次生产环境复测。
+- **回滚**：`pi install npm:pi-knowledge@0.12.0`，再 `cp -a ~/tmp/pi-knowledge-0.12.0.bak-202611221831/. ~/.pi/agent/npm/node_modules/pi-knowledge/`；库若被新版迁移过，先退出所有 Pi，再 `cp -a ~/tmp/knowledge-db.bak-202611221831/. ~/.pi/knowledge/`。
+- **文档**：`docs/pi-knowledge-validation.md` 顶部改成「当前已装 0.15.0 + 4 补丁」并加了「当前安装状态」一节（安装命令、覆盖范围、验收输出、上面这套回滚命令）；第 1 节里 probe 的 `git status --porcelain` 口径从「10 个文件」改成「10 个改动 + 4 个新增」。
+
 ## 2026-11-22 - 子代理默认档位集中到 `settings.json` 的 `subagents.agentOverrides`
 
 - **动因**：5 个角色文件各自钉死 `model:`，模型与档位挤在同一个字符串里（`model: magpie/auto/gpt-6.1-sol:high`），换模型要改 5 个文件。现在模型集中到设置、档位（`thinking:`）留在角色文件。precedence 依据 `npm/node_modules/pi-subagents/docs/models.md:14`：per-run > provider 级 > `agentOverrides.<name>.model` > 角色 frontmatter `model` > `subagents.defaultModel` > 父会话模型。

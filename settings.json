@@ -56,7 +56,7 @@
     "npm:pi-subagents@0.83.0",
     "npm:pi-compact-tools@0.16.6",
     "npm:pi-powerpoint@1.0.0",
-    "npm:pi-knowledge@0.12.0"
+    "npm:pi-knowledge@0.15.0"
   ],
   "quietStartup": false,
   "lastChangelogVersion": "1.5.2",
