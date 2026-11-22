@@ -1,5 +1,35 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - 审计 G1/G3/G4：full 模式如实可见、无效 thinking 修掉、文档事实对齐
+
+- **G1（审批默认模式）**：`extensions/pi-approval/config.json` 的持久默认是 `full`（不拦截、不写审计），
+  而 AGENTS.md 仍写默认 smart。AGENTS.md 改写为「持久默认 full + smart/auto/manual/locked 为可选模式 + full
+  与 defaultProjectTrust 分层」；`index.ts` 的 `Mode` 补上 `full` 并注明提前返回不执行 classify/judge/record；
+  `approval.test.mjs` 新增 full 模式用例（7 种调用均不阻断、不调 judge、不写记录、不问用户）；
+  doctor 新增 `approval mode` 检查：输出实际 mode，与 AGENTS.md 的 `permission.mode` 不一致或缺失时 WARN
+  （full 是明确选择，不 FAIL），非法 mode 才 FAIL。config.json 未改。
+- **G3（无效 thinking）**：按 `models.json` 的 `thinkingLevelMap`，`explorer-fast` 的 `off`（auto Flash 为 null）
+  改 `low`，`ecosystem-researcher` 的 `medium`（同样为 null）改 `low`；MC `historian`/`dreamer` 的
+  `magpie/deepseek/deepseek-v4-pro` 后备 `medium`（null）改 `high`，两处都改并 python3 读回确认；
+  doctor 新增 `magic context model thinking`，逐个校验主/后备模型的档位并在不匹配时 WARN 且列出有效档位。
+- **G4（事实漂移）**：task-dispatcher 技能删掉「implementer 用 GPT Terra」「analyst-deep 不能联网」并把模型
+  唯一来源指向 `settings.subagents.agentOverrides` + 角色文件、补同 worktree 单写者约束；delegate.md 改成
+  「默认档位在 agentOverrides、思考档在角色文件」；AGENTS.md 写者按实际 tools 面（implementer/lead/
+  kaoyan-researcher 可写，builtin 未禁用）；`docs/pi-upgrade.md` 去掉写死的 doctor 计数（改为以
+  `node scripts/pi-doc-numbers.mjs` 输出为准）、pi-knowledge 改 0.15.0 + 4 补丁、Pi 入口改为
+  `~/.local/bin/pi` → `scripts/pi` → Nix Pi 的实际链路；`docs/pi-knowledge-validation.md` 的 0.12.0 标为
+  升级前、「工作树有未提交补丁」改为已提交状态下的核验、回滚改两步、~/tmp 补丁来源标为待固化项；
+  `docs/magpie-integration-conditions.md` 分类接口改指 `modules/magpie/magpie.ts` 的 `typesafe-system-one`
+  （`/v1/systemone`），工具规则改指 `pi-approval/index.ts` 的 `classify()` 并注明 full 下不会被调用。
+- **数字**（本轮最终运行，`node scripts/pi-doc-numbers.mjs`）：doctor default 28 项 = 25 PASS / 3 WARN / 0 FAIL
+  （core 21 = 19/2/0、memory 6 = 5/1/0、magpie 1 = 1/0/0），全部退出 0；3 条 WARN 是空 RESIDENT.md、
+  rtk 未装、mcp.json 缺失（均为此前既有可选项；角色 thinking 无效与审批模式不一致两条 WARN 已消失）；
+  `bash scripts/run-tests.sh` → 8 个文件 133/133、退出 0（`pi-doctor` 68、`pi-approval` 20、`docs-commands` 9、
+  `pi-doc-numbers` 17、`resident-memory` 8、`compact-tools-config` 4、`magic-context-home` 4、
+  `magic-context-overflow` 3）。
+- **未做**：审批 config 仍是 `full`（G1 只改文档/类型/检查，不改用户选择的运行模式）；MC 后备模型未真发请求，
+  只做了映射与 doctor 校验；知识库补丁仍未迁出 `~/tmp`（G2）。
+
 ## 2026-11-22 - 常驻角色改走 magpie 路由（deepseek 直连余额不足）
 
 - 现象：`explorer-fast` 默认档 `deepseek/deepseek-v4-flash` 起子代理即失败，错误 `deepseek API error (402) Insufficient Balance`。
