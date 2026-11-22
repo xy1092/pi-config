@@ -4,8 +4,8 @@
 `web_search`/`fetch_content` 会在该进程里不可用。本文件记录本机已装版本的实际约束，
 改之前先看这里。当前安装：`pi-web-access@0.48.0`（`settings.json` 的 `packages`）。
 2026-11-22 已逐包升级验收：doctor 的 web-search 三项 PASS；从生产安装目录原样复制的源码通过
-`empty`/`domain-miss` × provider 省略/auto 四场景（合成 fetch）。生产 `fallbackOn` 仍保留原四项，
-未启用这两个新条件；配置见下方「当前配置」。以下源码行号与五值限制是 **0.44.0 的历史取证**，
+`empty`/`domain-miss` × provider 省略/auto 四场景（合成 fetch）。生产 `fallbackOn` 已启用 `empty` 与 `domain-miss`（2026-11-22 升级到 0.48.0 后开启，
+ doctor 校验为合法值）；配置见下方「当前配置」。以下源码行号与五值限制是 **0.44.0 的历史取证**，
 0.48.0 的合法集合额外包含 `empty`、`domain-miss`，以已装源码和 doctor 为准。
 
 ## searchRouting.fallbackOn 的合法值
@@ -99,7 +99,7 @@ rm -rf "$TMP"
 `web-search.json`（`workflow: none`，即不跑 search→curator 的流水线）：
 
 - `searchRouting.providers`: `["exa", "anysearch", "duckduckgo"]`
-- `searchRouting.fallbackOn`: `["transient", "quota", "network", "invalid-response"]`
+- `searchRouting.fallbackOn`: `["transient", "quota", "network", "invalid-response", "empty", "domain-miss"]`
 - 未设 `searchProvider`：`searchProvider` 只决定「用不用配置里的 routing」
   （设了之后 `getConfiguredSearchRouting()` 返回 `undefined`），**不影响校验**：
   doctor 无条件校验 `searchRouting`，非法值一律 FAIL
@@ -143,7 +143,7 @@ fallback 值。这一点**在本机无法离线核实**（装的是 0.44.0，`CH
 ```bash
 node scripts/pi-doctor.mjs | grep -E "web-search"
 # PASS  web-search useCurrentModel  unset; it only affects provider eligibility, never validation
-# PASS  web-search fallbackOn       transient, quota, network, invalid-response (all valid in 0.44.0)
+# PASS  web-search fallbackOn       transient, quota, network, invalid-response, empty, domain-miss (all valid in 0.48.0)
 # PASS  web-search providers        exa -> anysearch -> duckduckgo (all known to 0.44.0)
 ```
 

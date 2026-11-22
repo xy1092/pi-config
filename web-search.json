@@ -10,7 +10,9 @@
       "transient",
       "quota",
       "network",
-      "invalid-response"
+      "invalid-response",
+      "empty",
+      "domain-miss"
     ]
   },
   "fetchRouting": {

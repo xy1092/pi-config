@@ -1,5 +1,13 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - 包升级（pi-web-access 0.48.0 / pi-subagents 0.88.1）与搜索空结果回退
+
+- `pi-web-access` 0.44.0 → **0.48.0**：doctor web-search 三项 PASS；对生产包副本做 SHA256 全文件核对后跑四场景（`empty`/`domain-miss` × provider 省略/auto），均 exa→brave 命中。
+- `web-search.json`：`fallbackOn` 追加 `empty`、`domain-miss`（0.44.0 加载即报错，0.48.0 合法）。doctor 输出 `(all valid in 0.48.0)`。
+- `pi-subagents` 0.83.0 → **0.88.1**：doctor `subagent roles`/`subagent config` PASS；新进程实跑 explorer-fast，回执 `model=magpie/auto/deepseek-v4.1-flash:low`，`settings.subagents.agentOverrides` 与 thinking 均生效。
+- **Magic Context 保持 0.49.12**：0.49.56 安装与冒烟均通过（库 v95，无迁移），但全量测试 133/139 —— 新版 `detectOverflow` 不再识别 `Context window is full`，属真实行为回退，已回滚，未给新版打额外补丁。
+- 验证：`bash scripts/run-tests.sh` 139/139；`pi-knowledge-identity --verify` PASS；doctor 26 PASS / 3 WARN / 0 FAIL。
+- 备份：`~/tmp/upgrade-backup-20261122-2044`（120M，含被拒的 0.49.56 与在线库备份）。回滚：`pi install npm:pi-web-access@0.44.0` / `pi install npm:pi-subagents@0.83.0`。
 ## 2026-11-22 - 逐包升级 web-access/subagents；Magic Context 验收失败已回滚
 
 - 先完成全部备份：`~/tmp/upgrade-backup-20261122-2044/`（120M，含基线 doctor/identity/numbers 输出、settings/npm lock、三包、vendor manifest/lock、配置）；`python3 scripts/backup-magic-context.py` 生成 `backups/magic-context-daily/context-20261122T124409759661Z.db.gz`，复制进上述目录，解压后的 `quick_check=ok`。
@@ -223,14 +231,5 @@
 ## 2026-11-21 - 第九轮复审代码项：C4 畸形百分号转义、C6 版本语法、验收入口拒绝藏用例的过滤参数、Node 发现规则的扩展名与 `test-*`
 
 - 基线（复审原文第一项）：本轮起点是 `78370fc`（`git rev-parse HEAD`），复审原文标称的 `b074f5e` 是它之前 **6 个提交**（`git log --oneline b074f5e..78370fc | wc -l` = 6）。那条“基线条目里把 `98/98` 算作 `b074f5e` 的脚本实跑结果”已在上一轮条目里改正（`run-tests.sh` 由 `ee06df5` 引入，那个提交不存在这个文件）。本轮所有数字都在 `78370fc` + 本提交上重跑。
-- 证据（C4 仍会回显合成凭据）修前：把 `--modules magpie --json` 的 `providers.magpie.baseUrl` 设成 `http://127.0.0.1:19384/%2F%2Fsynthetic-user%3Asynthetic-pw-4f1e%40remote.example/%ZZ/v1`，doctor 返回 `PASS`（host 确实是回环），detail 原样输出整段百分号编码 userinfo，stdout 里能搜到 `synthetic-user` / `synthetic-pw-4f1e`（`leakedSynthetic: true`）。根因是 `decodeURIComponent` 遇到 `%ZZ` 抛错，`decodeRepeatedly` 就把字符串原样返回，`hidesUserinfo` 于是判“这里没有凭据”。修后加一个**不会抛错**的逐字节解码器 `decodePercentLeniently`（`%XX` → 字符，非法转义原样保留），`hidesUserinfo` 两个解码器都要过；同一个 URL 的 detail 变成 `http://127.0.0.1:19384/%3Credacted%3E`、`leakedSynthetic: false`。另跑了 8 种形状（单/双百分号编码、`%G1`、`x%ZZ/` + 编码串、多字节 `%E4%B8%AD` 旁边配 `%25ZZ`、`//user:pw@host` 明文、查询串/片段带 `%ZZ`）全部不漏、且不误伤普通编码路径（`/v1/%E4%B8%AD` 照常打印）。
-- 证据（C6 无 semver 分支双向误判）修前：`0.49.12-rc.01` 对 `^0.49.12-rc.1`，已装 `semver.satisfies` = false、fallback = **PASS**（`parseVersionParts` 的 `\d+` 接受前导零，把 `rc.01` 读成 `rc.1`）；合法范围 `^0.49.12-rc.1+build`，semver = true、fallback = **FAIL**（`rangeSyntaxProblem` 的尾巴 `(?:[-+][0-9A-Za-z.-]+)?` 跨不过 `-rc.1+build`）。修后把 fallback 的词法换成 semver 2.0.0 的完整文法 `SEMVER_STRICT`（数字标识不得有前导零、prerelease 与 build metadata 是两个独立可选组），两个分支用同一句 `is not a semver version`。8 个安装版本 × 11 个范围 = **88 组**对比已装 semver 与 oracle：修后 0 组不一致（修前那两组就在里面）。
-- 证据（C13 验收入口仍给绿灯）修前：`NODE_OPTIONS=--test-name-pattern=review-probe-no-match bash scripts/run-tests.sh` 打印 `8/8`、退出 0——匹配不到用例时 Node 把**文件**当一条通过用例，所以那个 8 是 8 个文件、零条用例。修后 `scripts/run-tests.sh` 在启动 node 前就拒绝 `--test-name-pattern` / `--test-skip-pattern` / `--test-only`（看 `NODE_OPTIONS` 也看自己的参数），三种来源实测都是退出 2 且不打印 `tracked test file`；不带过滤时仍 `exec node --test "$@" "${files[@]}"`（`docs-commands.test.mjs` 里两条断言分别管这两个方向）。
-- 证据（Node 发现闸门漏报）修前：`process.features.typescript` = `strip`（Node v24.21.0）时默认 glob 的扩展名是 `js/cjs/mjs/ts/mts/cts`，旧 walker 只认三个；`test-*` 是通配（`test-.mjs` 也算），旧正则 `test-.+` 要求破折号后至少一个字符。用同一组文件名对照：探针目录里裸 `node --test` 发现 **33** 个，旧 walker 报 **16** 个（漏 17）；另一目录 11 对 6（漏 5，与复审的数字一致）、4 对 3（漏 `test-.cjs`）。修后四个探针目录逐个对照：33/33、11/11、4/4、1/1，`missing` 与 `extra` 都是空。新用例 `the walker names exactly the files a real node --test enumerates` 把同一组名字交给真 `node --test`（靠 `NODE_OPTIONS=--test-name-pattern=不存在的名字` 让每个文件单独报一条）再与 walker 逐项对齐；把两条正则改回旧写法时该用例失败，diff 里正是 `.cts/.mts/.ts` 与 `test-.mjs`。
-- 变更：`scripts/pi-doctor.test.mjs` 新增 2 条（C4 畸形转义 5 种路径 + 1 个控制、C6 前导零/build metadata 5 组 × 两个分支），`scripts/pi-doc-numbers.test.mjs` 新增 1 条（真 `node --test` 对照；子进程要 `NODE_TEST_CONTEXT: undefined`，否则它看到父运行器协议就一个 TAP 都不打印）。
-- 数字（`node scripts/pi-doc-numbers.mjs`，本提交自己的工作树上跑）：doctor default 28 项（24 PASS / 4 WARN / 0 FAIL，退出 0）、core 22（19/3/0）、memory 5（4/1/0）、magpie 1（1/0/0）；测试 8 个文件 **131/131**（`pi-doctor` 62、`docs-commands` 14、`pi-doc-numbers` 17、`pi-approval` 19、`resident-memory` 8、`compact-tools-config` 4、`magic-context-home` 4、`magic-context-overflow` 3）；`== discovery` 仍是 8/8。文档与 `docs-commands` 的改动在下一个提交（本次只动代码与代码测试）。
 
-## 2026-11-21 - 第八轮复审文档项：知识库回滚真校验、配置失败回退、截断闸门规范化、单路径按时刻选快照、Nix 空代际与运行时验收
-
-
-[Showing lines 1-217 of 232 (50.0KB limit). Use offset=218 to continue.]
+[Showing lines 1-225 of 236 (50.0KB limit). Use offset=226 to continue.]
