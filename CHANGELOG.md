@@ -1,5 +1,19 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - review-sol-7：真实环境回归、WAL 前置条件与 ACL 原样复制
+
+- **回归修复：`nix-check` 拒收本机真实代际**。原规则要求代际目录里有 `nixos` 文件，本机 26.05 的代际只有 `kernel` 与 `nixos-version`。判定改为：链接名匹配 `system-<数字>-link`、解析后的目标是目录、目录里至少有 `kernel`/`nixos-version`/`nixos` 之一。改后本机实跑：`timeout 60 python3 scripts/pi-upgrade-gates.py nix-check /nix/var/nix/profiles` → `current=189 highest=189`，退出 0。
+- **`system` 链接按 `realpath` 比较目录**。原实现只取 `readlink` 的 basename，`system -> ../elsewhere/system-3-link` 会借用本地同名代际打印 `current=3 highest=3` 并放行；现在两边都 `realpath` 解析后比较，指向 profile 外的链接直接拒绝。
+- **WAL 前置条件不再有绕过口**。日志恢复路径（`~/.pi/knowledge-restore.json` 存在时）原本完全不查 WAL，活动读事务下照样搬走现用库；现在恢复前同样要求“无 `-shm`、`-wal` 为空”，`--force-after-stop` 是唯一覆盖。检查与交换之间的竞态按“同一把 `flock` 内、交换前紧邻再查一次”处理：第一次检查到 Restic 验证之间有几分钟空窗，紧邻交换的复查能拦住期间新开的读事务，且这次复查必须在闸门自己打开数据库之前（连上之后 `-shm` 就是闸门共享的那份）。
+- **SQLite 校验不再写源库**。校验改为把 `knowledge.db` 与源里实际存在的 `-wal` 复制到 `~/tmp` 的私有目录再检查，源目录不会再出现 `-shm`/`-wal`：这既让“只有 `knowledge.db` 的干净 WAL 快照”不再报 `快照缺少计划文件成员`，也让文档的备份命令跑完后滚回不再被“WAL 活动迹象”拒绝。
+- **ACL 原样复制而不是静默去 ACL**。捕获分支原本只复制字节与模式，`group::---` 回来成了 `group::r--`；现在 `capture` 用 `setfacl --set-file` 把源 ACL 写到捕获副本、manifest 记录并用 `getfacl` 核对，`restore_config` 写到暂存文件后再比对，做不到（缺 `setfacl`、文件系统不支持、结果不一致）就失败并说明。目标或目标父目录带 ACL 仍然直接拒绝，不凭模式位覆盖别人的 ACL。
+- **链接目录真的入档**。`magic-context-storage/`、`.pi/knowledge/` 本身是链接时，Restic 只存链接，还原后找不到解析后的资产；`snapshot_paths` 现在把解析后的目录单独列为一条路径，通用与知识库两种 profile 都不再在还原验证时失败。
+- **归档批内冲突按归一化名字比较**。`archive-check DIR x ./x.bak` 原本退出 0 并把唯一的 `x.bak` 改名成 `x.bak.bak`；现在整批先 `normpath` 再比对，`x` 与 `./x.bak`、`./y` 与 `y` 都算冲突，任一冲突整体退出 1、一个都不改名。
+- **文档通用配置恢复与链接部署兼容**。`.pi/agent` 是目录链接时，文档拼接的 `$HOME/.pi/agent/settings.json` 会被“配置目标父目录不能含符号链接”拒绝；文档改为先 `AGENT_REAL=$(realpath "$HOME/.pi/agent")` 再用解析后的路径，测试直接执行文档里那段 bash。
+- 修前证据：`TMPDIR=$HOME/tmp PI_UPGRADE_GATES_REF=HEAD timeout 300 node --test --test-name-pattern='review-sol-7|source ACL is reproduced' scripts/pi-upgrade-gates.test.mjs` → 10 tests / 1 pass / 9 fail（唯一通过的是读工作树文档的那条，旧闸门也接受解析后的目标；文档旧写法由同一用例里的字面量负例覆盖，退出 1 并提示父目录含链接）。日志 `~/tmp/pi-upgrade-sol7-before.log`。
+- 收尾实跑：`TMPDIR=$HOME/tmp timeout 600 bash scripts/run-tests.sh` 退出 0（190 tests / 190 pass / 0 fail，`scripts/pi-upgrade-gates.test.mjs` 单文件 39 条 ≈323 秒，所以按文档用 600 而不用 300——`timeout 300` 实测在这台机器上会截断，截断的运行是失败的运行）；`TMPDIR=$HOME/tmp timeout 600 node --test` 退出 0（190/190）；`node scripts/pi-doc-numbers.mjs` 退出 0（分项 62/4/8/4/3/19/34/17/39，total 190，discovery 正好 9 个文件）；doctor 四模式 `28 → 24 PASS / 4 WARN / 0 FAIL`、`22 → 19/3/0`、`5 → 4/1/0`、`1 → 1/0/0`，全部退出 0。日志与退出码在 `~/tmp/pi-upgrade-sol7-{runner,bare,numbers}.{log,status}`，修前与 doctor 原始输出在 `~/tmp/pi-upgrade-sol7-{before,doctor}.log`，收尾 `pgrep -c -f '[n]ode --test'` 与 `pgrep -c -f '[r]estic'` 均为 0。
+- 未执行：生产 Restic 盘（`/run/media/xy/shandisk/restic-nixos`）上的真实备份/回滚、真实 `nixos-rebuild test --rollback`/`switch` 系统切换、在线 Pi 模型调用。本轮所有夹具都在 `~/tmp`，每个 Restic 仓库先 `init`；`extensions/herdr-desktop-observer.ts` 的工作树改动与 `settings.json`/服务均未触碰。
+
 ## 2026-11-21 - review-sol-5：WAL、状态成员、权限与可恢复回滚
 
 - SQLite 闸门先通过 backup API 取得含已提交 WAL 的一致性副本，再检查 schema/FTS/向量；激活前将快照 WAL checkpoint。MC 要求 `context.db` 或 `state.sqlite` 为非空常规状态库，递归固定全部成员（含零字节文件）的路径、大小、SHA256 与模式。
