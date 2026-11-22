@@ -82,8 +82,8 @@ home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项�
 ## 子代理派发
 
 - **主会话只管**目标、决策、任务状态、路由与验收；具体实现和取证交给子代理。
-- **按工具面选角色，不按模型**：`explorer-fast` 侦察只报事实；`analyst-deep` 找证据与方案；`implementer` 写；`reviewer` 验收；`planner` 定计划；`lead` 只在确实需要两层委派时带队。角色默认模型集中在 `settings.json` 的 `subagents.agentOverrides`（角色文件只留 `thinking:`），换档在调用上写 `model:`。
-- **只有 `implementer` 与 `lead` 能改文件**：`explorer-fast`/`analyst-deep`/`reviewer` 只读（后两者有 `bash`，只读靠纪律）。
+- **按工具面选角色，不按模型**：`explorer-fast` 侦察只报事实；`analyst-deep` 找证据与方案；`implementer` 写；`reviewer` 验收；`planner` 定计划；`lead` 只在确实需要两层委派时带队。角色默认模型集中在 `settings.json` 的 `subagents.agentOverrides`（explorer-fast/analyst-deep/implementer/planner/reviewer 这五个只在 override 里，角色文件只留 `thinking:`；`lead`、`ecosystem-researcher`、`kaoyan-researcher` 仍在角色文件写 `model:`），换档在调用上写 `model:`。以 doctor 的 `subagent roles` 输出为准。
+- **写者**：本仓库自定义角色里 `implementer`、`lead`、`kaoyan-researcher` 有写工具（`kaoyan-researcher` 只按项目 SCHEMA 落盘）；`explorer-fast`/`planner` 只读，`analyst-deep`/`reviewer`/`ecosystem-researcher` 只有 bash 或联网读取，只读靠纪律。builtin 角色（`worker`、`codex-exec-writer` 等）没有被禁用，它们仍可能带写工具，所以不要把「只有某几个能写」当硬边界：按实际 `tools:` 判。
 - **每次委派写清六项**：目标、精确路径与所有权、已知证据、约束与禁区、必跑检查、验收标准。只读角色无法写报告文件，需要落盘报告时改用 `implementer` 或由主会话落盘。
 - **不接受自称完成**：查 diff/build/test/runtime 证据；报告里的数字用脚本从原始日志复算并附命令输出，不心算。
 - **写者唯一**：只并行只读任务，同一 worktree 只允许一个写者；评估/实验任务限只读，产物写到 `~/tmp`。

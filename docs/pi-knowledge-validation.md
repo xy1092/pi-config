@@ -7,6 +7,10 @@
 下面第 1–5 节保留的是升级前的隔离验证流程（可重跑），第 6 节是回滚；本次安装与回滚的准确命令见
 「当前安装状态」一节。
 
+**待固化项**：补丁树目前只存在于 `~/tmp`（`scripts/backup-restic.sh` 同时排除 `tmp` 与 `npm/`），
+所以「现在装对了」不等于「能重装」。把基线 + 四个补丁 + 构建身份放进受版本管理的位置还没做，
+在此之前不要把 `~/tmp/pi-knowledge-probe` 当成可丢的临时目录。
+
 **本文件不含任何自动闸门脚本，关键判断由操作者完成。** 这里只有「跑哪条命令、看什么输出、不符合就回滚」。
 原先那套集中式备份/回滚脚本已在 2026-11-22 删除（理由见 `CHANGELOG.md` 那条），本文件随之改回
 由操作者核对。
@@ -33,8 +37,8 @@ cp -a "$HOME/tmp/pi-knowledge-probe/src" "$HOME/.pi/agent/npm/node_modules/pi-kn
 
 本次验收输出：`node -e "import('file:///home/xy/.pi/agent/npm/node_modules/pi-knowledge/dist/index.js')
 .then(m=>console.log('loaded',typeof m.default))"` → `loaded function`；`node scripts/pi-doctor.mjs` →
-`24 PASS / 4 WARN / 0 FAIL`；`node scripts/pi-doc-numbers.mjs` → discovery「exactly the 8 listed files」、
-无失败项；`package.json` 的 `version` → `0.15.0`。
+0 FAIL（PASS/WARN 计数取 `node scripts/pi-doc-numbers.mjs` 的输出，不写死在文档里）；
+`node scripts/pi-doc-numbers.mjs` → 每个测试文件全绿、无失败项；`package.json` 的 `version` → `0.15.0`。
 
 回滚（两步都要做，顺序不能省）：
 
@@ -70,7 +74,7 @@ node -p "require('$HOME/.pi/agent/npm/node_modules/pi-knowledge/package.json').v
 
 | 版本 | 第 4 行的段落 | 第 6 行的段落 |
 |---|---|---|
-| 0.12.0（当前生产） | `start_line: 7` ✗ | `start_line: 7` ✗ |
+| 0.12.0（升级前） | `start_line: 7` ✗ | `start_line: 7` ✗ |
 | 0.15.0 + 4 补丁 | `start_line: 4` ✓ | `start_line: 6` ✓ |
 
 行号错了会直接影响「按引用回去读原文」的可靠性。除它之外的升级收益（并发锁、短读 fail-closed 等）
@@ -84,13 +88,17 @@ node -p "require('$HOME/.pi/agent/npm/node_modules/pi-knowledge/package.json').v
 set -euo pipefail
 cd "$HOME/tmp/pi-knowledge-probe"
 git describe --tags --always
+git log --oneline -1
 git status --porcelain
-git status --porcelain | wc -l
+git diff --stat v0.15.0..HEAD | tail -2
 ```
 
-`git status --porcelain` 应该列出 **10 个改动文件**，外加 4 个新增文件（`src/storage/kb-lock.ts`、
-`src/types/` 与两个测试），这就是 4 个补丁（搜索与更新尾延迟优化、
-markdown chunk 真实 source span 行号对齐、边界复核修复、QML 可选依赖）。输出为空说明补丁丢了，先别往下走。
+补丁已经固化成一次本地提交（`df4076c…`，分支 `patched-0.15.0`），所以工作树应当是干净的
+（`git status --porcelain` 无输出，`git describe` 不带 `-dirty`）。补丁本身看相对上游的差异：
+`git diff --stat v0.15.0..HEAD` 应当是 **14 个文件**——**10 个改动文件**，外加 4 个新增文件
+（`src/storage/kb-lock.ts`、`src/types/` 与两个测试），这就是 4 个补丁（搜索与更新尾延迟优化、
+markdown chunk 真实 source span 行号对齐、边界复核修复、QML 可选依赖）。差异为空说明补丁丢了，
+先别往下走。
 
 工作树不存在时，先 `git clone https://github.com/nczz/pi-knowledge.git ~/tmp/pi-knowledge-probe`、
 `git checkout v0.15.0`，再按评审材料把那 4 个补丁重新应用一遍——**补丁不在上游仓库里，也不在本仓库里**，
@@ -247,7 +255,10 @@ restic -r "$REPO" diff "$(cat "$HOME/tmp/pi-knowledge-snapshot-id")" "$POST"
 
 顺序固定：**退出 Pi → 列成员 → 还原到新目录 → 人工核对 → 才切换**。
 
-代码侧回滚（当前这次）：把 `settings.json` 改回 `npm:pi-knowledge@0.12.0`，重启 Pi。
+代码侧回滚（当前这次）：先退出 Pi，把 `settings.json` 的 `packages` 条目改回旧版本行（当前是
+`npm:pi-knowledge@0.15.0`），**再**用升级前的整包备份盖回已装包（补丁产物与 `package.json` 改动一并消失，
+具体命令见「当前安装状态」一节）；只改版本行会留下「旧版本的包 + 补丁产物」这种混合状态。
+重启 Pi 后用 `node -p "require('$HOME/.pi/agent/npm/node_modules/pi-knowledge/package.json').version"` 核对。
 补丁侧回滚（以后跟上游时）：`cd "$HOME/tmp/pi-knowledge-probe"` 后
 `git checkout "$(cat "$HOME/tmp/pi-knowledge-patched-head")"`，再
 `ONNXRUNTIME_NODE_INSTALL=skip npm ci && ONNXRUNTIME_NODE_INSTALL=skip npm run build`；

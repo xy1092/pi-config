@@ -21,7 +21,9 @@
 
 不看模型看工具面：`explorer-fast` 侦察（只读）、`analyst-deep` 证据与方案（只读，有 bash）、`planner` 只读规划、`implementer` 写（bash/edit/write）、`reviewer` 验收（只读，输出 VERDICT）、`lead` 两层带队（有写工具与 subagent，慎用）。
 
-角色文件里已写死 model 档位；任务确实需要别的档位时在调用上显式写 `model:`（例如熔断后要最强档 implementer）。临时改变运行方式用 `options`，但只能用 pi-subagents 0.83.0 白名单里的键：`timeoutMs`、`toolTimeoutMs`、`context`、`toolBudget`、`acceptance`、`gate`、`outputSchema`、`maxOutput`。**没有 `options.tools`**（白名单里不存在，写错键会直接报 `unknown options key`）；真的要给子代理额外工具，只能新建或改角色文件的 `tools:` 白名单。
+默认模型档位在 `settings.json` 的 `subagents.agentOverrides`，思考档在角色文件（`agents/*.md` 的 `thinking:`）；
+两处都会被调用上的 `model:` 覆盖，确实需要别的档位时就在这里显式写（例如熔断后要最强档 implementer），
+不要再去改角色文件。临时改变运行方式用 `options`，但只能用 pi-subagents 0.83.0 白名单里的键：`timeoutMs`、`toolTimeoutMs`、`context`、`toolBudget`、`acceptance`、`gate`、`outputSchema`、`maxOutput`。**没有 `options.tools`**（白名单里不存在，写错键会直接报 `unknown options key`）；真的要给子代理额外工具，只能新建或改角色文件的 `tools:` 白名单。
 
 ## fresh context
 

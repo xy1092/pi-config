@@ -68,8 +68,11 @@
    }
    ```
 
-2. 在 `extensions/pi-approval/config.json` 里给这三个工具加人工确认规则
-   （默认 ask，不允许 smart 自动放行）
+2. 规则加在 `extensions/pi-approval/index.ts` 的 `classify()` 里，不是 `config.json`：
+   `config.json` 只有 `mode`、`allowedWriteRoots`、`judge` 这类参数，没有「按工具配置」的规则表。
+   未列名的工具在 `classify()` 末尾统一落到 `ask`（“未知或具有外部副作用的工具”），
+   所以接入前先想清楚三个工具名该落在哪个分支。**当前持久 `mode` 是 `full`，`full` 下
+   `classify()` 与 judge 都不会执行**，这条规则只有在切到 `smart`/`auto`/`manual` 时才有意义。
 3. 验证：`pi mcp list` 能看到 `magpie-image`；在有 UI 的会话里生成一张测试图，
    确认审批弹窗与产物路径
 4. 回滚：删 `mcp.json` 里的该 server + 重启 Pi（已生成的图片留在 Magpie 侧，不动）
@@ -84,9 +87,12 @@
 
 ### 前置验证
 
-1. 确认分类 API 真的存在：评审笔记假设 `POST /v1/classify`，本机**没有任何证据**
-   表明 magpie 0.1.4408 暴露该端点（`models.json` 只用了 `/v1` 的对话接口）。
-   先用 `pi -p` 之外的方式在有审批的会话里探测一次，404/501 就直接否掉
+1. 以参照实现为准，别沿用评审笔记里的 `POST /v1/classify`：`modules/magpie/magpie.ts`
+   的分支走 `typesafe-system-one`（注释里的端点是 `/v1/systemone`），注册的是
+   `type:"classifier"` 的 provider（`magpie-systemone`），不是普通对话模型。
+   本机 `models.json` 只用了 `/v1` 的对话接口，**没有任何证据**表明 magpie 0.1.4408
+   暴露 `/v1/classify`；先读那份注册代码，再决定要不要试 `/v1/systemone`，
+   404/501 就直接否掉。
 2. 评估需求：本机的分类需求（项目归档、笔记标签、任务优先级）能否用现有 Pi 会话 +
    一个 codemode 脚本完成？如果答案是"能"，就不接入
 3. 若接口存在：确认是否支持批量、流式、自定义类别、结果是否稳定可复现

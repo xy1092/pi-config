@@ -33,14 +33,17 @@ ls -l "$HOME/.pi/agent/settings.json.bak-"*
 ```bash
 set -euo pipefail
 cd "$HOME/.pi/agent"
-node scripts/pi-doctor.mjs      # 期望 24 PASS / 4 WARN / 0 FAIL，退出码 0
-bash scripts/run-tests.sh       # 期望 8 个测试文件全绿，退出码 0
+node scripts/pi-doctor.mjs      # 判据：0 FAIL、退出码 0；PASS/WARN 计数以 pi-doc-numbers 为准
+bash scripts/run-tests.sh       # 判据：每个测试文件全绿、退出码 0
 ```
 
 - `pi-doctor` 只读：它不安装、不下载、不写配置，也不调用 `pi list`（该命令会按 `settings.json` 补装缺失包，
   属于写操作）。退出码 0 = 无 FAIL，1 = 有 FAIL，2 = 参数错误。WARN 不阻断交付，但每条都要能解释。
-- 分组复核（同一个脚本的子集，可相互对账）：默认 28 项 = `--modules core` 22 项 + `--modules memory` 5 项 +
-  `--modules magpie` 1 项，期望分别是 `19 PASS / 3 WARN`、`4 PASS / 1 WARN`、`1 PASS / 0 WARN`。
+- 计数不写在本文件里：doctor 的 PASS/WARN/FAIL/总项数、`--modules` 各部分与每个测试文件的用例数都由
+  `node scripts/pi-doc-numbers.mjs` 实跑后打印（`--json` 可机读）。手写的数字每次新增检查都会过期，
+  上一版这里的计数就是过期的。判据是 0 FAIL + 每个测试文件全绿，不是某个具体总数。
+- 分组复核（同一个脚本的子集）：`--modules core`、`--modules memory`、`--modules magpie` 分别跑，三份计数
+  相加应当等于默认全量；具体数字同样取 `pi-doc-numbers` 的输出。
 - `run-tests.sh` 只跑 `git ls-files` 里的 `*.test.mjs`，并拒绝会隐藏用例的过滤参数
   （`--test-name-pattern`、`--test-only`、`--test-skip-pattern` 等一律退出 2）。不要用裸 `node --test`
   当验收命令：Node 的发现规则不看 `.gitignore`，`backups/` 里的归档会被扫进去。
@@ -89,19 +92,21 @@ readlink -f "$(command -v pi)"
 cd "$HOME/.pi/agent" && node scripts/pi-doctor.mjs
 ```
 
-判据：`pi --version` 是你要的那一版；`readlink -f "$(command -v pi)"` 指向 `/nix/store/...`（不是
-`~/.local/bin/pi` 这类旧包装器）；doctor 无 FAIL。顶层工具数不应突变（本机 codemode 模式下是少数几个：
+判据：`pi --version` 是你要的那一版；`command -v pi` 是 `~/.local/bin/pi`，它指向本仓库的
+`scripts/pi` 包装器，包装器再 exec `/run/current-system/sw/bin/pi`（`readlink -f /run/current-system/sw/bin/pi`
+才应指向 `/nix/store/...`）；doctor 无 FAIL。这是本机的预期形态，不要为了看到 `/nix/store` 而绕开包装器：
+agent-lab.slice 的限流就装在包装器里。顶层工具数不应突变（本机 codemode 模式下是少数几个：
 `codemode`、`ask_user`、`subagent`、`contact_supervisor`、`subagent_supervisor`、`bg_wait`）；突然出现几十个
 说明 `codemode.mode` 解析有变，先查该版本 CHANGELOG，不要改配置凑数。
 
 **回滚方案**：切 Nix 代际（见下文「NixOS 代际回滚」），或让 flake 回到上一个 revision 再 `switch`。
-之后用 `pi --version`、`readlink -f "$(command -v pi)"`、`node scripts/pi-doctor.mjs` 复核。
+之后用 `pi --version`、`readlink -f /run/current-system/sw/bin/pi`、`node scripts/pi-doctor.mjs` 复核。
 
 ## 2. npm 插件
 
 **版本策略**：`pinned`，清单在 `settings.json` 的 `packages`，实际安装目录 `~/.pi/agent/npm/node_modules/`。
 当前：pi-web-access 0.44.0、pi-ask-user 0.17.0、pi-atelier 0.16.0、pi-subagents 0.83.0、
-pi-compact-tools 0.16.6、pi-powerpoint 1.0.0、pi-knowledge 0.12.0。
+pi-compact-tools 0.16.6、pi-powerpoint 1.0.0、pi-knowledge 0.15.0 + 4 补丁。
 
 **升级命令**：一次只改一个条目的版本号，然后重启 Pi（`packages` 在进程启动时读取）：
 
@@ -169,17 +174,19 @@ node scripts/pi-doctor.mjs | grep -E 'magic context|vendor packages'
 
 ## 4. pi-knowledge 补丁
 
-**版本策略**：`pinned`，当前生产 **0.12.0**；0.15.0 + 4 个补丁先在 `~/tmp` 隔离构建与验证，步骤、验收判据与
-手工回滚写在 [pi-knowledge-validation.md](pi-knowledge-validation.md)。本节只列升级顺序上的位置：
+**版本策略**：`pinned`，当前生产 **0.15.0 + 4 个补丁**（`settings.json` 的 `packages` 写
+`npm:pi-knowledge@0.15.0`，已装包上盖的是补丁产物）。补丁来源、隔离构建、验收判据与两步手工回滚写在
+[pi-knowledge-validation.md](pi-knowledge-validation.md)。本节只列升级顺序上的位置：
 它排在第 3 项之后：知识库与 Magic Context 共用同一份 `settings.json` 与同一批语料，MC 换版要先定下来。
 
-**升级命令**：改 `settings.json` 的 `npm:pi-knowledge@0.12.0` 一行 → 重启 Pi → 按知识库文档的隔离验证跑一遍。
+**升级命令**：改 `settings.json` 的 `npm:pi-knowledge@...` 一行 → 重启 Pi → 重盖补丁产物 →
+按知识库文档的隔离验证跑一遍。只改版本行会丢掉补丁。
 
 **升级后检查**：`node scripts/pi-doctor.mjs | grep -E 'packages installed|knowledge'`；
 在 Pi 里跑 `knowledge_status` 看 schema 版本；对照知识库文档里的 Markdown 锚点与查询延迟表。
 
-**回滚方案**：把 `settings.json` 改回 `npm:pi-knowledge@0.12.0`，重启 Pi，再按知识库文档的「回滚」还原
-`~/.pi/knowledge` 与 `settings.json`（先还原到新目录、人工核对、再切换）。
+**回滚方案**：改回旧的 `npm:pi-knowledge@...` 并重盖当时的产物（两步都要，只改版本号等于丢补丁），
+重启 Pi，再按知识库文档的「回滚」还原 `~/.pi/knowledge` 与 `settings.json`（先还原到新目录、人工核对、再切换）。
 
 ## 5. 外部模块：Magpie
 
@@ -218,7 +225,9 @@ node scripts/pi-doctor.mjs
 
 判据：doctor 的 `judge config vs AGENTS.md`（AGENTS.md 描述的 judge 必须等于
 `extensions/pi-approval/config.json`）、`APPEND_SYSTEM.md budget`（≤800 字符）、`subagent roles`
-（每个角色都有 `model:` 且能在 `models.json` 解析）、`subagent config`、`placeholders resolved` 全部 PASS；
+（每个角色在 `settings.subagents.agentOverrides` 或角色文件里有模型，且能在 `models.json` 解析）、
+`approval mode`（打印实际 mode，并与 AGENTS.md 的 `permission.mode` 一致）、`subagent config`、
+`placeholders resolved` 全部 PASS；
 `git status --porcelain` 只剩你预期的那几个文件。
 
 **回滚方案**：见下文「Git 回滚」。
@@ -447,8 +456,8 @@ nix-env --switch-generation "$GEN" --profile "$HOME/.local/state/nix/profiles/ho
 
 每条都是「跑这条命令，看这个输出，不符合就回滚」：
 
-1. `node scripts/pi-doctor.mjs` → `24 PASS / 4 WARN / 0 FAIL`，退出码 0。
-2. `bash scripts/run-tests.sh` → 8 个文件全绿、退出码 0。
+1. `node scripts/pi-doctor.mjs` → 0 FAIL、退出码 0（PASS/WARN 计数取 `node scripts/pi-doc-numbers.mjs` 的输出）。
+2. `bash scripts/run-tests.sh` → 每个测试文件全绿、退出码 0。
 3. `git status --porcelain` → 只有你改的那几个文件。
 4. `bash scripts/backup-restic.sh --ready` → 退出码 0（盘与仓库可用）。
 5. 备份后 `restic -r "$REPO" snapshots "$SNAP" --json` → `id`/`hostname`/`paths`/`tags` 是本次这一条。
@@ -461,7 +470,8 @@ nix-env --switch-generation "$GEN" --profile "$HOME/.local/state/nix/profiles/ho
 10. 切换前 `pgrep -x pi` → 无输出（Pi 已退出）。
 11. `readlink -f /nix/var/nix/profiles/system` 与 `ls -l /nix/var/nix/profiles/ | grep 'system-[0-9]'`
     → 当前代际就是最大代际，否则改用「跳到指定代际」。
-12. `pi --version`、`readlink -f "$(command -v pi)"` → 版本与路径都是你要的那一版。
+12. `pi --version`、`readlink -f /run/current-system/sw/bin/pi` → 版本与路径都是你要的那一版
+    （`command -v pi` 仍应是 `~/.local/bin/pi` → 本仓库 `scripts/pi` 包装器）。
 
 ## 暂缓升级的情形
 
