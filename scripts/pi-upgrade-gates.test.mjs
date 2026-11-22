@@ -526,7 +526,9 @@ test('review-sol-6: a checkpointed zero-byte WAL is a still-required member', (t
     + ').unlink(missing_ok=True)');
   const bad = heldDatabase(missing, setup,
     ['python3', ...gateArgs, 'backup', '--repo', missing.repo, '--profile', 'knowledge']);
-  assert.notEqual(bad.status, 0); assert.equal(bad.stdout, ''); assert.match(bad.stderr, /快照缺少计划文件成员/);
+  // Either message is a refusal; the member that disappeared is not silently tolerated.
+  assert.notEqual(bad.status, 0); assert.equal(bad.stdout, '');
+  assert.match(bad.stderr, /快照缺少计划文件成员|与预检计划不符/);
 });
 
 test('review-sol-6: a snapshot with a valid WAL and no SHM verifies', (t) => {
@@ -549,23 +551,36 @@ test('review-sol-6: a snapshot with a valid WAL and no SHM verifies', (t) => {
   assert.equal(version.stdout.trim(), '7', 'committed WAL pages must survive a snapshot without -shm');
 });
 
-test('review-sol-6: a source ACL fails the restore instead of being stripped', (t) => {
+test('review-sol-6: a source ACL is reproduced on the restored file, never stripped', (t) => {
   // The old gate only looked at the target: a source with group::--- and a named reader was
-  // copied as 0640, so the target group went from no access to group::r--.
+  // copied as 0640, so the restored group went from no access to group::r--.
   const f = fixture(t), source = path.join(f.root, 'source'); write(source, PIN, 0o640);
   const acl = run('setfacl', ['-m', 'g::---,u:65534:r--', source], f.env);
   assert.equal(acl.status, 0, acl.stderr);
+  const expected = run('getfacl', ['-cp', source], f.env).stdout;
   const target = path.join(f.root, 'target'); write(target, 'old', 0o640);
-  const before = run('getfacl', ['-cp', target], f.env).stdout;
   const result = f.gate('restore-config', '--source', source, '--target', target);
-  assert.notEqual(result.status, 0); assert.match(result.stderr, /ACL/);
-  assert.equal(fs.readFileSync(target, 'utf8'), 'old');
-  assert.equal(run('getfacl', ['-cp', target], f.env).stdout, before,
-    'the target must not be silently widened when the source ACL is refused');
-  // Positive control: the same bytes without an ACL restore, so the check is about the ACL.
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(target, 'utf8'), PIN);
+  assert.equal(run('getfacl', ['-cp', target], f.env).stdout, expected,
+    'group::--- must survive the restore instead of becoming group::r--');
+  // When the ACL cannot be reproduced the restore fails and leaves the target alone.
+  const bin = path.join(f.root, 'bin'); fs.mkdirSync(bin);
+  write(path.join(bin, 'setfacl'), '#!/bin/sh\nexit 1\n', 0o700);
+  const other = path.join(f.root, 'target-refused'); write(other, 'old', 0o640);
+  const untouched = run('getfacl', ['-cp', other], f.env).stdout;
+  const refused = run('python3', [...gateArgs, 'restore-config', '--source', source, '--target', other],
+    { ...f.env, PATH: bin + ':' + f.env.PATH });
+  assert.notEqual(refused.status, 0); assert.match(refused.stderr, /ACL/);
+  assert.equal(fs.readFileSync(other, 'utf8'), 'old');
+  assert.equal(run('getfacl', ['-cp', other], f.env).stdout, untouched);
+  // Positive control: the same bytes without an ACL restore through the mode path.
   const clean = path.join(f.root, 'clean'); write(clean, PIN, 0o640);
-  const ok = f.gate('restore-config', '--source', clean, '--target', target);
-  assert.equal(ok.status, 0, ok.stderr); assert.equal(fs.readFileSync(target, 'utf8'), PIN);
+  const third = path.join(f.root, 'target-clean'); write(third, 'old', 0o640);
+  const ok = f.gate('restore-config', '--source', clean, '--target', third);
+  assert.equal(ok.status, 0, ok.stderr); assert.equal(fs.readFileSync(third, 'utf8'), PIN);
+  assert.equal(run('getfacl', ['-cp', third], f.env).stdout,
+    run('getfacl', ['-cp', clean], f.env).stdout);
 });
 
 test('review-sol-6: a symlinked asset directory is resolved, not refused', (t) => {
@@ -650,4 +665,265 @@ test('review-sol-6: a generation must resolve to a system tree, not to a plain f
   assert.equal(one.status, 0, one.stderr); assert.match(one.stdout, /active=.*generation-1/);
   fs.unlinkSync(active); fs.symlinkSync(path.join(store, 'generation-2'), active);
   assert.notEqual(f.gate('nix-active', profile, active).status, 0);
+});
+
+test('review-sol-7: journal recovery requires a stopped Pi before it moves the library', (t) => {
+  // Recovery renamed the live library aside with only `BEGIN EXCLUSIVE` in front of it, so a
+  // reader that was still transacting kept reading version 41 while the live path went to 19.
+  const f = fixture(t); database(f);
+  const journal = path.join(f.home, '.pi', 'knowledge-restore.json');
+  const suffix = 'b'.repeat(32), old = path.join(f.home, '.pi', 'knowledge.pre-restore.' + suffix);
+  fs.cpSync(f.kb, old, { recursive: true });
+  write(journal, JSON.stringify({ suffix, settings_existed: true }));
+  write(f.settings, '{"packages":["npm:pi-knowledge@0.15.0"]}');
+  const inode = fs.statSync(path.join(f.kb, 'knowledge.db')).ino;
+  // A configuration that already carries an ACL must not block the recovery that puts the
+  // previous version back; only a fresh restore refuses an ACL target.
+  const acl = run('setfacl', ['-m', 'u:65534:r--', f.settings], f.env); assert.equal(acl.status, 0, acl.stderr);
+  const aclBefore = run('getfacl', ['-cp', f.settings], f.env).stdout;
+  const rollback = ['restore-knowledge', '--repo', f.repo, '--id', 'f'.repeat(40)];
+  const reader = ['con.execute("pragma journal_mode=wal")', 'con.execute("begin")',
+    'con.execute("select count(*) from chunks").fetchone()'];
+  const blocked = heldDatabase(f, reader, ['python3', ...gateArgs, ...rollback]);
+  assert.notEqual(blocked.status, 0); assert.match(blocked.stderr, /WAL 活动迹象/);
+  assert.equal(fs.existsSync(journal), true, 'a refused recovery must keep the journal');
+  assert.equal(fs.statSync(path.join(f.kb, 'knowledge.db')).ino, inode,
+    'the live database must not be moved while a reader is transacting');
+  assert.match(fs.readFileSync(f.settings, 'utf8'), /0\.15\.0/);
+  // Positive control: the explicit override recovers, exactly like a first rollback.
+  const forced = heldDatabase(f, reader, ['python3', ...gateArgs, ...rollback, '--force-after-stop']);
+  assert.notEqual(forced.status, 0); assert.match(forced.stderr, /按日志恢复/);
+  assert.equal(fs.existsSync(journal), false);
+  assert.equal(run('getfacl', ['-cp', f.settings], f.env).stdout, aclBefore,
+    'recovery must not refuse or rewrite the configuration ACL');
+});
+
+test('review-sol-7: a reader that appears during the Restic verification blocks the swap', (t) => {
+  // The stopped-Pi check ran once, before `restic` verified the snapshot. A reader opened in
+  // that window kept a read transaction on version 27 while the live path went to 13 and the
+  // rollback still exited 0. The check is therefore repeated next to the swap.
+  const f = fixture(t); database(f); const saved = backup(f, 'knowledge'); assert.equal(saved.status, 0, saved.stderr);
+  write(f.settings, '{"packages":["npm:pi-knowledge@0.15.0"]}');
+  const liveDb = path.join(f.kb, 'knowledge.db'), inode = fs.statSync(liveDb).ino;
+  const program = (extra) => ['import runpy,sys,sqlite3', loadGate, 'held=[]',
+    'def patched(*args, **kwargs):',
+    ' result=verify(*args, **kwargs)',
+    ' con=sqlite3.connect(' + JSON.stringify(liveDb) + ')',
+    ' con.execute("pragma journal_mode=wal")',
+    ' con.execute("begin")',
+    ' con.execute("select count(*) from chunks").fetchone()',
+    ' held.append(con)',
+    ' return result',
+    'verify=g["main"].__globals__["verify_snapshot"]',
+    'g["main"].__globals__["verify_snapshot"]=patched',
+    'sys.argv=[' + JSON.stringify(GATES) + ',"restore-knowledge","--repo",' + JSON.stringify(f.repo)
+      + ',"--id",' + JSON.stringify(saved.stdout.trim()) + extra.map(flag => ',' + JSON.stringify(flag)) + ']',
+    'g["main"]()'].join('\n');
+  const raced = run('python3', ['-c', program([])], f.env);
+  assert.notEqual(raced.status, 0); assert.match(raced.stderr, /WAL 活动迹象/);
+  assert.equal(fs.statSync(liveDb).ino, inode, 'the live database must not be swapped');
+  assert.match(fs.readFileSync(f.settings, 'utf8'), /0\.15\.0/);
+  assert.equal(fs.readdirSync(path.dirname(f.kb)).some(name => name.includes('pre-restore')), false);
+  assert.equal(fs.existsSync(path.join(f.home, '.pi', 'knowledge-restore.json')), false);
+  // Positive control: with the explicit override the same run completes.
+  const forced = run('python3', ['-c', program(['--force-after-stop'])], f.env);
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.equal(fs.readFileSync(f.settings, 'utf8'), PIN);
+  assert.equal(fs.readdirSync(path.dirname(f.kb)).filter(name => name.includes('knowledge.pre-restore.')).length, 1);
+});
+
+test('review-sol-7: validating a clean WAL library creates no -wal/-shm and no phantom member', (t) => {
+  // Opening the source - even read-only - made SQLite create `-shm`/`-wal` there, and the
+  // verifier then listed its own empty WAL as a required member: a snapshot holding only
+  // knowledge.db failed with "快照缺少计划文件成员", and the -shm left by a backup made the
+  // documented rollback refuse to run while Pi was stopped.
+  const f = fixture(t); database(f);
+  const db = path.join(f.kb, 'knowledge.db');
+  const shaped = run('python3', ['-c', ['import sqlite3,sys', 'con=sqlite3.connect(sys.argv[1])',
+    'con.execute("pragma journal_mode=wal")', 'con.execute("pragma wal_checkpoint(TRUNCATE)")',
+    'con.close()'].join('\n'), db], f.env);
+  assert.equal(shaped.status, 0, shaped.stderr);
+  assert.deepEqual(fs.readdirSync(f.kb).sort(), ['knowledge.db', 'vectors'],
+    'the fixture must be a clean WAL library with no -wal/-shm');
+  assert.equal(f.gate('knowledge', f.kb).status, 0);
+  assert.deepEqual(fs.readdirSync(f.kb).sort(), ['knowledge.db', 'vectors'],
+    'validating must not write into the source library');
+  const saved = backup(f, 'knowledge'); assert.equal(saved.status, 0, saved.stderr);
+  assert.deepEqual(fs.readdirSync(f.kb).sort(), ['knowledge.db', 'vectors'],
+    'a backup must not leave an -shm behind');
+  const raw = f.restic('backup', f.kb, f.settings, '--tag', 'pre-knowledge-upgrade', '--json');
+  assert.equal(raw.status, 0, raw.stderr);
+  const id = raw.stdout.trim().split('\n').map(JSON.parse).find(row => row.message_type === 'summary').snapshot_id;
+  const restored = snapshot(f, id, 'knowledge');
+  assert.equal(restored.result.status, 0, 'a snapshot with only knowledge.db is complete');
+  // The documented pair: the backup's own ID is rollback-ready right away.
+  const rollback = f.gate('restore-knowledge', '--repo', f.repo, '--id', saved.stdout.trim());
+  assert.equal(rollback.status, 0, rollback.stderr);
+  assert.equal(fs.readFileSync(f.settings, 'utf8'), PIN);
+});
+
+test('review-sol-7: a symlinked settings capture reproduces the source ACL', (t) => {
+  // The capture branch copied bytes and the mode, so a source with `group::---` came back as
+  // `group::r--`: the knowledge backup and the rollback both exited 0 with the ACL gone.
+  const f = fixture(t), real = path.join(f.root, 'settings-real');
+  database(f);
+  write(real, PIN, 0o640);
+  fs.unlinkSync(f.settings); fs.symlinkSync(real, f.settings);
+  const acl = run('setfacl', ['-m', 'g::---,u:65534:r--', real], f.env); assert.equal(acl.status, 0, acl.stderr);
+  const expected = run('getfacl', ['-cp', real], f.env).stdout;
+  const directory = path.join(f.root, 'capture'); fs.mkdirSync(directory);
+  const captured = f.gate('capture', f.settings, directory);
+  assert.equal(captured.status, 0, captured.stderr);
+  const copy = path.join(directory, 'settings.json');
+  assert.equal(run('getfacl', ['-cp', copy], f.env).stdout, expected,
+    'the capture must carry the source ACL, not just its mode');
+  const record = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
+  assert.equal(record.link_target, real); assert.equal(record.mode, 0o640);
+  // A capture whose ACL gained an entry no longer matches the manifest, so `captured` refuses it.
+  const widened = run('setfacl', ['-m', 'u:424242:r--', copy], f.env);
+  assert.equal(widened.status, 0, widened.stderr);
+  assert.equal(fs.statSync(copy).mode & 0o777, 0o640, 'the mode stays 0640, only the ACL changed');
+  const refused = f.gate('captured', directory);
+  assert.notEqual(refused.status, 0); assert.match(refused.stderr, /ACL/);
+  fs.rmSync(directory, { recursive: true });
+  // End to end: the knowledge backup really snapshots the ACL, and the restored capture keeps it.
+  const saved = backup(f, 'knowledge'); assert.equal(saved.status, 0, saved.stderr);
+  const restored = snapshot(f, saved.stdout.trim(), 'knowledge');
+  assert.equal(restored.result.status, 0, restored.result.stderr);
+  const capture = fs.readdirSync(path.join(restored.target, f.home, 'tmp'))
+    .find(name => name.startsWith('knowledge-settings.'));
+  assert.ok(capture, 'the snapshot must carry the capture directory');
+  assert.equal(run('getfacl', ['-cp', path.join(restored.target, f.home, 'tmp', capture, 'settings.json')],
+    f.env).stdout, expected);
+  // Restoring that capture onto a fresh target reproduces the ACL as well.
+  const target = path.join(f.root, 'settings-restored'); write(target, 'old', 0o640);
+  const back = f.gate('restore-config', '--source', path.join(restored.target, f.home, 'tmp', capture, 'settings.json'),
+    '--target', target, '--boundary', restored.target);
+  assert.equal(back.status, 0, back.stderr);
+  assert.equal(run('getfacl', ['-cp', target], f.env).stdout, expected);
+  assert.equal(fs.readFileSync(target, 'utf8'), PIN);
+});
+
+test('review-sol-7: a generation whose tree carries nixos-version is a real generation', (t) => {
+  // This machine's 26.05 generations have `kernel` and `nixos-version` and no `nixos` file, so
+  // the `nixos` requirement rejected every real generation (`current=189 highest=189`, exit 1).
+  const f = fixture(t), profile = path.join(f.root, 'profiles'), store = path.join(f.root, 'store');
+  fs.mkdirSync(profile);
+  const tree = (name, markers) => {
+    const at = path.join(store, name); fs.mkdirSync(at, { recursive: true });
+    for (const marker of markers) write(path.join(at, marker), marker);
+    return at;
+  };
+  fs.symlinkSync(tree('generation-1', ['kernel', 'nixos-version']), path.join(profile, 'system-1-link'));
+  fs.symlinkSync(tree('generation-2', ['kernel', 'nixos-version']), path.join(profile, 'system-2-link'));
+  fs.symlinkSync('system-2-link', path.join(profile, 'system'));
+  const accepted = f.gate('nix-check', profile);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /current=2 highest=2/);
+  // A tree that only carries `kernel` is a generation too: no fixed file set is required.
+  fs.unlinkSync(path.join(profile, 'system-2-link'));
+  fs.symlinkSync(tree('kernel-only-2', ['kernel']), path.join(profile, 'system-2-link'));
+  assert.equal(f.gate('nix-check', profile).status, 0);
+  // A directory with none of the markers is not a system tree, and neither is a plain file.
+  fs.unlinkSync(path.join(profile, 'system-2-link'));
+  fs.symlinkSync(tree('empty-2', []), path.join(profile, 'system-2-link'));
+  assert.notEqual(f.gate('nix-check', profile).status, 0);
+  fs.unlinkSync(path.join(profile, 'system-2-link'));
+  const plain = path.join(f.root, 'plain-2'); write(plain, 'not a tree');
+  fs.symlinkSync(plain, path.join(profile, 'system-2-link'));
+  assert.notEqual(f.gate('nix-check', profile).status, 0);
+});
+
+test('review-sol-7: a system link that points outside the profile is not the current generation', (t) => {
+  // `readlink(profile/system)` was reduced to its basename, so pointing it at
+  // `elsewhere/system-3-link` still printed `current=3 highest=3` from the local generation 3.
+  const f = fixture(t), profile = path.join(f.root, 'profiles'), elsewhere = path.join(f.root, 'elsewhere');
+  fs.mkdirSync(profile); fs.mkdirSync(elsewhere);
+  const tree = path.join(f.root, 'store', 'generation-3');
+  write(path.join(tree, 'kernel'), 'kernel'); write(path.join(tree, 'nixos-version'), '26.05');
+  fs.symlinkSync(tree, path.join(profile, 'system-3-link'));
+  fs.symlinkSync(tree, path.join(elsewhere, 'system-3-link'));
+  fs.symlinkSync(path.join('..', 'elsewhere', 'system-3-link'), path.join(profile, 'system'));
+  const refused = f.gate('nix-check', profile);
+  assert.notEqual(refused.status, 0);
+  assert.doesNotMatch(refused.stdout, /current=3/);
+  // Positive control: the same generation reached through this profile's own link passes.
+  fs.unlinkSync(path.join(profile, 'system'));
+  fs.symlinkSync('system-3-link', path.join(profile, 'system'));
+  const accepted = f.gate('nix-check', profile);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /current=3 highest=3/);
+  // An absolute target is fine only when it is the same generation inside this profile.
+  fs.unlinkSync(path.join(profile, 'system'));
+  fs.symlinkSync(path.join(elsewhere, 'system-3-link'), path.join(profile, 'system'));
+  assert.notEqual(f.gate('nix-check', profile).status, 0);
+});
+
+test('review-sol-7: archive conflicts are compared on normalised names', (t) => {
+  // `archive-check DIR x ./x.bak` exited 0 and renamed the only x.bak to x.bak.bak, because the
+  // batch was compared as raw strings.
+  const f = fixture(t), dir = path.join(f.root, 'archive'); fs.mkdirSync(dir);
+  write(path.join(dir, 'x.bak'), 'kept');
+  const refused = f.gate('archive-check', dir, 'x', './x.bak');
+  assert.notEqual(refused.status, 0);
+  assert.equal(fs.readFileSync(path.join(dir, 'x.bak'), 'utf8'), 'kept');
+  assert.equal(fs.existsSync(path.join(dir, 'x.bak.bak')), false);
+  // The same path written twice is one file, not two members of a batch.
+  write(path.join(dir, 'y'), 'y');
+  assert.notEqual(f.gate('archive-check', dir, 'y', './y').status, 0);
+  assert.equal(fs.existsSync(path.join(dir, 'y.bak')), false);
+  // Positive control: one name still archives and re-running stays idempotent.
+  assert.equal(f.gate('archive-check', dir, './y').status, 0);
+  assert.equal(fs.readFileSync(path.join(dir, 'y.bak'), 'utf8'), 'y');
+  assert.equal(f.gate('archive-check', dir, 'y').status, 0);
+});
+
+test('review-sol-7: a linked storage or knowledge directory is really archived', (t) => {
+  // Restic stores a linked directory as a link, so `magic-context-storage/` and `.pi/knowledge/`
+  // were never archived: the restore verification could not find the resolved assets.
+  const general = fixture(t), storage = path.join(general.root, 'storage-real');
+  fs.mkdirSync(storage); write(path.join(storage, 'state.sqlite'), 'state');
+  const linked = path.join(general.home, '.pi/agent/magic-context-storage');
+  fs.rmSync(linked, { recursive: true }); fs.symlinkSync(storage, linked);
+  const saved = backup(general, 'general'); assert.equal(saved.status, 0, saved.stderr);
+  const restored = snapshot(general, saved.stdout.trim(), 'general');
+  assert.equal(restored.result.status, 0, restored.result.stderr);
+  assert.equal(fs.readFileSync(path.join(restored.target, storage, 'state.sqlite'), 'utf8'), 'state');
+  // The knowledge profile has the same shape for `.pi/knowledge`.
+  const knowledge = fixture(t), real = path.join(knowledge.root, 'knowledge-real');
+  fs.rmSync(knowledge.kb, { recursive: true }); fs.mkdirSync(real); fs.symlinkSync(real, knowledge.kb);
+  database(knowledge);
+  const snapshotOf = backup(knowledge, 'knowledge'); assert.equal(snapshotOf.status, 0, snapshotOf.stderr);
+  const back = snapshot(knowledge, snapshotOf.stdout.trim(), 'knowledge');
+  assert.equal(back.result.status, 0, back.result.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(back.target, real, 'knowledge.db')),
+    fs.readFileSync(path.join(real, 'knowledge.db')));
+});
+
+test('review-sol-7: the documented general-config restore works with a linked .pi/agent', (t) => {
+  // The documented command pasted `$HOME/.pi/agent/settings.json`; with `.pi/agent` a directory
+  // symlink the gate refuses that target ("父目录不能含符号链接") and the restore exits 1 while
+  // the snapshot only holds the resolved path.
+  const text = fs.readFileSync(path.join(AGENT, 'docs/pi-upgrade.md'), 'utf8');
+  const block = text.split('```bash\n').map(part => part.split('```')[0])
+    .find(part => part.includes('restore-config'));
+  assert.ok(block, 'docs/pi-upgrade.md must document a restore-config command');
+  assert.match(block, /realpath/, 'the documented target must be the resolved agent directory');
+  const f = fixture(t), real = path.join(f.root, 'agent-real');
+  fs.renameSync(path.join(f.home, '.pi/agent'), real);
+  fs.symlinkSync(real, path.join(f.home, '.pi/agent'));
+  const saved = backup(f, 'general'); assert.equal(saved.status, 0, saved.stderr);
+  const restored = snapshot(f, saved.stdout.trim(), 'general');
+  assert.equal(restored.result.status, 0, restored.result.stderr);
+  write(f.settings, '{"packages":["npm:pi-knowledge@0.15.0"]}');
+  const documented = run('bash', ['-c', block], { ...f.env, TMPROOT: restored.target });
+  assert.equal(documented.status, 0, documented.stderr);
+  assert.equal(fs.readFileSync(f.settings, 'utf8'), PIN);
+  write(f.settings, '{"packages":["npm:pi-knowledge@0.15.0"]}');
+  const literal = run('bash', ['-c', 'python3 scripts/pi-upgrade-gates.py restore-config '
+    + '--source "$TMPROOT$HOME/.pi/agent/settings.json" --target "$HOME/.pi/agent/settings.json" '
+    + '--boundary "$TMPROOT"'], { ...f.env, TMPROOT: restored.target });
+  assert.notEqual(literal.status, 0, 'the unresolved form must be refused, not silently accepted');
+  assert.match(literal.stderr, /父目录/);
+  assert.match(fs.readFileSync(f.settings, 'utf8'), /0\.15\.0/);
 });

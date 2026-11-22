@@ -81,8 +81,12 @@ def capture(file, directory):
     with (dest / "settings.json").open("xb") as stream:
         os.fchmod(stream.fileno(), mode)
         stream.write(content)
+    # A mode cannot express an ACL, so the capture carries the source ACL verbatim: applied to
+    # the copy now (or refused here), recorded in the manifest, re-applied by `restore_config`.
+    apply_acl(resolve(source), dest / "settings.json")
     record = {"source": file, "link_target": link, "mode": mode,
-              "sha256": hashlib.sha256(content).hexdigest()}
+              "sha256": hashlib.sha256(content).hexdigest(),
+              "acl": acl_text(resolve(source))}
     with (dest / "manifest.json").open("x", encoding="utf-8") as stream:
         json.dump(record, stream)
     captured(directory)
@@ -100,6 +104,11 @@ def captured(directory):
         sys.exit("快照 settings.json 权限不符")
     if hashlib.sha256((dest / "settings.json").read_bytes()).hexdigest() != record["sha256"]:
         sys.exit("快照 settings.json SHA256 不符")
+    if "acl" in record:
+        if acl_text(dest / "settings.json") != record["acl"]:
+            sys.exit("快照 settings.json 的 ACL 与 manifest 不符")
+    elif extended_acl(acl_text(dest / "settings.json")):
+        sys.exit("快照 settings.json 带未记录的 ACL")
     pin(dest / "settings.json")
 
 
@@ -118,19 +127,34 @@ def capture_path(home, *paths):
 @contextlib.contextmanager
 def open_db(root):
     file = regular(Path(root) / "knowledge.db", Path(root))
-    # SQLite's backup API includes committed WAL pages in one consistent copy.
-    # Never use immutable=1 against a filesystem backup: its WAL may be essential.
-    copy = sqlite3.connect(":memory:")
-    deadline = time.monotonic() + 5
-    def progress(*_):
-        if time.monotonic() > deadline:
-            raise ValueError("SQLite 一致性副本超时；先停 Pi 再备份")
-    try:
-        with contextlib.closing(sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as source:
-            source.backup(copy, pages=256, progress=progress, sleep=0.01)
-        yield copy
-    finally:
-        copy.close()
+    # Validate a private copy and never the source directory: opening the source - even
+    # read-only - makes SQLite create `knowledge.db-shm` (and a `-wal`) next to it. Those
+    # files then were listed as required members by the verifier that had just created them,
+    # so a clean snapshot failed with "快照缺少计划文件成员" and a backup left an -shm behind
+    # that made the documented rollback refuse to run. The copy includes the WAL, because its
+    # committed pages are part of the database.
+    with tempfile.TemporaryDirectory(prefix="pi-kb-check.") as scratch:
+        copy = Path(scratch) / "knowledge.db"
+        shutil.copyfile(file, copy)
+        wal = Path(str(file) + "-wal")
+        if wal.is_file() and not wal.is_symlink():
+            shutil.copyfile(wal, Path(str(copy) + "-wal"))
+        buffer = sqlite3.connect(":memory:")
+        deadline = time.monotonic() + 5
+
+        def progress(*_):
+            if time.monotonic() > deadline:
+                raise ValueError("SQLite 一致性副本超时；先停 Pi 再备份")
+        try:
+            with contextlib.closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True, timeout=0)) as source:
+                source.backup(buffer, pages=256, progress=progress, sleep=0.01)
+        except BaseException:
+            buffer.close()
+            raise
+        try:
+            yield buffer
+        finally:
+            buffer.close()
 
 
 def vectors(root):
@@ -248,8 +272,9 @@ def resolve(path):
     """Resolve a path before it is judged or archived.
 
     A symlink is a legal deployment shape: `~/.config/cortexkit` is a link to the repository
-    copy on this machine. Restic archives a symlink as a link instead of its contents, so every
-    gate and every snapshot works on the resolved path.
+    copy on this machine, and `magic-context-storage/` or `.pi/knowledge/` may be links too.
+    Restic archives a symlink as a link instead of its contents, so every gate works on the
+    resolved path and `snapshot_paths` lists each linked directory separately.
     """
     return Path(os.path.realpath(path))
 
@@ -288,17 +313,32 @@ def snapshot_paths(profile, home):
 
     `backup` and `snapshot` both build their list here, so the identity check compares against
     what was really archived instead of against an unresolved path Restic stored as a link.
+    A linked asset directory needs its own entry: Restic stores `magic-context-storage` or
+    `.pi/knowledge` as a link when they point somewhere else, so the tree behind the link is
+    never archived unless it is listed too - and the restore then lacks every resolved asset.
     """
     home = resolve(home)
     live, settings = live_paths(home)
-    listed = ([resolve(home / ".pi/agent"), resolve(home / ".config/cortexkit")]
-              if profile == "general" else [live, settings])
+    if profile == "general":
+        agent = resolve(home / ".pi/agent")
+        listed = [agent, resolve(home / ".config/cortexkit")]
+        storage = agent / "magic-context-storage"
+        if storage.is_symlink():
+            listed.append(resolve(storage))
+    else:
+        listed = [live, settings]
     return list(dict.fromkeys(str(path) for path in listed))
 
 
 def live_paths(home):
+    """The live knowledge directory and settings path; only directories are resolved.
+
+    `settings.json` itself stays unresolved so a symlinked settings file is still detected and
+    captured into a private regular file; its parent is resolved, so the archived path never has
+    a link in it.
+    """
     home = resolve(home)
-    return home / ".pi/knowledge", resolve(home / ".pi/agent") / "settings.json"
+    return resolve(home / ".pi/knowledge"), resolve(home / ".pi/agent") / "settings.json"
 
 
 def assets(profile, home, root, capture_dir=None):
@@ -411,28 +451,90 @@ def backup_gate(args):
     print(full_id)
 
 
-def target_check(target):
+def target_shape(target):
+    """A configuration target must be a regular file in an unlinked directory.
+
+    Split from `target_check` because recovery has to run even when the live configuration carries
+    an ACL that a previous restore applied: refusing the shape is about the deployment, refusing
+    the ACL is about writing a new file over someone else's access rules.
+    """
     target = Path(target)
     if target.is_symlink() or (target.exists() and not target.is_file()):
         raise ValueError("配置目标必须是普通文件，拒绝目录与符号链接：%s" % target)
     if target.parent.resolve() != target.parent.absolute():
         raise ValueError("配置目标父目录不能含符号链接")
+    return target
+
+
+def target_check(target):
+    target = target_shape(target)
     for path in (target.parent, target) if target.exists() else (target.parent,):
-        if any(name.startswith("system.posix_acl_") for name in os.listxattr(path)):
+        if acl_entries(path):
             raise ValueError("配置目标或父目录带 ACL；不支持保留 ACL，请先人工处理：%s" % path)
     return target
 
 
-def source_acl(path):
-    for name in os.listxattr(path):
-        if name.startswith("system.posix_acl_"):
-            raise ValueError("配置源带 ACL（%s）；该配置不支持自动还原，请先人工处理：%s" % (name, path))
+def acl_entries(path):
+    """The ACL entries mode bits cannot express; empty for a file without an extended ACL.
+
+    `getfacl` is the reader of record: it also shows a default ACL, which a mode-only copy drops.
+    Extended means anything beyond the base `user::`/`group::`/`other::` triple - a named user or
+    group, a `mask::`, or a `default:` entry.
+    """
+    return extended_acl(acl_text(path))
+
+
+def acl_text(path):
+    """The canonical ACL `getfacl -cp` prints for a path, comment lines removed."""
+    try:
+        result = subprocess.run(["getfacl", "-cp", "--", str(path)], text=True,
+                                capture_output=True, check=False)
+    except OSError:
+        # No getfacl on this machine: fall back to the xattr names, which is weaker but closed.
+        return sorted(name for name in os.listxattr(path) if name.startswith("system.posix_acl_"))
+    if result.returncode:
+        raise ValueError("读不到 ACL：%s（%s）" % (path, result.stderr.strip()))
+    return [line.strip() for line in result.stdout.splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def extended_acl(entries):
+    extended = []
+    for entry in entries:
+        kind, _, qualifier = entry.partition(":")
+        if kind in ("default", "mask") or qualifier.split(":")[0]:
+            extended.append(entry)
+    return extended
+
+
+def apply_acl(source, target):
+    """Reproduce a source ACL on `target` verbatim, or refuse the restore.
+
+    A mode cannot express `group::---` plus a named reader, so the capture branch used to copy
+    bytes and the mode only and the restored file came back with `group::r--`. `setfacl
+    --set-file` writes the entries exactly and the result is compared with the source, so a
+    partial or refused application fails loudly instead of widening access.
+    """
+    entries = acl_text(source)
+    if not extended_acl(entries):
+        return
+    try:
+        result = subprocess.run(["setfacl", "--set-file=-", str(target)],
+                                input="\n".join(entries) + "\n", text=True,
+                                capture_output=True, check=False)
+    except OSError as error:
+        raise ValueError("该配置不支持自动还原：无法执行 setfacl（%s）；请先人工处理 %s"
+                         % (error, source))
+    if result.returncode:
+        raise ValueError("该配置不支持自动还原：无法把源 ACL 写到 %s（%s）"
+                         % (target, result.stderr.strip()))
+    if acl_text(target) != entries:
+        raise ValueError("该配置不支持自动还原：ACL 无法原样应用（%s）" % target)
 
 
 def restore_config(source, target, boundary=None, validate=config):
     source, target = Path(source), target_check(target)
     source = regular(source, Path(boundary) if boundary else source.parent)
-    source_acl(source)
     validate(source)
     mode = stat.S_IMODE(source.stat().st_mode) & 0o777
     original = target.stat() if target.exists() else None
@@ -445,6 +547,9 @@ def restore_config(source, target, boundary=None, validate=config):
             stream.write(source.read_bytes())
             stream.flush()
             os.fsync(stream.fileno())
+        # The source ACL belongs to the configuration: reproduce it on the staged file or refuse,
+        # so a restored `group::---` never comes back as `group::r--`.
+        apply_acl(source, temporary)
         validate(temporary)
         target_check(target)
         current = target.stat() if target.exists() else None
@@ -495,7 +600,10 @@ def generation(path):
     """A generation is only real when the link name matches and it resolves to a system tree.
 
     `/nix/var/nix/profiles/system-2-link` pointing at a regular file used to count as generation
-    2, so the gate printed `current=2 highest=2` and allowed `test --rollback`.
+    2, so the gate printed `current=2 highest=2` and allowed `test --rollback`. A real tree is a
+    directory carrying the system payload: `kernel` or `nixos-version` (and `nixos` on profiles
+    that ship it). No fixed file set is required - this machine's 26.05 generations have `kernel`
+    and `nixos-version` but no `nixos` file, and requiring `nixos` rejected all of them.
     """
     path = Path(path)
     match = re.fullmatch(r"system-(\d+)-link", path.name)
@@ -505,15 +613,34 @@ def generation(path):
         tree = path.resolve(strict=True)
     except OSError:
         return None
-    if not tree.is_dir() or not (tree / "nixos").is_file() or not (tree / "kernel").exists():
+    if not tree.is_dir():
+        return None
+    if not any((tree / marker).exists() for marker in ("kernel", "nixos-version", "nixos")):
         return None
     return int(match[1])
+
+
+def profile_link(profile, name="system"):
+    """The generation link a profile entry points at, compared after resolving both sides.
+
+    `readlink(profile/system)` was reduced to its basename, so a `system` link pointing at
+    `elsewhere/system-3-link` printed `current=3 highest=3` from the local generation 3 and let
+    the rollback run even when that link resolved to a plain file. Both directories are resolved
+    with `realpath` and compared: the target has to be a generation link in this profile.
+    """
+    profile = Path(profile)
+    target = Path(os.readlink(profile / name))
+    if not target.is_absolute():
+        target = profile / target
+    if resolve(target.parent) != resolve(profile):
+        raise ValueError("%s 必须指向本 profile 内的 system-<编号>-link，实际 %s" % (name, target))
+    return target
 
 
 def nix_check(profile="/nix/var/nix/profiles", active=None):
     profile = Path(profile)
     try:
-        current = generation(profile / Path(os.readlink(profile / "system")).name)
+        current = generation(profile_link(profile))
     except OSError:
         current = None
     generations = {number for path in profile.glob("system-*-link")
@@ -554,13 +681,19 @@ def git_rollback(repo, action, selected):
 
 def archive_check(directory, *files):
     directory = Path(directory).resolve(strict=True)
-    planned = []
-    if len(set(files)) != len(files):
-        raise ValueError("归档文件不能重复")
-    names = set(files)
+    names = []
     for name in files:
-        if Path(name).is_absolute() or ".." in Path(name).parts:
-            raise ValueError("归档文件必须在指定目录内")
+        # Compare every name in one normalised form: `x.bak` and `./x.bak` are the same file, and
+        # comparing the raw strings let `archive-check DIR x ./x.bak` exit 0 after renaming the
+        # only `x.bak` to `x.bak.bak`.
+        normalized = os.path.normpath(name)
+        if Path(normalized).is_absolute() or ".." in Path(normalized).parts or normalized in ("", "."):
+            raise ValueError("归档文件必须在指定目录内：%s" % name)
+        if normalized in names:
+            raise ValueError("归档文件不能重复：%s 是同一路径的另一种写法" % normalized)
+        names.append(normalized)
+    planned = []
+    for name in names:
         file = directory / name
         backup = Path(str(file) + ".bak")
         # The whole batch is checked before anything is renamed: a conflict anywhere means no
@@ -667,13 +800,23 @@ def sync_directory(path):
         os.close(fd)
 
 
-def recover_knowledge(home, journal):
+def recover_knowledge(home, journal, force=False):
+    """Roll an unfinished transaction back, with the same precondition as a fresh rollback.
+
+    Recovery moves the live library aside exactly like a first rollback, so a reader that is
+    still transacting would keep reading a version nothing else can see: `quiet()` used to be
+    skipped on this path entirely. It runs here too, before any rename, and only
+    `--force-after-stop` overrides it.
+    """
     record = json.loads(regular(journal, home / ".pi").read_text())
     suffix = record["suffix"]
     if not re.fullmatch(r"[a-f0-9]{32}", suffix):
         raise ValueError("恢复日志后缀无效；保留现场并人工恢复")
     live, settings = live_paths(home)
-    settings = target_check(settings)
+    quiet(live, force)
+    # Shape only: a configuration that already carries an ACL (a previous restore may have applied
+    # one) must not block the recovery that puts the previous version back.
+    settings = target_shape(settings)
     old = Path(str(live) + ".pre-restore." + suffix)
     config_old = Path(str(settings) + ".pre-restore." + suffix)
     with uninterrupted(), contextlib.ExitStack() as locks:
@@ -703,11 +846,13 @@ def restore_knowledge(args):
 
 def restore_locked(args, home):
     live, settings = live_paths(home)
-    target_check(settings)  # All target failures must precede moving the live database.
     journal = home / ".pi/knowledge-restore.json"
+    # An unfinished journal is handled first: recovery is the only path that puts a half-swapped
+    # deployment back, and it must not be skipped because of a state that same swap produced.
     if os.path.lexists(journal):
-        recover_knowledge(home, journal)
+        recover_knowledge(home, journal, args.force_after_stop)
         raise ValueError("已恢复上次未完成事务；本次未开始新回滚")
+    target_check(settings)  # All target failures must precede moving the live database.
     if live.is_symlink() or not live.is_dir():
         raise ValueError("现用知识库必须是普通目录")
     quiet(live, args.force_after_stop)
@@ -728,6 +873,11 @@ def restore_locked(args, home):
                 raise ValueError("回滚备份目标已占用")
         with uninterrupted():
             try:
+                # Re-check adjacent to the swap: the first `quiet()` runs before the Restic
+                # verification, which takes long enough for a reader to appear. This check has to
+                # come *before* `exclusive_db`, because opening the database then creates the
+                # `-shm` quiet() looks for, and a reader that arrives later shares that same file.
+                quiet(live, args.force_after_stop)
                 with contextlib.closing(exclusive_db(live)):
                     existed = settings.exists()
                     if existed:
@@ -752,7 +902,7 @@ def restore_locked(args, home):
                     sync_directory(journal.parent)
             except BaseException:
                 if journal.exists():
-                    recover_knowledge(home, journal)
+                    recover_knowledge(home, journal, args.force_after_stop)
                 raise
     print("回滚完成；验收后清理：%s %s" % (old, settings_old))
 

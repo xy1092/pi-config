@@ -11,7 +11,7 @@
 # Usage: bash scripts/run-tests.sh [extra node --test flags]
 #
 # Wall time: one file dominates. scripts/pi-upgrade-gates.test.mjs initialises a throwaway Restic
-# repository per case and really backs up, restores and re-lists it (measured ≈250 s for 30 cases),
+# repository per case and really backs up, restores and re-lists it (measured ≈323 s for 39 cases),
 # so wrap this entry point in `timeout 600`, not `timeout 300`: a run cut off by the timeout is a
 # failed run, not a smaller one.
 #
