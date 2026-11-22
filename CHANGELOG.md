@@ -1,5 +1,15 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - 逐包升级 web-access/subagents；Magic Context 验收失败已回滚
+
+- 先完成全部备份：`~/tmp/upgrade-backup-20261122-2044/`（120M，含基线 doctor/identity/numbers 输出、settings/npm lock、三包、vendor manifest/lock、配置）；`python3 scripts/backup-magic-context.py` 生成 `backups/magic-context-daily/context-20261122T124409759661Z.db.gz`，复制进上述目录，解压后的 `quick_check=ok`。
+- **A 保留升级**：`pi install npm:pi-web-access@0.48.0`，实际版本 0.44.0 → 0.48.0；doctor web-search 三项 PASS。`web-search.json` 字节未改，仍是原四项 fallback；生产新包逐文件 SHA256 一致的临时副本通过 `node scripts/pi-web-access-eval.mjs --package-dir /home/xy/tmp/upgrade-backup-20261122-2044/A-production-package`，empty/domain-miss × provider 省略/auto 四场景均 exa→brave、1 条。复制是因为脚本只准 tmp 路径且 Node 不剥离 node_modules 内 TS；依赖来自生产，fetch 全为合成响应。
+- **B 保留升级**：`pi install npm:pi-subagents@0.88.1`，实际版本 0.83.0 → 0.88.1；doctor roles/config PASS。父会话用新进程完成 foreground explorer-fast「只回一行：ok」，未传 model，exit 0，回执 `magpie/auto/deepseek-v4.1-flash:low`；agentOverrides 与备份相同（证据 `B-child-parent.log`）。
+- **C 已回滚**：0.49.12 → 0.49.56 → 0.49.12。按父会话确认，仅 `npm install --prefix /home/xy/.pi/agent/vendor @cortexkit/pi-magic-context@0.49.56`，避免 `pi install` 额外注册第二份 MC；现有 home Dreamer 补丁脚本精确匹配并已重应用。新进程 `timeout 120 pi -p "回答 ok" --no-session` 返回 ok/exit 0/stderr 空，日志加载 v0.49.56、database=v95/supported_fence=v95、迁移 body count=0。但全测发现新版不识别既有 `Context window is full` 溢出错误，故立即恢复备份包及 vendor manifest/lock，停止升级；库仍 v95，无需恢复在线库。
+- 初次全测 133/139，6 例失败：MC 溢出识别 + numbers 连带失败 2 例，web-access 旧测试假设 4 例。保留原溢出语义断言，只把 hash chunk 改为解析已装 entry 的 import；web-search 负例用真正非法的 `no-such-fallback`，诊断版本从实装读取。回滚 C 并修正夹具后，`timeout 300 bash scripts/run-tests.sh` **139/139 PASS、0 fail**；identity verify PASS，doctor **26 PASS / 3 WARN / 0 FAIL**。3 WARN 仍为空 RESIDENT、可选 rtk 未装、可选 mcp.json 缺失。
+- **回滚命令**：A `pi install npm:pi-web-access@0.44.0`；B `pi install npm:pi-subagents@0.83.0`。C 本次实际执行（先移走失败包）：`mv vendor/node_modules/@cortexkit/pi-magic-context /home/xy/tmp/upgrade-backup-20261122-2044/C-rejected-0.49.56`，`cp -a /home/xy/tmp/upgrade-backup-20261122-2044/vendor/node_modules/@cortexkit/pi-magic-context vendor/node_modules/@cortexkit/pi-magic-context`，再分别 `cp -p` 备份的 `vendor/package.json`、`vendor/package-lock.json` 回原路径。未执行原请求的 `pi install npm:@cortexkit/pi-magic-context@0.49.12`，settings 本无 MC 项，不需校正且会造成第二加载路径。
+- 遗留：MC 0.49.56 升级未完成，需保留本机溢出识别行为后另行评估；新 fallback 尚未启用，未做真实公网搜索质量/长会话验收。完整命令与输出见备份目录；未改动或提交 `extensions/herdr-desktop-observer.ts`。
+
 ## 2026-11-22 - 修 /undo 满额时删除被选中快照的缺陷
 
 - 缺陷（6.2sol 评审发现，已复现）：`extensions/pi-safety/index.ts` 的 `snapshot()` 写完 manifest 立刻 `prune()`；`/undo` 先做恢复前保护快照、再复制原文。项目满 50 份时选最旧那条，保护快照触发的 prune 删除 `pick.file`，`copyFileSync` 报 `ENOENT`，恢复失败且被选中的快照丢失。

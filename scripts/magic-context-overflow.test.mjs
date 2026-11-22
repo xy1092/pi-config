@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { detectOverflow } from "../vendor/node_modules/@cortexkit/pi-magic-context/dist/index-53xdqb3d.js";
+import { readFileSync } from "node:fs";
+
+// Resolve the named import used by the installed entry point; bundle hashes change on upgrade.
+const entry = new URL("../vendor/node_modules/@cortexkit/pi-magic-context/dist/index.js", import.meta.url);
+const overflowImports = [...readFileSync(entry, "utf8").matchAll(
+  /import\s*\{([^}]+)\}\s*from\s*["'](\.\/[^"']+)["']/g,
+)].filter((match) => /(?:^|,)\s*detectOverflow\s*(?:,|$)/.test(match[1]));
+assert.equal(overflowImports.length, 1, "Installed entry must import detectOverflow from exactly one chunk");
+const { detectOverflow } = await import(new URL(overflowImports[0][2], entry));
 
 const message = "api basic: Context window is full. Reduce conversation history, system prompt, or tools. (request id: 202610301124087838091348268d9d6xcCGpiTd)";
 

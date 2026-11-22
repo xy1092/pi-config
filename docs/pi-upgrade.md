@@ -159,7 +159,7 @@ agent-lab.slice 的限流就装在包装器里。工具名和 schema 字节数�
 ## 2. npm 插件
 
 **版本策略**：`pinned`，清单在 `settings.json` 的 `packages`，实际安装目录 `~/.pi/agent/npm/node_modules/`。
-当前：pi-web-access 0.44.0、pi-ask-user 0.17.0、pi-atelier 0.16.0、pi-subagents 0.83.0、
+当前：pi-web-access 0.48.0、pi-ask-user 0.17.0、pi-atelier 0.16.0、pi-subagents 0.88.1、
 pi-compact-tools 0.16.6、pi-powerpoint 1.0.0、pi-knowledge 0.15.0 + 4 补丁。
 
 **升级命令**：一次只改一个条目的版本号，然后重启 Pi（`packages` 在进程启动时读取）：

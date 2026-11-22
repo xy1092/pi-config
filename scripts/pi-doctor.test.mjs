@@ -334,11 +334,11 @@ test('an unsupported search fallback kind fails the doctor', (t) => {
   edit(
     path.join(dir, 'web-search.json'),
     '"invalid-response"\n    ]',
-    '"invalid-response",\n      "empty"\n    ]',
+    '"invalid-response",\n      "no-such-fallback"\n    ]',
   );
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'web-search fallbackOn'), 'FAIL');
-  assert.match(result.report.results.find((item) => item.label === 'web-search fallbackOn').detail, /unsupported: empty/);
+  assert.match(result.report.results.find((item) => item.label === 'web-search fallbackOn').detail, /unsupported: no-such-fallback/);
 });
 
 test('an unknown search provider fails on the installed version', (t) => {
@@ -360,7 +360,7 @@ test('a set searchProvider does not bypass routing validation', (t) => {
   const file = path.join(dir, 'web-search.json');
   const config = JSON.parse(fs.readFileSync(file, 'utf8'));
   config.searchProvider = 'exa';
-  config.searchRouting.fallbackOn.push('empty');
+  config.searchRouting.fallbackOn.push('no-such-fallback');
   fs.writeFileSync(file, JSON.stringify(config, null, 2));
   const result = run(['--json', '--agent-dir', dir]);
   const entry = result.report.results.find((item) => item.label === 'web-search fallbackOn');
@@ -707,12 +707,12 @@ test('F5: an illegal fallbackOn without a searchProvider still fails, with no by
   const file = path.join(dir, 'web-search.json');
   const config = JSON.parse(fs.readFileSync(file, 'utf8'));
   delete config.searchProvider;
-  config.searchRouting.fallbackOn.push('domain-miss');
+  config.searchRouting.fallbackOn.push('no-such-fallback');
   fs.writeFileSync(file, JSON.stringify(config, null, 2));
   const result = run(['--json', '--agent-dir', dir]);
   const entry = result.report.results.find((item) => item.label === 'web-search fallbackOn');
   assert.equal(entry.status, 'FAIL');
-  assert.match(entry.detail, /unsupported: domain-miss/);
+  assert.match(entry.detail, /unsupported: no-such-fallback/);
   assert.doesNotMatch(entry.detail, /searchProvider=/, 'no bypass note when no provider is set');
 });
 
@@ -908,7 +908,8 @@ test('C2: providers entries must be non-empty strings, deduped after trim+lowerc
   write();
   const dup = providers();
   assert.equal(dup.entry.status, 'FAIL', '["exa", " ExA "] is a duplicate on 0.44.0');
-  assert.match(dup.entry.detail, /duplicates rejected by pi-web-access 0\.44\.0/);
+  const installedVersion = JSON.parse(fs.readFileSync(path.join(AGENT, 'npm/node_modules/pi-web-access/package.json'), 'utf8')).version;
+  assert.ok(dup.entry.detail.includes(`duplicates rejected by pi-web-access ${installedVersion} `));
   assert.match(dup.entry.detail, /trim\+lowercase/);
   assert.equal(dup.result.status, 1);
 

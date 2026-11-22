@@ -2,7 +2,11 @@
 
 `web-search.json` 由 `pi-web-access` 在 **加载时校验**，写错的值不是"降级"而是直接抛错，
 `web_search`/`fetch_content` 会在该进程里不可用。本文件记录本机已装版本的实际约束，
-改之前先看这里。当前安装：`pi-web-access@0.44.0`（`settings.json` 的 `packages`）。
+改之前先看这里。当前安装：`pi-web-access@0.48.0`（`settings.json` 的 `packages`）。
+2026-11-22 已逐包升级验收：doctor 的 web-search 三项 PASS；从生产安装目录原样复制的源码通过
+`empty`/`domain-miss` × provider 省略/auto 四场景（合成 fetch）。生产 `fallbackOn` 仍保留原四项，
+未启用这两个新条件；配置见下方「当前配置」。以下源码行号与五值限制是 **0.44.0 的历史取证**，
+0.48.0 的合法集合额外包含 `empty`、`domain-miss`，以已装源码和 doctor 为准。
 
 ## searchRouting.fallbackOn 的合法值
 
@@ -102,7 +106,7 @@ rm -rf "$TMP"
 - `fetchRouting.providers`: `["http", "jina"]`，`allowRemoteHostedProviders: true`
 - `ssrf.allowRanges`: `["198.18.0.0/16"]`（本机 fake-IP 段）
 
-本机没有 brave / bocha / gemini / openai 的搜索凭据，也没有启用 0.44.0 之外的任何 fallback 值。
+本机没有 brave / bocha / gemini / openai 的搜索凭据，生产尚未启用新增的 `empty`/`domain-miss`。
 
 ## 改完要重启 Pi
 
@@ -148,9 +152,9 @@ node scripts/pi-doctor.mjs | grep -E "web-search"
 
 doctor 的允许值是从**已装包源码**里读的，升级后不需要改 doctor。
 
-## G6 隔离评估：0.48.0 已验证可行，生产升级待决定（2026-11-22）
+## G6 隔离评估历史：0.48.0 已验证可行（2026-11-22，早于本次生产升级）
 
-`timeout 30 npm view pi-web-access versions --json` 返回版本含 `0.45.0`–`0.48.0`。
+**以下为升级前记录。** `timeout 30 npm view pi-web-access versions --json` 返回版本含 `0.45.0`–`0.48.0`。
 生产仍是 **0.44.0**；它在 `gemini-search.ts:185-201` 拒绝 `empty`/`domain-miss`。
 本轮只在 `~/tmp/g6-web-eval` 安装评估 0.48.0，未改生产包与 web-search.json。
 0.48.0 要求 Node >=22.19.0（本次 Node v24.21.0），使用当前 provider 名与配置的子集可加载。
