@@ -95,17 +95,23 @@ residentMarker=true；Pi exit=0，stderrBytes=0；未请求任何工具调用。
 共享运行模块的合成边界记录：hard=1 时第 1 次 read 放行，第 2 次 read 被阻断，
 outcome=hard-blocked；depth=1/maxDepth=1 时 blocked=true；默认允许 ambient，extensions=[] 禁用。
 这些是实际已装 pi-subagents 纯函数结果，输出 evidence 明确标记 shared-runtime-functions-only。
-**TODO：由父会话执行真实 child 验收后回填，当前未运行。** 本实现代理获准运行上述单 Pi 探针，
-但父会话明确禁止它创建真实 subagent child。前后台 budget、限深与扩展继承仍需以下运行证据：
+**父会话已执行真实 child 验收（2026-11-22），剩余项仍在下方 TODO。**
 
-1. 在新的 `~/tmp` 隔离 HOME/agent-dir 中配置本地假模型端点，建立仅可 read 的合成角色，
-   toolBudget={soft:1,hard:1,block:[read]}、maxSubagentDepth=1，不加载生产 MC/审批。
-2. 分别以 async=false/true 运行同一角色，让假模型请求两次只读合成文件；只保留 toolCount、
-   toolBudgetBlocked 与最终状态，第二次应被阻断。后台须等待真实完成后核对，不能只看 queued。
-3. 合成 child 再请求一层委派，核对 depth/maxDepth 的拒绝；不能把静态角色配置当运行结果。
-4. 用只注册合成工具/标记的扩展比较前后台实际继承，再以 extensions=[] 复验；
-   前台与后台的 ambient 行为可能不同，分别记录，不照抄其他部署的工具名单。
-5. 日志只汇总数字、工具名与布尔值，原始 prompt/工具结果不输出。停止残留 runner 后清理隔离目录。
+用临时角色 `agents/probe-budget.md`（`toolBudget: {"soft":1,"hard":1,"block":["read"]}`，只读工具面，
+模型 `magpie/auto/deepseek-v4.1-flash`）跑同一任务“读两个文件的前 5 行”，两次运行结果一致：
+
+- 前台（`subagent` 单 child，run 87348db6）：`status=completed exit=0`，`model=magpie/auto/deepseek-v4.1-flash:off`，
+  `usage input=1653 output=888`；child 自述第一次 read 成功、第二次被 `soft limit 1 / hard 1` 阻断，
+  并明确说明不是文件缺失或权限问题。
+- 后台（async，run 2d8a9db2）：5.5 秒完成，同一结论，仍在预算处被阻断。
+- 完成回执带 `acceptance: status=attested` 与 `commands=2(pass=1 notRun=1)`，与实际一次成功一次未执行相符。
+
+**TODO（仍需隔离 HOME 才能覆盖）：**
+1. 隔离 HOME/agent-dir + 本地假模型端点下的 `maxSubagentDepth` 拒绝（合成 child 再请求一层委派）。
+2. 用只注册合成工具/标记的扩展比较前后台实际继承，再以 `extensions=[]` 复验（前后台 ambient 行为可能不同）。
+3. 知识库短读/锁竞争/缺 QML/完整恢复，以及宿主 Node 版本的崩溃区间是否命中本机。
+
+日志只汇总数字、工具名与布尔值，原始 prompt、工具结果与记忆正文不输出；探针角色用完即删。
 
 本次未证明真实 child 执行、知识库短读/锁竞争/原生 QML/完整恢复或生产生命周期。
 宿主是 Nix Pi 1.5.2，外部编译用 shell Node v24.21.0；未据此直接判定原生依赖退出风险已消除。
