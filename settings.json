@@ -35,8 +35,8 @@
   },
   "subagents": {
     "agentOverrides": {
-      "explorer-fast": { "model": "deepseek/deepseek-v4-flash" },
-      "analyst-deep": { "model": "deepseek/deepseek-v4-pro" },
+      "explorer-fast": { "model": "magpie/auto/deepseek-v4.1-flash" },
+      "analyst-deep": { "model": "magpie/auto/deepseek-v4-pro" },
       "implementer": { "model": "magpie/auto/deepseek-v4.1-flash" },
       "planner": { "model": "magpie/auto/gpt-6.1-sol" },
       "reviewer": { "model": "magpie/auto/gpt-6.1-sol" }
