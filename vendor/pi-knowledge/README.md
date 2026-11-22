@@ -38,7 +38,8 @@ node scripts/pi-doctor.mjs
 
 ## npm lock 的限制与本机验证（2026-11-22）
 
-隔离执行 `npm install --package-lock-only --ignore-scripts --install-links /home/xy/tmp/pi-knowledge-probe`
+（历史记录，`~/tmp/pi-knowledge-probe` 已删除；需要在隔离目录重建同名工作树后再复现）
+隔离执行 `npm install --package-lock-only --ignore-scripts --install-links <重建的工作树>`
 后，npm 生成的记录是 `resolved=file:../pi-knowledge-probe`、`optionalDependencies.tree-sitter-qmljs=0.3.1`、
 `dependencies.tree-sitter-qmljs` 不存在，证明正确本地元数据能由 npm 自己锁定。
 但该来源是临时目录，不能写进受管配置，也不能把 file: lock 伪造成 registry 包。

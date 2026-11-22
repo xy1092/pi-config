@@ -1,5 +1,11 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - 修掉两个坏路由预设，清理临时目录
+
+- `extensions/model-switch.ts`：`/use-fast`（原 `deepseek/deepseek-v4-flash`，直连 402）→ `magpie/auto/deepseek-v4.1-flash` low；`/use-deep`（原 `deepseek/deepseek-v4-pro`，同样 402）→ `magpie/auto/deepseek-v4-pro` high；`/use-balanced` 改为 flash high，与 fast 的 low 区分开。
+- 验证：`pi --provider magpie --model auto/deepseek-v4-pro --print` 返回 ok，退出 0；doctor 26 PASS / 3 WARN / 0 FAIL。
+- 清理：删除 `~/tmp/akis-deploy`（1.9G，akis-pi 两轮验证的隔离产物）与 `~/tmp/pi-knowledge-probe`（633M，补丁源已固化到 `vendor/pi-knowledge/`）；文档里对 probe 的两处引用改为 `$BUILD`/重建说明。`pi-knowledge-identity --verify` 仍 PASS（90 文件）。
+- 保留：`~/tmp/upgrade-backup-20261122-2044`（120M，两个已升级包的回滚材料）。
 ## 2026-11-22 - 包升级（pi-web-access 0.48.0 / pi-subagents 0.88.1）与搜索空结果回退
 
 - `pi-web-access` 0.44.0 → **0.48.0**：doctor web-search 三项 PASS；对生产包副本做 SHA256 全文件核对后跑四场景（`empty`/`domain-miss` × provider 省略/auto），均 exa→brave 命中。
@@ -228,8 +234,5 @@
 - C6：安装 `0.49.12` 对 `>=9007199254740992.0.0`、安装 `9007199254740991.0.0` 对 `^9007199254740991.0.0`，修前 fallback PASS/0、已装 semver FAIL/1；修后两路均 FAIL/1。fallback 同时检查下界和 caret/tilde 生成上界的安全整数范围；矩阵含 major/minor/patch 溢出与合法边界控制。
 - `TMPDIR=$HOME/tmp timeout 180 node scripts/pi-doc-numbers.mjs`：测试 145/145，分项 62/4/8/4/3/19/28/17，discovery 8/8；doctor default/core/memory/magpie 分别 24/4/0、19/3/0、4/1/0、1/0/0，全部退出 0；独立 pgrep 为 0。文档闸门修复与负例随下一提交。
 
-## 2026-11-21 - 第九轮复审代码项：C4 畸形百分号转义、C6 版本语法、验收入口拒绝藏用例的过滤参数、Node 发现规则的扩展名与 `test-*`
 
-- 基线（复审原文第一项）：本轮起点是 `78370fc`（`git rev-parse HEAD`），复审原文标称的 `b074f5e` 是它之前 **6 个提交**（`git log --oneline b074f5e..78370fc | wc -l` = 6）。那条“基线条目里把 `98/98` 算作 `b074f5e` 的脚本实跑结果”已在上一轮条目里改正（`run-tests.sh` 由 `ee06df5` 引入，那个提交不存在这个文件）。本轮所有数字都在 `78370fc` + 本提交上重跑。
-
-[Showing lines 1-225 of 236 (50.0KB limit). Use offset=226 to continue.]
+[Showing lines 1-230 of 235 (50.0KB limit). Use offset=231 to continue.]

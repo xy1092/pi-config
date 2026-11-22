@@ -132,7 +132,8 @@ cat -n "$HOME/tmp/kb-probe-src/anchor.md"
 
 ```bash
 set -euo pipefail
-cd "$HOME/tmp/pi-knowledge-probe"
+# BUILD 是上面「在 ~/tmp 隔离构建」一节建立的工作树；该目录是临时的，用完即弃。
+cd "$BUILD"
 npm run bench 2>&1 | tee "$HOME/tmp/pi-knowledge-bench-$(date +%Y%m%d).log"
 grep -E 'search|hz|p75|p99' "$HOME/tmp/pi-knowledge-bench-$(date +%Y%m%d).log"
 ```
