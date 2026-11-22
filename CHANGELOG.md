@@ -1,5 +1,10 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - G6：搜索空结果回退仅做隔离评估
+
+- npm 发布版本确认至 0.48.0；隔离安装后，真实路由模块在 empty/domain-miss × provider省略/auto 四场景均 exa→brave，返回 1 条。
+- 新增无公网 fetch 夹具及升级/回滚说明；生产维持 0.44.0，当前仍通过人工显式切换 provider 处理空结果。
+
 ## 2026-11-22 - G2：知识库补丁来源与构建身份纳入 Git
 
 - `vendor/pi-knowledge/` 固定 v0.15.0 upstream commit、归档四补丁、记录现装 dist/src 的 90 文件 SHA-256；从基线重建全等。

@@ -147,3 +147,52 @@ node scripts/pi-doctor.mjs | grep -E "web-search"
 根值必须是对象。doctor 已用严格解析，尾逗号/数组根都是 FAIL。
 
 doctor 的允许值是从**已装包源码**里读的，升级后不需要改 doctor。
+
+## G6 隔离评估：0.48.0 已验证可行，生产升级待决定（2026-11-22）
+
+`timeout 30 npm view pi-web-access versions --json` 返回版本含 `0.45.0`–`0.48.0`。
+生产仍是 **0.44.0**；它在 `gemini-search.ts:185-201` 拒绝 `empty`/`domain-miss`。
+本轮只在 `~/tmp/g6-web-eval` 安装评估 0.48.0，未改生产包与 web-search.json。
+0.48.0 要求 Node >=22.19.0（本次 Node v24.21.0），使用当前 provider 名与配置的子集可加载。
+
+可重跑夹具（提取 npm 发布源码，依赖使用隔离安装；Node 不在 node_modules 内剥离 TS）：
+
+```bash
+set -euo pipefail
+EVAL="$HOME/tmp/pi-web-access-0.48.0"
+mkdir -p "$EVAL"
+cd "$EVAL"
+timeout 60 npm pack pi-web-access@0.48.0 --ignore-scripts --silent
+tar xf pi-web-access-0.48.0.tgz
+timeout 120 npm install --prefix install --ignore-scripts --omit=optional --no-audit --no-fund pi-web-access@0.48.0
+test -e package/node_modules || ln -s "$EVAL/install/node_modules" package/node_modules
+cd "$HOME/.pi/agent"
+timeout 30 node scripts/pi-web-access-eval.mjs --package-dir "$EVAL/package"
+```
+
+夹具加载发布包的真实 `gemini-search.ts` 与各 provider 模块，fetch 全部拦截为合成响应；
+不修改路由逻辑、不发送公网查询、不读取真实凭据或 Cookie。
+本机记录（命令为 `--package-dir /home/xy/tmp/g6-web-eval/package`）：
+
+| 场景 | provider 参数 | 实际顺序 | 结果 |
+|---|---|---|---|
+| empty | 省略 | exa → brave | brave，1 条 |
+| empty | auto | exa → brave | brave，1 条 |
+| domain-miss | 省略 | exa → brave | brave，1 条 |
+| domain-miss | auto | exa → brave | brave，1 条 |
+
+输出首行 `PASS 0.48.0 accepts empty/domain-miss`，四行均 `resultProvider=brave, results=1`。
+升级方案（尚未执行）：保存 0.44.0 包目录与 web-search.json →
+`pi install npm:pi-web-access@0.48.0` → 在现有 fallbackOn 追加 `empty`、`domain-miss`，
+保持 exa→anysearch→duckduckgo、不增加 searchProvider/provider 固定值 → 新起 Pi → doctor →
+在本机 fake-IP 网段下做真实查询验收（工具加载、空结果、域名过滤、HTTP/Jina 正文抓取）。
+本夹具使用 exa→brave 是为了确定合成结果，不是建议更换生产渠道。
+
+回滚：`pi install npm:pi-web-access@0.44.0`，同时恢复原 web-search.json（去掉两个新 fallbackOn），
+新起 Pi，再跑 doctor。若包重装失败，用此前保存的整包目录恢复，核对版本及 dist 加载。
+仅回退包而保留新条件会让 0.44.0 配置加载失败。
+
+目前替代办法：遇到空结果或指定域名没有命中，显式再调用 `web_search`，将 provider 换为
+`anysearch` 或 `duckduckgo`；记录渠道和查询，不把人工重试称为自动回退。
+公网召回质量、当前代理网段、dist 在 Pi 内加载与生产全链路兼容性未通过本夹具证明，
+所以状态是“已验证可行 + 未升级”，生产升级仍待决定。
