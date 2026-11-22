@@ -51,7 +51,7 @@ bash scripts/run-tests.sh       # 判据：每个测试文件全绿、退出码 
 
 | 测试文件 | 用例数 | 覆盖 |
 |---|---|---|
-| `scripts/pi-doctor.test.mjs` | 69 | doctor 全部检查项的正例与逐项变异负例（含补丁身份、agentOverrides 模型解析、审批 mode 与文档一致性） |
+| `scripts/pi-doctor.test.mjs` | 71 | doctor 全部检查项的正例与逐项变异负例（含补丁身份、运行探针隐私/默认关闭、agentOverrides 与审批 mode） |
 | `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析与真 Pi 加载 |
 | `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗、预算、截断与 IO |
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home 与配置副本解析 |
@@ -61,6 +61,54 @@ bash scripts/run-tests.sh       # 判据：每个测试文件全绿、退出码 
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本自身（TAP 汇总、Node 发现规则、配置解析） |
 
 单独重跑某一个文件只需要点名它，例如 `node --test scripts/pi-doctor.test.mjs`。
+
+## 日常运行验收（opt-in，2026-11-22 本机记录）
+
+```bash
+set -euo pipefail
+cd "$HOME/.pi/agent"
+# 默认只显示说明，无文件/进程/模型请求。
+node scripts/pi-runtime-probe.mjs
+# 显式启用；也可加 --agent-dir "$HOME/tmp/尚不存在的目录名"。
+timeout 60 node scripts/pi-runtime-probe.mjs --yes
+```
+
+探针创建并清理 `~/tmp/pi-runtime-probe-*`，独立 HOME、XDG、agent-dir 与知识库目录，
+用本机回环假模型端点返回固定文本；不调用云模型。对生产配置、包源码和扩展只有读取。
+它复制 defaultTools/codemode 设置，显式加载 CodeMode wrapper、resident、候选路由及
+ask-user/subagents/web-access/knowledge，排除 MC、审批、安全快照与桌面扩展；不加载项目上下文，
+不读 auth.json、真实 RESIDENT 或生产 system prompt，不写生产 MC 存储与审批日志。
+这验证的是所列扩展在隔离启动后的请求面，不能代表当前老会话或被排除扩展的完整工具面。
+
+只输出每个请求的工具名、各 schema 与请求字节数、resident 合成标记布尔值和进程统计。
+原始请求仅在内存短暂解析，stdout/stderr 原文均不落盘、不打印；参数错误也不回显路径/内容。
+预期 `ok:true`、Pi exit 0、至少一个请求、codemode 存在、每个请求 residentMarker=true。
+不要求固定工具名单；升级后将统计与本机上一份记录对比，确认变化来源。
+
+本机本轮运行：Pi 1.5.2；requestBytes=14220，toolBytes=10396；
+工具名为 codemode、ask_user、subagent、contact_supervisor、subagent_supervisor；
+residentMarker=true；Pi exit=0，stderrBytes=0；未请求任何工具调用。
+各工具 schema bytes 依次为 1841 / 4241 / 3400 / 454 / 454。
+这些是当前隔离实测，后续版本不应把这些数字当断言。
+
+共享运行模块的合成边界记录：hard=1 时第 1 次 read 放行，第 2 次 read 被阻断，
+outcome=hard-blocked；depth=1/maxDepth=1 时 blocked=true；默认允许 ambient，extensions=[] 禁用。
+这些是实际已装 pi-subagents 纯函数结果，输出 evidence 明确标记 shared-runtime-functions-only。
+**TODO：由父会话执行真实 child 验收后回填，当前未运行。** 本实现代理获准运行上述单 Pi 探针，
+但父会话明确禁止它创建真实 subagent child。前后台 budget、限深与扩展继承仍需以下运行证据：
+
+1. 在新的 `~/tmp` 隔离 HOME/agent-dir 中配置本地假模型端点，建立仅可 read 的合成角色，
+   toolBudget={soft:1,hard:1,block:[read]}、maxSubagentDepth=1，不加载生产 MC/审批。
+2. 分别以 async=false/true 运行同一角色，让假模型请求两次只读合成文件；只保留 toolCount、
+   toolBudgetBlocked 与最终状态，第二次应被阻断。后台须等待真实完成后核对，不能只看 queued。
+3. 合成 child 再请求一层委派，核对 depth/maxDepth 的拒绝；不能把静态角色配置当运行结果。
+4. 用只注册合成工具/标记的扩展比较前后台实际继承，再以 extensions=[] 复验；
+   前台与后台的 ambient 行为可能不同，分别记录，不照抄其他部署的工具名单。
+5. 日志只汇总数字、工具名与布尔值，原始 prompt/工具结果不输出。停止残留 runner 后清理隔离目录。
+
+本次未证明真实 child 执行、知识库短读/锁竞争/原生 QML/完整恢复或生产生命周期。
+宿主是 Nix Pi 1.5.2，外部编译用 shell Node v24.21.0；未据此直接判定原生依赖退出风险已消除。
+
 
 ## 1. Pi 本体
 
@@ -95,9 +143,8 @@ cd "$HOME/.pi/agent" && node scripts/pi-doctor.mjs
 判据：`pi --version` 是你要的那一版；`command -v pi` 是 `~/.local/bin/pi`，它指向本仓库的
 `scripts/pi` 包装器，包装器再 exec `/run/current-system/sw/bin/pi`（`readlink -f /run/current-system/sw/bin/pi`
 才应指向 `/nix/store/...`）；doctor 无 FAIL。这是本机的预期形态，不要为了看到 `/nix/store` 而绕开包装器：
-agent-lab.slice 的限流就装在包装器里。顶层工具数不应突变（本机 codemode 模式下是少数几个：
-`codemode`、`ask_user`、`subagent`、`contact_supervisor`、`subagent_supervisor`、`bg_wait`）；突然出现几十个
-说明 `codemode.mode` 解析有变，先查该版本 CHANGELOG，不要改配置凑数。
+agent-lab.slice 的限流就装在包装器里。工具名和 schema 字节数按下文「日常运行验收」的隔离请求
+实测，不维护跨版本固定工具名单；若 only 模式下工具声明突然膨胀，先查版本与配置解析。
 
 **回滚方案**：切 Nix 代际（见下文「NixOS 代际回滚」），或让 flake 回到上一个 revision 再 `switch`。
 之后用 `pi --version`、`readlink -f /run/current-system/sw/bin/pi`、`node scripts/pi-doctor.mjs` 复核。
@@ -175,7 +222,9 @@ node scripts/pi-doctor.mjs | grep -E 'magic context|vendor packages'
 ## 4. pi-knowledge 补丁
 
 **版本策略**：`pinned`，当前生产 **0.15.0 + 4 个补丁**（`settings.json` 的 `packages` 写
-`npm:pi-knowledge@0.15.0`，已装包上盖的是补丁产物）。补丁来源、隔离构建、验收判据与两步手工回滚写在
+`npm:pi-knowledge@0.15.0`，已装包上盖的是补丁产物）。受管基线、四补丁与 90 文件身份在
+`vendor/pi-knowledge/`；恢复脚本先核对身份再覆盖，doctor 会 FAIL 检出重装后裸包。
+来源方案与 npm lock 的 QML optional 限制、隔离构建及两步回滚见
 [pi-knowledge-validation.md](pi-knowledge-validation.md)。本节只列升级顺序上的位置：
 它排在第 3 项之后：知识库与 Magic Context 共用同一份 `settings.json` 与同一批语料，MC 换版要先定下来。
 

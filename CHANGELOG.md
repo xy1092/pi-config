@@ -1,5 +1,11 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - G5：默认关闭的隔离请求探针
+
+- `pi-runtime-probe.mjs --yes` 只向本机合成端点请求，输出工具名/schema 字节与 resident 标记，独立 HOME/agent-dir，不加载生产 MC/审批。
+- 本机单请求实测 14220 B、5 工具 schema 共 10396 B、resident=true、exit0；隐私与默认无执行有测试。
+- 预算/限深/扩展只记录已装共享模块合成边界；真实前后台 child 按父会话决定保留 TODO，未冒充运行通过。
+
 ## 2026-11-22 - G6：搜索空结果回退仅做隔离评估
 
 - npm 发布版本确认至 0.48.0；隔离安装后，真实路由模块在 empty/domain-miss × provider省略/auto 四场景均 exa→brave，返回 1 条。

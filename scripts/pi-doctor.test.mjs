@@ -47,6 +47,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { verifyIdentity } from './pi-knowledge-identity.mjs';
+import { summarizeRequest, observeContracts } from './pi-runtime-probe.mjs';
 
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOCTOR = path.join(AGENT, 'scripts', 'pi-doctor.mjs');
@@ -144,6 +145,37 @@ test('knowledge identity detects a bare upstream package and a changed artifact'
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
   assert.equal(verifyIdentity(AGENT, dir).kind, 'upstream-unpatched');
   assert.equal(verifyIdentity(AGENT, path.join(dir, 'missing')).ok, false);
+});
+
+test('runtime probe emits only request statistics and requires explicit opt-in', () => {
+  const secret = 'synthetic-private-prompt-and-key';
+  const row = { messages: [{ role: 'system', content: secret + ' PI_RUNTIME_SYNTHETIC_RESIDENT_7319' }],
+    tools: [{ type: 'function', function: { name: 'synthetic_tool', description: secret,
+      parameters: { type: 'object' } } }], api_key: secret };
+  const summary = summarizeRequest(row, 1024);
+  assert.equal(summary.residentMarker, true);
+  assert.equal(summary.requestBytes, 1024);
+  assert.equal(summary.tools[0].name, 'synthetic_tool');
+  assert.ok(summary.toolBytes > 0);
+  assert.ok(!JSON.stringify(summary).includes(secret));
+  const result = spawnSync(process.execPath, [path.join(AGENT, 'scripts/pi-runtime-probe.mjs')], {
+    encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /Default: no process, no files, no model request/);
+  assert.doesNotMatch(result.stdout, /"requests"/);
+});
+
+test('runtime probe checks shared budget/depth/extension boundaries and labels child evidence pending', async () => {
+  const result = await observeContracts(path.join(os.homedir(), 'tmp'));
+  assert.equal(result.budget.atHardAllowed, true);
+  assert.equal(result.budget.overHardBlocked, true);
+  assert.equal(result.budget.outcome, 'hard-blocked');
+  assert.equal(result.depth.blocked, true);
+  assert.equal(result.extensionPlan.defaultAmbientAllowed, true);
+  assert.equal(result.extensionPlan.explicitEmptyDisablesAmbient, true);
+  assert.match(result.foreground, /TODO/);
+  assert.match(result.background, /TODO/);
 });
 
 test('--json reports a parseable result with consistent counts', () => {
