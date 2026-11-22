@@ -1,0 +1,517 @@
+From 6529e3d61cbc4ef57315c8301dec33a4eedf7f6c Mon Sep 17 00:00:00 2001
+From: AkiyamaRin <akir1n@outlook.com>
+Date: Mon, 16 Nov 2026 12:58:43 +0800
+Subject: [PATCH 1/4] perf: cut search and update tail latency
+
+Search
+- diversifyRankedChunks now maintains a running redundancy maximum instead of
+  recomputing similarity against every already-selected candidate on each step:
+  O(n^3) -> O(n^2) similarity evaluations (42.5M -> 201k at n=634), identical
+  output because only Math.max accumulation order is exploited.
+- Bound the diversity window to 256 candidates after ranking/filtering; the tail
+  keeps its score order and stays in the result set, so total_count/has_more are
+  unchanged.
+- Resolve the query embedding once per request and thread it through KB iteration
+  and auto-mode retries instead of re-embedding per KB (5 KBs = 5 embeddings).
+- searchVectorFile reports vector/chunk counts; a sidecar whose length no longer
+  matches the KB's chunks is skipped with a warning instead of being paired
+  positionally (which silently attaches vectors to the wrong chunks).
+- Index chunks by (kb_id, file_path, start_line); adaptive context expansion was
+  scanning every row of the KB per result.
+
+Update
+- Skip embedding-input measurement for chunks whose content_hash is already
+  stored and whose embedding-input policy is current. Measurement is a per-chunk
+  worker round trip (~5-10ms, no batching win) and was running before the reuse
+  check, so an unchanged 6k-chunk KB spent ~60s measuring nothing.
+- When nothing changed and every stored vector is still readable, skip the vector
+  sidecar rewrite and the symbol rebuild. Readability is verified by reading, so
+  the missing-vector repair path still works.
+- Claim the KB with a conditional UPDATE and a cross-process lock file; a second
+  writer now fails with a clear message instead of interleaving.
+
+v0.15.0 adaptation: retain upstream cooperative O(n^2) diversity and structured compatibility/miss diagnostics. Extend its query memo across auto retries. Count only the enabled 256-candidate diversity head in diagnostics; off retains the full pass-through count. The original ~60s measurement timing above is historical, not a v0.15.0 result: upstream already avoids measurement for short ASCII. Chinese unchanged-input coverage and real worker measurements are recorded in the external rebase report. Patch 3 retains symbol/metadata refresh on no-op updates.
+---
+ src/engine.ts          | 159 +++++++++++++++++++++++++++++++++++------
+ src/search/vector.ts   |  16 ++++-
+ src/storage/kb-lock.ts |  84 ++++++++++++++++++++++
+ src/storage/sqlite.ts  |  20 ++++++
+ 4 files changed, 254 insertions(+), 25 deletions(-)
+ create mode 100644 src/storage/kb-lock.ts
+
+diff --git a/src/engine.ts b/src/engine.ts
+index f4c55b2..4096151 100644
+--- a/src/engine.ts
++++ b/src/engine.ts
+@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
+ import type Database from "better-sqlite3";
+ import { type DiagnosticResult, diagnoseKB } from "./diagnostics/health.ts";
+ import type { EmbeddingCompatibility, EmbeddingConfig } from "./embedding/provider.ts";
++import { acquireKnowledgeLock } from "./storage/kb-lock.ts";
+ import {
+ 	describeEmbeddingCompatibility,
+ 	describeEmbeddingDecoration,
+@@ -58,7 +59,7 @@ import {
+ 	type SearchTuningSummary,
+ 	summarizeSearchTuning,
+ } from "./search/tuning.ts";
+-import { searchVectorFile } from "./search/vector.ts";
++import { searchVectorFile, type VectorFileSearchResult } from "./search/vector.ts";
+ import {
+ 	type Chunk,
+ 	type ChunkInsert,
+@@ -89,6 +90,7 @@ import {
+ 	updateKBCounts,
+ 	updateKBEmbeddingMetadata,
+ 	updateKBSourceOptions,
++	claimKBForIndexing,
+ 	updateKBStatus,
+ } from "./storage/sqlite.ts";
+ 
+@@ -720,6 +722,24 @@ function tokenizeForSimilarity(text: string): Set<string> {
+ 	return tokenizeForSearch(text);
+ }
+ 
++const DIVERSITY_WINDOW = 256;
++
++// Bound quadratic diversity work while retaining every candidate for pagination.
++async function diversifyWithWindow(
++	candidates: RankedChunk[],
++	diversity: SearchOptions["diversity"],
++	vectorsByChunkId: Map<string, Float32Array>,
++	signal?: AbortSignal,
++): Promise<RankedChunk[]> {
++	const head = diversity === "off" ? candidates : candidates.slice(0, DIVERSITY_WINDOW);
++	const diversified = interleaveByFile(
++		await diversifyRankedChunks(head, diversity, vectorsByChunkId, signal),
++		diversity,
++		signal,
++	);
++	return diversity === "off" ? diversified : [...diversified, ...candidates.slice(DIVERSITY_WINDOW)];
++}
++
+ function buildQuerySnippet(content: string, query: string, maxLength = 240): string {
+ 	const terms = [...tokenizeForSimilarity(query)].sort((a, b) => b.length - a.length);
+ 	const lower = content.toLowerCase();
+@@ -1483,10 +1503,19 @@ export class KnowledgeEngine {
+ 	): Promise<{ added: number; removed: number; unchanged: number }> {
+ 		if (!this.db) throw new Error("Engine not initialized");
+ 		throwIfAborted(signal);
++		const lock = acquireKnowledgeLock(this.knowledgeDir, kb.id, `update:${kb.name}`);
++		if (!lock) {
++			throw new Error(
++				`Knowledge base "${kb.name}" is being updated by another process; retry after that run finishes`,
++			);
++		}
++		if (!claimKBForIndexing(this.db, kb.id)) {
++			lock.release();
++			throw new Error(`Knowledge base "${kb.name}" is already being indexed; retry after that run finishes`);
++		}
+ 		const scanOptions = toScanOptions(parseAddOptions(kb.source_options));
+ 		const embeddingConfig = resolveEmbeddingConfig();
+ 		const embeddingBatchSize = resolveIndexEmbedBatchSize();
+-		updateKBStatus(this.db, kb.id, "indexing");
+ 		startIndexingJob(this.db, kb.id, "update", `Starting update for "${kb.name}"`);
+ 		const embeddingModel = embeddingConfigLabel(embeddingConfig);
+ 		const compatibility = inspectEmbeddingCompatibility(
+@@ -1603,8 +1632,33 @@ export class KnowledgeEngine {
+ 				onProgress?.(storedMessage);
+ 			};
+ 
++			// A chunk that finalization leaves unsplit keeps its raw content_hash, so a stored
++			// row carrying that hash proves the chunk already passed embedding-input
++			// measurement under this KB's policy. Only genuinely new chunks need measuring;
++			// finalization is skipped entirely for the rest.
++			const measurementReuseAllowed =
++				storedSourcePolicyVersion(kb.source_options, "embedding_input_policy") ===
++				CURRENT_EMBEDDING_INPUT_POLICY;
++
+ 			const processChunks = async (chunks: Awaited<ReturnType<typeof chunkFile>>): Promise<void> => {
+-				const finalizedChunks = await finalizeChunksForEmbedding(chunks, embeddingConfig, signal);
++				const freshChunks: Awaited<ReturnType<typeof chunkFile>> = [];
++				for (const chunk of chunks) {
++					const existing = measurementReuseAllowed ? reusableHashes.get(chunk.content_hash) : undefined;
++					if (existing && existing.length > 0) {
++						const retained = existing.shift();
++						if (retained) {
++							const indexes = oldVectorIndexByHash.get(chunk.content_hash) ?? [];
++							indexes.push(retained.vectorIndex);
++							oldVectorIndexByHash.set(chunk.content_hash, indexes);
++						}
++						scannedChunks++;
++						unchanged++;
++						continue;
++					}
++					freshChunks.push(chunk);
++				}
++				if (freshChunks.length === 0) return;
++				const finalizedChunks = await finalizeChunksForEmbedding(freshChunks, embeddingConfig, signal);
+ 				for (const chunk of finalizedChunks) {
+ 					scannedChunks++;
+ 					const existing = reusableHashes.get(chunk.content_hash);
+@@ -1714,6 +1768,46 @@ export class KnowledgeEngine {
+ 			});
+ 			onProgress?.(changesMessage);
+ 
++			const storedVectorsAreComplete = (): boolean => {
++				if (!canReuseExistingVectors) return false;
++				const reader = openVectorReader(vectorPath);
++				if (!reader) return false;
++				try {
++					// Reading is far cheaper than rewriting the sidecar; it keeps the
++					// "a chunk never loses its vector" repair guarantee while skipping the
++					// rewrite. A truncated or partially written file is caught here.
++					for (let index = 0; index < reader.count; index++) {
++						if (!reader.read(index)) return false;
++					}
++					return true;
++				} finally {
++					reader.close();
++				}
++			};
++
++			if (addedCount === 0 && idsToRemove.length === 0 && storedVectorsAreComplete()) {
++				// Nothing changed and the stored vectors are all readable, so the vector file
++				// and the symbol rows are already correct. Rewriting 43k vectors and re-inserting
++				// every symbol row would cost seconds for no benefit.
++				if (addedVectorPath) rmSync(addedVectorPath, { force: true });
++				addedVectorPath = undefined;
++				updateKBSourceOptions(this.db, kb.id, serializeAddOptions(parseAddOptions(kb.source_options)));
++				updateKBStatus(this.db, kb.id, "ready");
++				const readyMessage = `Ready: no changes (=${unchanged} unchanged)`;
++				updateIndexingJob(this.db, kb.id, {
++					phase: "ready",
++					message: readyMessage,
++					processed_files: scannedFiles,
++					processed_chunks: kb.chunk_count,
++					added_chunks: 0,
++					removed_chunks: 0,
++					unchanged_chunks: unchanged,
++				});
++				finishIndexingJob(this.db, kb.id, "succeeded", readyMessage);
++				onProgress?.(readyMessage);
++				return { added: 0, removed: 0, unchanged };
++			}
++
+ 			replacementVectorPath = tempVectorPath(vectorPath);
+ 			const vectorWriter = openVectorWriter(replacementVectorPath);
+ 			const oldVectorReader = openVectorReader(vectorPath);
+@@ -1829,10 +1923,23 @@ export class KnowledgeEngine {
+ 				e instanceof Error ? e.message : String(e),
+ 			);
+ 			throw e;
++		} finally {
++			lock.release();
+ 		}
+ 	}
+ 
+ 	async search(query: string, options: SearchOptions = {}, signal?: AbortSignal): Promise<SearchResponse> {
++		// One request can visit every KB, and `auto` may retry a whole search. The query
++		// vector does not depend on the KB, so resolve it at most once per request.
++		return this.searchWithMemo(query, options, signal, {});
++	}
++
++	private async searchWithMemo(
++		query: string,
++		options: SearchOptions,
++		signal: AbortSignal | undefined,
++		embeddingMemo: { resolved?: { vector: Float32Array; config: EmbeddingConfig } },
++	): Promise<SearchResponse> {
+ 		if (!this.db) throw new Error("Engine not initialized");
+ 		throwIfAborted(signal);
+ 		const requestedMode: SearchMode = options.mode ?? "hybrid";
+@@ -1848,7 +1955,7 @@ export class KnowledgeEngine {
+ 				if (tried.includes(mode)) continue;
+ 				tried.push(mode);
+ 				throwIfAborted(signal);
+-				const response = await this.search(query, { ...options, mode }, signal);
++				const response = await this.searchWithMemo(query, { ...options, mode }, signal, embeddingMemo);
+ 				attemptSummaries.push(searchAttemptSummary(mode, response));
+ 				if (response.warnings) warnings.push(...response.warnings);
+ 				if (
+@@ -1975,9 +2082,26 @@ export class KnowledgeEngine {
+ 
+ 		const allResults: { chunkId: string; score: number }[] = [];
+ 		const vectorsByChunkId = new Map<string, Float32Array>();
+-		let queryEmbedding: { vector: Float32Array; config: EmbeddingConfig } | undefined;
+ 		const embeddingIncompatibleKbIds = new Set<string>();
+ 
++		// A vector sidecar whose length differs from the KB's chunk count can no longer be
++		// paired positionally; using it would attach vectors to the wrong chunks and
++		// return confidently wrong results. Skip that KB's vector half and say so.
++		const warnVectorMismatch = (kb: KnowledgeBase, found: VectorFileSearchResult): boolean => {
++			if (found.chunkCount === found.vectorCount) return true;
++			warnings.push(
++				`"${kb.name}" has ${found.chunkCount} chunks but ${found.vectorCount} stored vectors; vector search skipped for this KB. Run knowledge_update to rebuild it.`,
++			);
++			return false;
++		};
++
++		// Resolved lazily: `fast` never needs it, and a KB skipped before the vector
++		// stage must not trigger an embedding either.
++		const resolveQueryEmbedding = async (): Promise<{ vector: Float32Array; config: EmbeddingConfig }> => {
++			if (!embeddingMemo.resolved) embeddingMemo.resolved = await embedQueryWithConfig(query, signal);
++			return embeddingMemo.resolved;
++		};
++
+ 		for (const kb of kbs) {
+ 			throwIfAborted(signal);
+ 			if (kb.chunk_count === 0) continue;
+@@ -1993,8 +2117,7 @@ export class KnowledgeEngine {
+ 					),
+ 				);
+ 			} else if (retrievalMode === "semantic") {
+-				queryEmbedding ??= await embedQueryWithConfig(query, signal);
+-				const { vector: queryVec, config: queryEmbeddingConfig } = queryEmbedding;
++				const { vector: queryVec, config: queryEmbeddingConfig } = await resolveQueryEmbedding();
+ 				throwIfAborted(signal);
+ 				const compatibility = inspectEmbeddingCompatibility(
+ 					kb.embedding_signature,
+@@ -2014,6 +2137,7 @@ export class KnowledgeEngine {
+ 					retrievalLimitPerKb,
+ 					signal,
+ 				);
++				if (!warnVectorMismatch(kb, vectorResults)) continue;
+ 				allResults.push(
+ 					...vectorResults.results.map((result) => ({ ...result, score: result.score * kbTrustMultiplier(kb) })),
+ 				);
+@@ -2024,8 +2148,7 @@ export class KnowledgeEngine {
+ 				if (bm25Results.length === 0 && !semanticHybrid) continue;
+ 
+ 				let vecResults: { chunkId: string; score: number }[] = [];
+-				queryEmbedding ??= await embedQueryWithConfig(query, signal);
+-				const { vector: queryVec, config: queryEmbeddingConfig } = queryEmbedding;
++				const { vector: queryVec, config: queryEmbeddingConfig } = await resolveQueryEmbedding();
+ 				throwIfAborted(signal);
+ 				const compatibility = inspectEmbeddingCompatibility(
+ 					kb.embedding_signature,
+@@ -2041,7 +2164,7 @@ export class KnowledgeEngine {
+ 						retrievalLimitPerKb,
+ 						signal,
+ 					);
+-					vecResults = vectorResults.results;
++					vecResults = warnVectorMismatch(kb, vectorResults) ? vectorResults.results : [];
+ 					for (const [chunkId, vector] of vectorResults.vectorsByChunkId) vectorsByChunkId.set(chunkId, vector);
+ 				} else {
+ 					embeddingIncompatibleKbIds.add(kb.id);
+@@ -2139,11 +2262,7 @@ export class KnowledgeEngine {
+ 					sourceChunkIds: [chunk.id],
+ 				});
+ 			}
+-			const diversified = interleaveByFile(
+-				await diversifyRankedChunks(ranked, diversity, vectorsByChunkId, signal),
+-				diversity,
+-				signal,
+-			);
++			const diversified = await diversifyWithWindow(ranked, diversity, vectorsByChunkId, signal);
+ 			const page = diversified.slice(offset, offset + limit);
+ 			const results = page.map((r) => {
+ 				const kb = kbById.get(r.chunk.kb_id);
+@@ -2175,7 +2294,7 @@ export class KnowledgeEngine {
+ 				threshold_candidates: thresholdCandidates,
+ 				eligible_candidates: eligibleCandidates,
+ 				filtered_candidates: filtered.length,
+-				diversity_candidates: ranked.length,
++				diversity_candidates: diversity === "off" ? ranked.length : Math.min(ranked.length, DIVERSITY_WINDOW),
+ 				candidate_pool_truncated: candidatePoolTruncated,
+ 			};
+ 			return {
+@@ -2254,11 +2373,7 @@ export class KnowledgeEngine {
+ 			}
+ 		}
+ 
+-		const diversified = interleaveByFile(
+-			await diversifyRankedChunks(ranked, diversity, vectorsByChunkId, signal),
+-			diversity,
+-			signal,
+-		);
++		const diversified = await diversifyWithWindow(ranked, diversity, vectorsByChunkId, signal);
+ 		const total = diversified.length;
+ 		const page = diversified.slice(offset, offset + limit);
+ 		const results: SearchResult[] = page.map((r) => ({
+@@ -2291,7 +2406,7 @@ export class KnowledgeEngine {
+ 			threshold_candidates: thresholdCandidates,
+ 			eligible_candidates: eligibleCandidates,
+ 			filtered_candidates: filtered.length,
+-			diversity_candidates: ranked.length,
++			diversity_candidates: diversity === "off" ? ranked.length : Math.min(ranked.length, DIVERSITY_WINDOW),
+ 			candidate_pool_truncated: candidatePoolTruncated,
+ 		};
+ 
+diff --git a/src/search/vector.ts b/src/search/vector.ts
+index c311616..4cdeb90 100644
+--- a/src/search/vector.ts
++++ b/src/search/vector.ts
+@@ -8,6 +8,10 @@ export interface VectorResult {
+ export interface VectorFileSearchResult {
+ 	results: VectorResult[];
+ 	vectorsByChunkId: Map<string, Float32Array>;
++	/** Vectors present in the sidecar. */
++	vectorCount: number;
++	/** Chunk ids offered by the caller; a mismatch with vectorCount means the two are out of sync. */
++	chunkCount: number;
+ }
+ 
+ type ChunkIdSource = Iterable<string | { id: string }>;
+@@ -56,14 +60,18 @@ export function searchVectorFile(
+ 	signal?: AbortSignal,
+ ): VectorFileSearchResult {
+ 	if (signal?.aborted) throw new Error("Cancelled");
++	const ids = Array.isArray(chunkIds) ? chunkIds : [...chunkIds];
++	const chunkCount = ids.length;
+ 	const reader = openVectorReader(vectorPath);
+-	if (!reader) return { results: [], vectorsByChunkId: new Map() };
++	if (!reader) return { results: [], vectorsByChunkId: new Map(), vectorCount: 0, chunkCount };
+ 	try {
+-		if (reader.dim !== queryVec.length) return { results: [], vectorsByChunkId: new Map() };
++		if (reader.dim !== queryVec.length) {
++			return { results: [], vectorsByChunkId: new Map(), vectorCount: reader.count, chunkCount };
++		}
+ 		const scratch = new Float32Array(reader.dim);
+ 		const top: Array<VectorResult & { vector: Float32Array }> = [];
+ 		let i = 0;
+-		for (const chunkIdRef of chunkIds) {
++		for (const chunkIdRef of ids) {
+ 			if (signal?.aborted) throw new Error("Cancelled");
+ 			if (i >= reader.count) break;
+ 			const vectorIndex = i;
+@@ -77,6 +85,8 @@ export function searchVectorFile(
+ 		return {
+ 			results: sorted.map(({ chunkId, score }) => ({ chunkId, score })),
+ 			vectorsByChunkId,
++			vectorCount: reader.count,
++			chunkCount,
+ 		};
+ 	} finally {
+ 		reader.close();
+diff --git a/src/storage/kb-lock.ts b/src/storage/kb-lock.ts
+new file mode 100644
+index 0000000..6c12a9b
+--- /dev/null
++++ b/src/storage/kb-lock.ts
+@@ -0,0 +1,84 @@
++/**
++ * Cross-process single-writer guard for a knowledge base.
++ *
++ * The engine already serialises mutations inside one process (`runExclusive`), but
++ * nothing stops a nightly sync, a file watcher, and a manual `knowledge_update` from
++ * writing the same KB from three processes at once. They interleave on the chunk
++ * rows, the vector sidecar and the FTS triggers, which is the one way to reach a
++ * state that needs a full rebuild to repair.
++ *
++ * The lock is a `wx`-created file holding `{ pid, at }`. It is treated as stale when
++ * the recorded process is gone or the record is older than `STALE_AFTER_MS`, so a
++ * killed run cannot wedge a KB forever.
++ */
++
++import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
++import { join } from "node:path";
++
++const STALE_AFTER_MS = 6 * 60 * 60 * 1_000;
++
++export interface KnowledgeLock {
++	release(): void;
++}
++
++function processIsAlive(pid: number): boolean {
++	if (!Number.isInteger(pid) || pid <= 0) return false;
++	try {
++		process.kill(pid, 0);
++		return true;
++	} catch (error) {
++		// EPERM means the process exists but belongs to someone else.
++		return (error as NodeJS.ErrnoException).code === "EPERM";
++	}
++}
++
++function readLockRecord(path: string): { pid: number; at: number } | undefined {
++	try {
++		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
++		if (typeof parsed !== "object" || parsed === null) return undefined;
++		const pid = (parsed as { pid?: unknown }).pid;
++		const at = (parsed as { at?: unknown }).at;
++		if (typeof pid !== "number" || typeof at !== "number") return undefined;
++		return { pid, at };
++	} catch {
++		return undefined;
++	}
++}
++
++/**
++ * Returns a lock handle, or `undefined` when another live process holds it.
++ * Throws only on unexpected filesystem errors.
++ */
++export function acquireKnowledgeLock(knowledgeDir: string, kbId: string, label: string): KnowledgeLock | undefined {
++	const dir = join(knowledgeDir, "locks");
++	mkdirSync(dir, { recursive: true });
++	const path = join(dir, `${kbId}.lock`);
++	for (let attempt = 0; attempt < 2; attempt++) {
++		try {
++			writeFileSync(path, JSON.stringify({ pid: process.pid, at: Date.now(), label }), { flag: "wx" });
++			let released = false;
++			return {
++				release() {
++					if (released) return;
++					released = true;
++					try {
++						unlinkSync(path);
++					} catch {
++						/* already gone */
++					}
++				},
++			};
++		} catch (error) {
++			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
++			const record = readLockRecord(path);
++			const stale = !record || !processIsAlive(record.pid) || Date.now() - record.at > STALE_AFTER_MS;
++			if (!stale) return undefined;
++			try {
++				unlinkSync(path);
++			} catch {
++				/* raced with another reclaimer */
++			}
++		}
++	}
++	return undefined;
++}
+diff --git a/src/storage/sqlite.ts b/src/storage/sqlite.ts
+index 965e9ed..e87e5b6 100644
+--- a/src/storage/sqlite.ts
++++ b/src/storage/sqlite.ts
+@@ -139,6 +139,9 @@ CREATE TABLE IF NOT EXISTS indexing_jobs (
+ 
+ CREATE INDEX IF NOT EXISTS idx_chunks_kb_id ON chunks(kb_id);
+ CREATE INDEX IF NOT EXISTS idx_chunks_content_hash ON chunks(content_hash);
++-- Adaptive search expands each result by its file's neighbouring chunks; without this
++-- index that lookup scans every chunk row in the KB (~70 ms per result on a 43k-chunk KB).
++CREATE INDEX IF NOT EXISTS idx_chunks_kb_file ON chunks(kb_id, file_path, start_line);
+ 
+ CREATE TABLE IF NOT EXISTS symbols (
+   id TEXT PRIMARY KEY,
+@@ -473,6 +476,23 @@ export function deleteKB(db: Database.Database, id: string): void {
+ 	db.prepare("DELETE FROM knowledge_bases WHERE id = ?").run(id);
+ }
+ 
++/**
++ * Claims a KB for indexing. Fails when another run is already indexing it, unless
++ * that run looks abandoned (a killed process otherwise leaves the KB unusable:
++ * every search skips a KB whose status is not ready/stale).
++ */
++export function claimKBForIndexing(db: Database.Database, id: string, staleAfterMs = 2 * 60 * 60 * 1_000): boolean {
++	const now = Date.now();
++	const result = db
++		.prepare(
++			`UPDATE knowledge_bases
++       SET status = 'indexing', updated_at = ?
++       WHERE id = ? AND (status != 'indexing' OR updated_at < ?)`,
++		)
++		.run(now, id, now - staleAfterMs);
++	return result.changes === 1;
++}
++
+ export function updateKBStatus(db: Database.Database, id: string, status: KnowledgeBase["status"]): void {
+ 	db.prepare("UPDATE knowledge_bases SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
+ }
+-- 
+2.56.1
+

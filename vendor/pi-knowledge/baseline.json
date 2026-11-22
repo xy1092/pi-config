@@ -1,0 +1,7 @@
+{
+  "version": "0.15.0",
+  "tag": "v0.15.0",
+  "upstream": "https://github.com/nczz/pi-knowledge.git",
+  "commit": "352d976826821c2534e3ef067bf3c50625c40f16",
+  "historicalPatchedCommit": "df4076c1aed1f4916a5a30e88e7cda3c182cf521"
+}

@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { verifyIdentity } from './pi-knowledge-identity.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_AGENT_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -904,6 +905,11 @@ async function main() {
     if (missing.length > 0) add('FAIL', 'packages installed', 'missing: ' + missing.join(', '));
     else if (drifted.length > 0) add('WARN', 'packages installed', drifted.join('; '));
     else add('PASS', 'packages installed', declared.length + ' packages match settings.json');
+  });
+
+  runCore(() => {
+    const identity = verifyIdentity(agent);
+    add(identity.ok ? 'PASS' : 'FAIL', 'pi-knowledge identity', identity.detail);
   });
 
   // 4. Default model and thinking level resolve in the registry

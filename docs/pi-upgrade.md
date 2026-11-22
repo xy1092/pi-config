@@ -51,7 +51,7 @@ bash scripts/run-tests.sh       # 判据：每个测试文件全绿、退出码 
 
 | 测试文件 | 用例数 | 覆盖 |
 |---|---|---|
-| `scripts/pi-doctor.test.mjs` | 68 | doctor 全部检查项的正例与逐项变异负例（含 agentOverrides 模型解析、审批 mode 与文档一致性） |
+| `scripts/pi-doctor.test.mjs` | 69 | doctor 全部检查项的正例与逐项变异负例（含补丁身份、agentOverrides 模型解析、审批 mode 与文档一致性） |
 | `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析与真 Pi 加载 |
 | `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗、预算、截断与 IO |
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home 与配置副本解析 |

@@ -46,6 +46,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { verifyIdentity } from './pi-knowledge-identity.mjs';
 
 const AGENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOCTOR = path.join(AGENT, 'scripts', 'pi-doctor.mjs');
@@ -126,6 +127,24 @@ const edit = (file, from, to) => {
   assert.ok(text.includes(from), 'fixture text to replace is missing: ' + from);
   fs.writeFileSync(file, text.replace(from, to));
 };
+
+test('knowledge identity detects a bare upstream package and a changed artifact', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.homedir(), 'tmp/pi-identity-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const installed = path.join(AGENT, 'npm/node_modules/pi-knowledge');
+  for (const rel of ['dist', 'src', 'package.json']) {
+    fs.cpSync(path.join(installed, rel), path.join(dir, rel), { recursive: true });
+  }
+  assert.equal(verifyIdentity(AGENT, dir).ok, true);
+  fs.appendFileSync(path.join(dir, 'dist/index.js'), '\n// drift\n');
+  assert.equal(verifyIdentity(AGENT, dir).kind, 'drifted');
+  const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  pkg.dependencies['tree-sitter-qmljs'] = '0.3.1';
+  delete pkg.optionalDependencies['tree-sitter-qmljs'];
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
+  assert.equal(verifyIdentity(AGENT, dir).kind, 'upstream-unpatched');
+  assert.equal(verifyIdentity(AGENT, path.join(dir, 'missing')).ok, false);
+});
 
 test('--json reports a parseable result with consistent counts', () => {
   const result = run(['--json']);

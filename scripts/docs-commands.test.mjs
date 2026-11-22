@@ -561,6 +561,10 @@ test('the docs say the judgements are the operator\'s, and the mc baseline claim
   assert.match(knowledge, /本文件不含任何自动闸门脚本，关键判断由操作者完成/);
   assert.match(knowledge, /向量文件必须成套出现/);
   assert.match(knowledge, /`settings\.json` 需与库版本匹配/);
-  assert.match(knowledge, /git rev-parse HEAD/);
+  assert.match(knowledge, /vendor\/pi-knowledge/);
+  assert.match(knowledge, /pi-knowledge-identity\.mjs --verify/);
+  const delivery = fs.readFileSync(path.join(AGENT, 'vendor/pi-knowledge/README.md'), 'utf8');
+  assert.match(delivery, /352d976826821c2534e3ef067bf3c50625c40f16/);
+  assert.match(delivery, /npm ci 会还原上游裸包/);
   assert.doesNotMatch(knowledge, /python3 scripts\/\w+-gates|自动校验通过/);
 });

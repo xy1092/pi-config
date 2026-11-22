@@ -1,5 +1,11 @@
 # Pi Agent Configuration Changelog
 
+## 2026-11-22 - G2：知识库补丁来源与构建身份纳入 Git
+
+- `vendor/pi-knowledge/` 固定 v0.15.0 upstream commit、归档四补丁、记录现装 dist/src 的 90 文件 SHA-256；从基线重建全等。
+- identity 脚本提供校验与验证后覆盖；doctor 新增 FAIL 级身份检查，裸包/被覆盖产物不再只靠版本号放行。
+- 保留精确 npm 来源，避免 630 MiB 第二套依赖树；隔离 npm 本地安装确实生成 QML optional lock，但 file: 临时来源不写生产。registry lock 的元数据限制已明确记录。
+
 ## 2026-11-22 - 审计 G1/G3/G4：full 模式如实可见、无效 thinking 修掉、文档事实对齐
 
 - **G1（审批默认模式）**：`extensions/pi-approval/config.json` 的持久默认是 `full`（不拦截、不写审计），

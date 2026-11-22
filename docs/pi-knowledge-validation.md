@@ -1,15 +1,12 @@
 # pi-knowledge 0.12.0 → 0.15.0 + 4 补丁：隔离构建、验收与手工回滚
 
 **当前生产已是 `pi-knowledge@0.15.0` + 4 补丁**（2026-11-22 装上；`~/.pi/agent/settings.json` 的 `packages`
-里写的是 `npm:pi-knowledge@0.15.0`）。补丁来源是 `~/tmp/pi-knowledge-probe` 的本地提交
-`df4076c1aed1f4916a5a30e88e7cda3c182cf521`（分支 `patched-0.15.0`，也在
-`~/tmp/pi-knowledge-patched-head`）——**补丁不在上游仓库里**，跟上游时必须先切回这个提交再重建。
-下面第 1–5 节保留的是升级前的隔离验证流程（可重跑），第 6 节是回滚；本次安装与回滚的准确命令见
-「当前安装状态」一节。
+里写的是 `npm:pi-knowledge@0.15.0`）。固定基线、四个补丁与 90 文件 SHA-256 身份已落在
+受 Git 管理的 [vendor/pi-knowledge](../vendor/pi-knowledge/README.md)，重建不再依赖临时工作树。
+历史补丁提交 `df4076c1aed1f4916a5a30e88e7cda3c182cf521` 只作为来源记录。
 
-**待固化项**：补丁树目前只存在于 `~/tmp`（`scripts/backup-restic.sh` 同时排除 `tmp` 与 `npm/`），
-所以「现在装对了」不等于「能重装」。把基线 + 四个补丁 + 构建身份放进受版本管理的位置还没做，
-在此之前不要把 `~/tmp/pi-knowledge-probe` 当成可丢的临时目录。
+采用精确 npm 版本 + vendor 脚本恢复；重装后必须恢复再校验。`npm/package-lock.json` 仍描述上游包，
+QML optional 元数据的 lock 限制与本机隔离安装证据见 vendor README；doctor 会以 FAIL 检出裸包/产物漂移。
 
 **本文件不含任何自动闸门脚本，关键判断由操作者完成。** 这里只有「跑哪条命令、看什么输出、不符合就回滚」。
 原先那套集中式备份/回滚脚本已在 2026-11-22 删除（理由见 `CHANGELOG.md` 那条），本文件随之改回
@@ -24,16 +21,13 @@ set -euo pipefail
 cd "$HOME/.pi/agent"
 # 1) 先把上游 0.15.0 装成 npm 包（这步会重写 settings.json 里的包版本条目）
 pi install npm:pi-knowledge@0.15.0
-# 2) 再把补丁产物盖到已装包上（只盖产物，不整目录覆盖 node_modules）
-cp -a "$HOME/tmp/pi-knowledge-probe/dist/." "$HOME/.pi/agent/npm/node_modules/pi-knowledge/dist/"
-cp -a "$HOME/tmp/pi-knowledge-probe/src" "$HOME/.pi/agent/npm/node_modules/pi-knowledge/src"
+# 2) 按 vendor README 从基线与四补丁重建，再覆盖（BUILD 为本次构建目录）
+node scripts/pi-knowledge-identity.mjs --apply-from "$BUILD"
+node scripts/pi-knowledge-identity.mjs --verify
 ```
 
-`package.json` 只同步补丁改过的那一个字段：把 `tree-sitter-qmljs`（`0.3.1`）从 `dependencies`
-移到 `optionalDependencies`（QML 在装不上的主机上降级为文本分块，不阻断其他语言）。
-覆盖面用 `diff -r --brief ~/tmp/pi-knowledge-probe/dist \
-"$HOME/.pi/agent/npm/node_modules/pi-knowledge/dist"` 核对：无输出，说明产物与补丁构建一致；
-`src/` 同样无输出。
+覆盖前脚本先比对重建产物身份，通过才覆盖；同步 QML optional 元数据后再验证。
+当前校验输出为 `patched 0.15.0; 90 files; 0 hash differences; optionalQml=true; patchArchive=true`。
 
 本次验收输出：`node -e "import('file:///home/xy/.pi/agent/npm/node_modules/pi-knowledge/dist/index.js')
 .then(m=>console.log('loaded',typeof m.default))"` → `loaded function`；`node scripts/pi-doctor.mjs` →
@@ -84,52 +78,14 @@ node -p "require('$HOME/.pi/agent/npm/node_modules/pi-knowledge/package.json').v
 
 不要在 `~/.pi/agent/npm` 或 `~/.pi/agent/vendor` 里原地构建。
 
-```bash
-set -euo pipefail
-cd "$HOME/tmp/pi-knowledge-probe"
-git describe --tags --always
-git log --oneline -1
-git status --porcelain
-git diff --stat v0.15.0..HEAD | tail -2
-```
+完整命令见 [vendor README](../vendor/pi-knowledge/README.md)：clone 固定 commit → 顺序应用
+受管四补丁 → npm 自行更新隔离 lock → 忽略原生安装脚本进行 JS 构建 → 90 文件身份校验。
+本机已按此路径重建，源码与全部 dist 无差异；原生运行依赖沿用已装 npm 包。
 
-补丁已经固化成一次本地提交（`df4076c…`，分支 `patched-0.15.0`），所以工作树应当是干净的
-（`git status --porcelain` 无输出，`git describe` 不带 `-dirty`）。补丁本身看相对上游的差异：
-`git diff --stat v0.15.0..HEAD` 应当是 **14 个文件**——**10 个改动文件**，外加 4 个新增文件
-（`src/storage/kb-lock.ts`、`src/types/` 与两个测试），这就是 4 个补丁（搜索与更新尾延迟优化、
-markdown chunk 真实 source span 行号对齐、边界复核修复、QML 可选依赖）。差异为空说明补丁丢了，
-先别往下走。
+后续基准中的 `~/tmp/pi-knowledge-probe` 是历史目录名，可换成本次重建的 `$BUILD`。
 
-工作树不存在时，先 `git clone https://github.com/nczz/pi-knowledge.git ~/tmp/pi-knowledge-probe`、
-`git checkout v0.15.0`，再按评审材料把那 4 个补丁重新应用一遍——**补丁不在上游仓库里，也不在本仓库里**，
-本文件不提供替身脚本来重建它。
-
-把补丁固化成一次本地提交并记下身份（后面回滚就靠这个提交）：
-
-```bash
-set -euo pipefail
-cd "$HOME/tmp/pi-knowledge-probe"
-git switch -c patched-0.15.0
-git add -A
-git -c user.name=xy -c user.email=xy@localhost commit -m 'pi-knowledge 0.15.0 + 4 补丁'
-git rev-parse HEAD | tee "$HOME/tmp/pi-knowledge-patched-head"
-```
-
-分支已存在时 `git switch -c` 会失败，改成 `git switch patched-0.15.0` 再 `git rev-parse HEAD`。
-**这个 HEAD 是补丁版的唯一身份**：以后跟上游时必须先切回它再重建，否则「升级」等于「丢补丁」。
-
-构建并记录耗时：
-
-```bash
-set -euo pipefail
-cd "$HOME/tmp/pi-knowledge-probe"
-ONNXRUNTIME_NODE_INSTALL=skip npm ci
-{ time ONNXRUNTIME_NODE_INSTALL=skip npm run build ; } 2>&1 | tee "$HOME/tmp/pi-knowledge-build-$(date +%Y%m%d).log"
-```
-
-验收判据：`npm run build` 退出 0；日志里 `time` 的 `real` 就是本次构建耗时，记进下面的对照表；
-`dist/index.js` 的修改时间晚于构建开始时间。`ONNXRUNTIME_NODE_INSTALL=skip` 是 CPU 路径，不要在构建时
-下载 CUDA 运行时。
+只做 JS 重建可使用 vendor README 的 `--ignore-scripts` 流程；这不能作为原生 QML/SQLite 模块
+运行验收。重建 SHA-256 全等是恢复补丁身份的判据。
 
 ## 2. 建隔离库并采集对照数据
 
@@ -259,10 +215,9 @@ restic -r "$REPO" diff "$(cat "$HOME/tmp/pi-knowledge-snapshot-id")" "$POST"
 `npm:pi-knowledge@0.15.0`），**再**用升级前的整包备份盖回已装包（补丁产物与 `package.json` 改动一并消失，
 具体命令见「当前安装状态」一节）；只改版本行会留下「旧版本的包 + 补丁产物」这种混合状态。
 重启 Pi 后用 `node -p "require('$HOME/.pi/agent/npm/node_modules/pi-knowledge/package.json').version"` 核对。
-补丁侧回滚（以后跟上游时）：`cd "$HOME/tmp/pi-knowledge-probe"` 后
-`git checkout "$(cat "$HOME/tmp/pi-knowledge-patched-head")"`，再
-`ONNXRUNTIME_NODE_INSTALL=skip npm ci && ONNXRUNTIME_NODE_INSTALL=skip npm run build`；
-只 `git checkout v0.15.0` 会丢掉 4 个补丁。
+补丁侧恢复（以后跟上游时）：按 vendor README 从固定 upstream commit 与四补丁重建，
+再 `node scripts/pi-knowledge-identity.mjs --apply-from "$BUILD"`；不要只 checkout 上游 tag。
+补丁身份以受管 `identity.json` 为准，不依赖临时目录的 HEAD 文件。
 
 数据侧回滚：
 
