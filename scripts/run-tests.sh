@@ -10,6 +10,11 @@
 #
 # Usage: bash scripts/run-tests.sh [extra node --test flags]
 #
+# Wall time: one file dominates. scripts/pi-upgrade-gates.test.mjs initialises a throwaway Restic
+# repository per case and really backs up, restores and re-lists it (measured ≈250 s for 30 cases),
+# so wrap this entry point in `timeout 600`, not `timeout 300`: a run cut off by the timeout is a
+# failed run, not a smaller one.
+#
 # A flag that hides cases is refused: this script is the acceptance command, and a run that
 # executed nothing must not look green. `NODE_OPTIONS=--test-name-pattern=review-probe-no-match
 # bash scripts/run-tests.sh` printed `8/8` and exited 0 - with no matching case Node reports each

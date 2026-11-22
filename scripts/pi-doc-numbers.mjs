@@ -177,7 +177,12 @@ function executedCount(rel) {
   // re-ran the whole suite (including that file) and each level forked another runner.
   const depth = Number(process.env.PI_DOC_NUMBERS_DEPTH || 0);
   env.PI_DOC_NUMBERS_DEPTH = String(depth + 1);
-  const result = runNode(['--test', '--test-reporter=tap', rel], { cwd: AGENT, env });
+  // A restic end-to-end file is the slow one: scripts/pi-upgrade-gates.test.mjs initialises a
+  // throwaway repository per case and really backs up, restores and re-lists it (measured ≈250 s
+  // for 30 cases). A 300 s cap sat right on that edge, so the executed run gets twice it while
+  // the doctor modes keep the original budget.
+  const result = runNode(['--test', '--test-reporter=tap', rel],
+    { cwd: AGENT, env, timeout: 600000 });
   const signal = result.signal === null || result.signal === undefined ? undefined : String(result.signal);
   return tapOutcome(result.stdout, result.status, signal);
 }

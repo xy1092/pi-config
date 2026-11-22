@@ -2,6 +2,7 @@
 """Upgrade gates and isolated settings capture used by documented backup/restore commands."""
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -243,15 +244,25 @@ def truncate(file):
         os.close(fd)
 
 
+def resolve(path):
+    """Resolve a path before it is judged or archived.
+
+    A symlink is a legal deployment shape: `~/.config/cortexkit` is a link to the repository
+    copy on this machine. Restic archives a symlink as a link instead of its contents, so every
+    gate and every snapshot works on the resolved path.
+    """
+    return Path(os.path.realpath(path))
+
+
 def regular(file, boundary, nonempty=True):
     file, boundary = Path(file), Path(boundary)
     if ".." in file.relative_to(boundary).parts:
         raise ValueError("快照资产路径不能越界：%s" % file)
-    for part in (file, *file.parents):
-        if part.is_symlink():
-            raise ValueError("快照资产不能含符号链接：%s" % part)
-        if part == boundary:
-            break
+    if file.is_symlink():
+        raise ValueError("快照资产文件不能是符号链接：%s" % file)
+    file, boundary = resolve(file), resolve(boundary)
+    if ".." in file.relative_to(boundary).parts:
+        raise ValueError("快照资产路径解析后越界：%s" % file)
     if not file.is_file() or (nonempty and file.stat().st_size == 0):
         raise ValueError("缺少非空常规文件：%s" % file)
     return file
@@ -272,39 +283,62 @@ def private_tmp(prefix):
     return tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
 
 
+def snapshot_paths(profile, home):
+    """The exact paths Restic has to record, symlinks resolved.
+
+    `backup` and `snapshot` both build their list here, so the identity check compares against
+    what was really archived instead of against an unresolved path Restic stored as a link.
+    """
+    home = resolve(home)
+    live, settings = live_paths(home)
+    listed = ([resolve(home / ".pi/agent"), resolve(home / ".config/cortexkit")]
+              if profile == "general" else [live, settings])
+    return list(dict.fromkeys(str(path) for path in listed))
+
+
+def live_paths(home):
+    home = resolve(home)
+    return home / ".pi/knowledge", resolve(home / ".pi/agent") / "settings.json"
+
+
 def assets(profile, home, root, capture_dir=None):
-    home, root = Path(home), Path(root)
+    home, root = resolve(home), Path(root)
     at = lambda path: root / str(path).lstrip("/") if root != Path("/") else path
-    agent, kb = home / ".pi/agent", home / ".pi/knowledge"
-    files = []
+    agent, kb = resolve(home / ".pi/agent"), resolve(home / ".pi/knowledge")
+    files, empty_ok = [], set()
     if profile == "general":
-        for folder in (agent, home / ".config/cortexkit", agent / "magic-context-storage"):
-            target = at(folder)
-            if target.is_symlink() or not target.is_dir():
-                raise ValueError("缺少普通资产目录：%s" % target)
+        configdir = resolve(home / ".config/cortexkit")
+        storage = resolve(agent / "magic-context-storage")
+        for folder in (agent, configdir, storage):
+            if not at(folder).is_dir():
+                raise ValueError("缺少资产目录：%s" % at(folder))
         files = [agent / "AGENTS.md", agent / "settings.json",
-                 home / ".config/cortexkit/magic-context.jsonc"]
-        storage = at(agent / "magic-context-storage")
-        if not any((storage / name).is_file() and not (storage / name).is_symlink()
-                   and (storage / name).stat().st_size for name in ("context.db", "state.sqlite")):
+                 configdir / "magic-context.jsonc"]
+        if not any((at(storage) / name).is_file() and not (at(storage) / name).is_symlink()
+                   and (at(storage) / name).stat().st_size for name in ("context.db", "state.sqlite")):
             raise ValueError("MC 缺少非空常规状态库 context.db 或 state.sqlite")
-        for file in sorted(storage.rglob("*")):
-            if file.is_symlink():
-                raise ValueError("MC 状态文件不能含符号链接：%s" % file)
-            if not file.is_file() and not file.is_dir():
-                raise ValueError("MC 存储含不支持的文件类型：%s" % file)
-            if file.is_file():
-                files.append(Path("/") / file.relative_to(root) if root != Path("/") else file)
+        for path in sorted(at(storage).rglob("*")):
+            if path.is_symlink():
+                raise ValueError("MC 状态文件不能含符号链接：%s" % path)
+            if not path.is_file() and not path.is_dir():
+                raise ValueError("MC 存储含不支持的文件类型：%s" % path)
+            if path.is_file():
+                member = storage / path.relative_to(at(storage))
+                files.append(member)
+                empty_ok.add(str(member))  # zero-byte members are listed and required, not fixed
         config(at(agent / "settings.json"))
     else:
         knowledge(at(kb))
         files = [kb / "knowledge.db"]
-        for suffix in ("-wal", "-shm"):
-            if at(kb / ("knowledge.db" + suffix)).exists():
-                files.append(kb / ("knowledge.db" + suffix))
+        wal = kb / "knowledge.db-wal"
+        # A checkpointed WAL is legitimately zero bytes and is still a required member; -shm is
+        # never one, because SQLite rebuilds it on open and a verifier would create it itself.
+        empty_ok.add(str(wal))
+        if os.path.lexists(at(wal)):
+            files.append(wal)
         for file in vectors(at(kb)):
             files.append(Path(file) if root == Path("/") else Path("/") / Path(file).relative_to(root))
-        settings = agent / "settings.json"
+        settings = live_paths(home)[1]
         if capture_dir:
             saved = at(Path(capture_dir))
             captured(saved)
@@ -316,18 +350,19 @@ def assets(profile, home, root, capture_dir=None):
         else:
             pin(at(settings))
             files.append(settings)
-    return {str(p): {"sha256": digest(regular(at(p), root,
-                     nonempty=not p.is_relative_to(agent / "magic-context-storage"))),
-                     "size": at(p).stat().st_size,
-                     "mode": stat.S_IMODE(at(p).stat().st_mode)} for p in files}
+    plan = {}
+    for path in files:
+        file = regular(at(path), root, nonempty=str(path) not in empty_ok)
+        plan[str(path)] = {"sha256": digest(file), "size": file.stat().st_size,
+                           "mode": stat.S_IMODE(file.stat().st_mode)}
+    return plan
 
 
 def verify_snapshot(repo, selected, profile, home, target, plan=None):
     if not re.fullmatch(r"[0-9a-f]{8,64}", selected):
         raise ValueError("快照 ID 必须是保存的十六进制 ID")
-    home = Path(home)
-    paths = ([str(home / ".pi/agent"), str(home / ".config/cortexkit")]
-             if profile == "general" else [str(home / ".pi/knowledge"), str(home / ".pi/agent/settings.json")])
+    home = resolve(home)
+    paths = snapshot_paths(profile, home)
     rows = json.loads(restic(repo, "snapshots", selected, "--json"))
     extra = set(rows[0]["paths"]) - set(paths) if len(rows) == 1 else set()
     capture_dir = None
@@ -354,16 +389,15 @@ def verify_snapshot(repo, selected, profile, home, target, plan=None):
 
 
 def backup_gate(args):
-    home = Path(args.home).absolute()
-    paths = ([home / ".pi/agent", home / ".config/cortexkit"] if args.profile == "general"
-             else [home / ".pi/knowledge", home / ".pi/agent/settings.json"])
+    home = resolve(args.home)
+    paths = list(snapshot_paths(args.profile, home))
     with contextlib.ExitStack() as stack:
         capture_dir = None
-        if args.profile == "knowledge" and paths[1].is_symlink():
+        if args.profile == "knowledge" and Path(paths[1]).is_symlink():
             capture_dir = stack.enter_context(private_tmp("knowledge-settings."))
             with contextlib.redirect_stdout(sys.stderr):
-                capture(str(paths[1]), capture_dir)
-            paths.append(Path(capture_dir))
+                capture(paths[1], capture_dir)
+            paths.append(capture_dir)
         with contextlib.redirect_stdout(sys.stderr):
             plan = assets(args.profile, home, Path("/"), capture_dir)
         tag = "pre-upgrade" if args.profile == "general" else "pre-knowledge-upgrade"
@@ -389,9 +423,16 @@ def target_check(target):
     return target
 
 
+def source_acl(path):
+    for name in os.listxattr(path):
+        if name.startswith("system.posix_acl_"):
+            raise ValueError("配置源带 ACL（%s）；该配置不支持自动还原，请先人工处理：%s" % (name, path))
+
+
 def restore_config(source, target, boundary=None, validate=config):
     source, target = Path(source), target_check(target)
-    regular(source, Path(boundary) if boundary else source.parent)
+    source = regular(source, Path(boundary) if boundary else source.parent)
+    source_acl(source)
     validate(source)
     mode = stat.S_IMODE(source.stat().st_mode) & 0o777
     original = target.stat() if target.exists() else None
@@ -444,23 +485,41 @@ def knowledge_production():
 
 def sync_config(source, target):
     source, target = regular(Path(source), Path(source).parent), target_check(target)
-    if target.exists() and source.samefile(target):
+    if resolve(target).exists() and os.path.samefile(source, resolve(target)):
         print("配置是同一个文件，无需同步")
         return
     restore_config(source, target, validate=lambda _: None)
 
 
+def generation(path):
+    """A generation is only real when the link name matches and it resolves to a system tree.
+
+    `/nix/var/nix/profiles/system-2-link` pointing at a regular file used to count as generation
+    2, so the gate printed `current=2 highest=2` and allowed `test --rollback`.
+    """
+    path = Path(path)
+    match = re.fullmatch(r"system-(\d+)-link", path.name)
+    if not match or not path.is_symlink():
+        return None
+    try:
+        tree = path.resolve(strict=True)
+    except OSError:
+        return None
+    if not tree.is_dir() or not (tree / "nixos").is_file() or not (tree / "kernel").exists():
+        return None
+    return int(match[1])
+
+
 def nix_check(profile="/nix/var/nix/profiles", active=None):
     profile = Path(profile)
     try:
-        match = re.fullmatch(r"system-(\d+)-link", Path(os.readlink(profile / "system")).name)
-        current = int(match[1]) if match else None
+        current = generation(profile / Path(os.readlink(profile / "system")).name)
     except OSError:
         current = None
-    generations = [int(m[1]) for p in profile.glob("system-*-link")
-                   if (m := re.fullmatch(r"system-(\d+)-link", p.name))]
+    generations = {number for path in profile.glob("system-*-link")
+                   if (number := generation(path)) is not None}
     if current is None or current not in generations:
-        raise ValueError("无法读出代际编号或当前代际不存在")
+        raise ValueError("无法读出代际编号或当前代际不是有效的 system 目录")
     print("current=%s highest=%s" % (current, max(generations)))
     if active is None:
         if current != max(generations):
@@ -498,12 +557,18 @@ def archive_check(directory, *files):
     planned = []
     if len(set(files)) != len(files):
         raise ValueError("归档文件不能重复")
+    names = set(files)
     for name in files:
-        file = directory / name
-        file.relative_to(directory)
-        if ".." in Path(name).parts or Path(name).is_absolute():
+        if Path(name).is_absolute() or ".." in Path(name).parts:
             raise ValueError("归档文件必须在指定目录内")
+        file = directory / name
         backup = Path(str(file) + ".bak")
+        # The whole batch is checked before anything is renamed: a conflict anywhere means no
+        # rename at all, so a failed run can never leave a half-renamed directory behind.
+        if name.endswith(".bak") and name[:-4] in names:
+            raise ValueError("归档批内冲突：%s 与 %s 互为原名与 .bak" % (name, name[:-4]))
+        if os.path.lexists(str(backup) + ".bak"):
+            raise ValueError("归档目录已有 %s；状态不明确，拒绝继续" % (str(backup) + ".bak"))
         if os.path.lexists(file) and os.path.lexists(backup):
             raise ValueError("归档原名与 .bak 同时存在，拒绝覆盖")
         selected = file if os.path.lexists(file) else backup
@@ -533,6 +598,8 @@ def uninterrupted():
 
 
 def exclusive_db(directory):
+    # `BEGIN EXCLUSIVE` only catches an active writer. A WAL reader stays in_transaction and
+    # this still succeeds, so it is a second check and never the precondition: `quiet()` decides.
     file = regular(Path(directory) / "knowledge.db", Path(directory))
     con = sqlite3.connect(file.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
     try:
@@ -541,6 +608,55 @@ def exclusive_db(directory):
         con.close()
         raise ValueError("知识库仍被占用；退出所有 Pi 与索引进程后重试")
     return con
+
+
+def quiet(directory, force=False):
+    """Require a stopped Pi instead of fighting WAL semantics.
+
+    A reader leaves `-shm` behind and `BEGIN EXCLUSIVE` does not block it, so an open reader used
+    to pass the write lock, the live database was swapped anyway and the reader kept reading a
+    database nothing else could see. The precondition is therefore observable state: no `-shm`,
+    and an absent or empty `-wal`. `--force-after-stop` is the explicit override an operator
+    passes after confirming Pi exited and reading the leftover files as a crashed session.
+    """
+    if force:
+        return
+    directory = Path(directory)
+    signs = []
+    for suffix in ("-shm", "-wal"):
+        path = Path(str(directory / "knowledge.db") + suffix)
+        if not os.path.lexists(path):
+            continue
+        try:
+            active = suffix == "-shm" or path.stat().st_size > 0
+        except OSError:
+            active = True
+        if active:
+            signs.append(str(path))
+    if signs:
+        raise ValueError("检测到 WAL 活动迹象（%s）：先退出所有 Pi 与索引进程，确认 -shm/-wal 消失后"
+                         "重试；确认已停 Pi 可加 --force-after-stop 明确覆盖" % ", ".join(signs))
+
+
+@contextlib.contextmanager
+def restore_lock(home):
+    """Only the lock holder may write or delete the transaction journal.
+
+    Two concurrent rollbacks used to interleave: A wrote the journal, paused, B "recovered from"
+    that journal and deleted it, and A kept going with no journal left. The lock file sits next
+    to the journal, outside the directories that are renamed, and is never unlinked (unlinking a
+    lock file re-opens the race it exists to close).
+    """
+    file = Path(home) / ".pi/knowledge-restore.lock"
+    fd = os.open(file, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError("另一个回滚进程持有 %s；等它结束后重试，不要删除锁文件" % file)
+        yield
+    finally:
+        os.close(fd)
 
 
 def sync_directory(path):
@@ -556,7 +672,8 @@ def recover_knowledge(home, journal):
     suffix = record["suffix"]
     if not re.fullmatch(r"[a-f0-9]{32}", suffix):
         raise ValueError("恢复日志后缀无效；保留现场并人工恢复")
-    live, settings = home / ".pi/knowledge", target_check(home / ".pi/agent/settings.json")
+    live, settings = live_paths(home)
+    settings = target_check(settings)
     old = Path(str(live) + ".pre-restore." + suffix)
     config_old = Path(str(settings) + ".pre-restore." + suffix)
     with uninterrupted(), contextlib.ExitStack() as locks:
@@ -579,8 +696,13 @@ def recover_knowledge(home, journal):
 
 
 def restore_knowledge(args):
-    home = Path(args.home).absolute()
-    live, settings = home / ".pi/knowledge", home / ".pi/agent/settings.json"
+    home = resolve(args.home)
+    with restore_lock(home):
+        restore_locked(args, home)
+
+
+def restore_locked(args, home):
+    live, settings = live_paths(home)
     target_check(settings)  # All target failures must precede moving the live database.
     journal = home / ".pi/knowledge-restore.json"
     if os.path.lexists(journal):
@@ -588,6 +710,7 @@ def restore_knowledge(args):
         raise ValueError("已恢复上次未完成事务；本次未开始新回滚")
     if live.is_symlink() or not live.is_dir():
         raise ValueError("现用知识库必须是普通目录")
+    quiet(live, args.force_after_stop)
     suffix = uuid.uuid4().hex
     old, settings_old = Path(str(live) + ".pre-restore." + suffix), Path(str(settings) + ".pre-restore." + suffix)
     with private_tmp("knowledge-restore.") as target:
@@ -665,6 +788,8 @@ def cli(command, argv):
             parser.add_argument("--id", required=True)
         if command == "snapshot":
             parser.add_argument("--target", required=True)
+        if command == "restore-knowledge":
+            parser.add_argument("--force-after-stop", action="store_true")
     elif command == "restore-config":
         parser.add_argument("--source", required=True)
         parser.add_argument("--target", required=True)

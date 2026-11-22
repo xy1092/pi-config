@@ -786,9 +786,14 @@ function nixGuardSandbox(currentGeneration) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nix-profiles-'));
   if (currentGeneration !== null) {
     for (const generation of [1, 2, 3, 4]) {
-      // Dangling links are enough: the block only reads link names (`readlink`, `ls -d`).
-      fs.symlinkSync('/nix/store/fake-generation-' + generation,
-        path.join(profile, 'system-' + generation + '-link'));
+      // A real system tree, because the gate no longer accepts a link name alone: `nixos` and
+      // `kernel` have to exist under the link target, or a `system-N-link` naming a plain file
+      // would pass as a generation.
+      const tree = path.join(profile, 'store', 'generation-' + generation);
+      fs.mkdirSync(tree, { recursive: true });
+      fs.writeFileSync(path.join(tree, 'nixos'), 'nixos');
+      fs.writeFileSync(path.join(tree, 'kernel'), 'kernel');
+      fs.symlinkSync(tree, path.join(profile, 'system-' + generation + '-link'));
     }
     fs.symlinkSync(path.join(profile, 'system-' + currentGeneration + '-link'), path.join(profile, 'system'));
   }
@@ -832,10 +837,13 @@ function nixAcceptanceSandbox({ current, active, generations = [1, 2, 3, 4] }) {
   const store = path.join(root, 'store');
   fs.mkdirSync(profile, { recursive: true });
   for (const generation of generations) {
-    // Real directories: `readlink -f` has to resolve them, unlike the guard's name-only links.
-    fs.mkdirSync(path.join(store, 'generation-' + generation), { recursive: true });
-    fs.symlinkSync(path.join(store, 'generation-' + generation),
-      path.join(profile, 'system-' + generation + '-link'));
+    // Real directories: `readlink -f` has to resolve them, and the gate also requires the
+    // `nixos` / `kernel` files that make a directory a system profile tree.
+    const tree = path.join(store, 'generation-' + generation);
+    fs.mkdirSync(tree, { recursive: true });
+    fs.writeFileSync(path.join(tree, 'nixos'), 'nixos');
+    fs.writeFileSync(path.join(tree, 'kernel'), 'kernel');
+    fs.symlinkSync(tree, path.join(profile, 'system-' + generation + '-link'));
   }
   fs.symlinkSync(path.join(profile, 'system-' + current + '-link'), path.join(profile, 'system'));
   fs.mkdirSync(path.join(root, 'run'), { recursive: true });
@@ -1483,7 +1491,7 @@ test('both backup blocks reject exit 3 even with a summary, exit 11, and missing
       assert.match(configMissing.result.stderr, /缺少非空常规文件/);
       const missing = backupSandbox(t, { document, missingSource: true });
       assert.notEqual(missing.result.status, 0);
-      assert.match(missing.result.stderr, /缺少普通资产目录/);
+      assert.match(missing.result.stderr, /缺少资产目录/);
       assert.doesNotMatch(missing.result.stdout, /a1b2c3d4e5f60718/);
     }
     const partial = backupSandbox(t, { document, postPaths: ['/one-path-only'] });
