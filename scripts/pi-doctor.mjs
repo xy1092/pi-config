@@ -72,6 +72,10 @@ const APPEND_SYSTEM_BUDGET = 800;
 
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
+// The Magic Context roles whose model choice names a thinking level. A level the model maps to
+// null is not requested at all - the provider default silently applies instead.
+const MC_MODEL_ROLES = ['historian', 'dreamer'];
+
 // Tool names this deployment can plausibly declare in an agent's `tools:` list.
 // Unknown names are a WARN, not a FAIL: a new package may add tools at any time.
 const KNOWN_TOOLS = new Set([
@@ -1390,6 +1394,86 @@ async function main() {
       add('PASS', 'magic context thresholds',
         present.length + ' config copy(ies), ' + PINNED_MC.length + ' pinned values each');
     }
+  });
+
+  // 12b. Magic Context model choices (memory module): every thinking level historian/dreamer name
+  //      - primary and fallback - must exist in that model's thinkingLevelMap.
+  //      `magpie/deepseek/deepseek-v4-pro` maps medium to null, so a `medium` fallback would run at
+  //      the provider default while the config read as if the level were in effect. WARN and not
+  //      FAIL: the primary still runs with a valid level, and a fallback only matters when the
+  //      primary fails. The valid levels are printed so the fix is not a guess.
+  runMemory(() => {
+    const candidates = mcConfigCopies();
+    const present = candidates.filter(exists);
+    if (present.length === 0) {
+      add('FAIL', 'magic context model thinking', 'no magic-context.jsonc in ' + candidates.join(' or '));
+      return;
+    }
+    const registry = tryParse(path.join(agent, 'models.json')).value || { providers: {} };
+    const problems = [];
+    const unsupported = [];
+    const notes = [];
+    const checked = new Set();
+    for (const file of present) {
+      const parsed = tryParse(file);
+      if (!parsed.value) {
+        problems.push(file + ': ' + parsed.error);
+        continue;
+      }
+      for (const role of MC_MODEL_ROLES) {
+        const roleConfig = parsed.value[role];
+        const pi = roleConfig && typeof roleConfig === 'object' ? roleConfig.pi : undefined;
+        if (!pi || typeof pi !== 'object') {
+          notes.push(path.basename(file) + ' has no ' + role + '.pi block');
+          continue;
+        }
+        const entries = [{ where: role + '.pi', model: pi.model, level: pi.thinking_level }];
+        const fallbacks = Array.isArray(pi.fallback_models) ? pi.fallback_models : [];
+        for (let i = 0; i < fallbacks.length; i += 1) {
+          const entry = fallbacks[i];
+          const object = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
+          entries.push({ where: role + '.pi.fallback_models[' + i + ']', model: object.model, level: object.thinking_level });
+        }
+        for (const entry of entries) {
+          if (typeof entry.model !== 'string' || entry.model.trim() === '') {
+            problems.push(path.basename(file) + ' ' + entry.where + ' names no model');
+            continue;
+          }
+          const modelId = entry.model.trim();
+          const level = typeof entry.level === 'string' ? entry.level.trim() : '';
+          const resolved = resolveModel(registry, modelId);
+          if (resolved.error) {
+            unsupported.push(entry.where + ' model ' + modelId + ' cannot be checked: ' + resolved.error);
+            continue;
+          }
+          if (level === '') {
+            notes.push(entry.where + ' (' + modelId + ') names no thinking_level, so the provider default applies');
+            continue;
+          }
+          if (!THINKING_LEVELS.includes(level)) {
+            unsupported.push(entry.where + ' thinking ' + JSON.stringify(level) + ' is not a level name (expected '
+              + THINKING_LEVELS.join('/') + ')');
+            continue;
+          }
+          const map = resolved.model.thinkingLevelMap;
+          if (!map || typeof map !== 'object' || Object.keys(map).length === 0) {
+            notes.push(entry.where + ' (' + modelId + '): registry has no level map, level passed through');
+            continue;
+          }
+          const supported = THINKING_LEVELS.filter((name) => name in map && map[name] !== null);
+          if (!(level in map) || map[level] === null) {
+            unsupported.push(entry.where + ': thinking ' + level + ' has no effect on ' + modelId
+              + ' (null in its thinkingLevelMap); supported: ' + (supported.join('/') || 'none'));
+            continue;
+          }
+          checked.add(role + ' <- ' + modelId + ' / ' + level);
+        }
+      }
+    }
+    if (problems.length > 0) add('FAIL', 'magic context model thinking', problems.join('; '));
+    else if (unsupported.length > 0) add('WARN', 'magic context model thinking', unsupported.join('; '));
+    else add('PASS', 'magic context model thinking', [...checked].join(', '));
+    if (notes.length > 0) add('PASS', 'magic context model thinking passthrough', notes.join('; '));
   });
 
   // 13. Vendor packages (memory module): vendor/node_modules is installed from

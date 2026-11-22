@@ -3,7 +3,7 @@ name: ecosystem-researcher
 description: "只读调研 Pi 与开发工具生态，核对社区及官方来源"
 tools: read, grep, find, ls, bash, web_search, fetch_content, get_search_content
 model: magpie/auto/deepseek-v4.1-flash
-thinking: medium
+thinking: low
 systemPromptMode: replace
 inheritProjectContext: false
 inheritSkills: false

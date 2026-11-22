@@ -145,6 +145,7 @@ test('a healthy deployment passes the checks that describe documented config', (
   assert.equal(statusOf(report, 'judge config vs AGENTS.md'), 'PASS');
   assert.equal(statusOf(report, 'approval mode'), 'PASS');
   assert.equal(statusOf(report, 'magic context thresholds'), 'PASS');
+  assert.equal(statusOf(report, 'magic context model thinking'), 'PASS');
   assert.equal(statusOf(report, 'subagent roles'), 'PASS');
   assert.equal(statusOf(report, 'settings.json'), 'PASS');
   assert.equal(statusOf(report, 'web-search fallbackOn'), 'PASS');
@@ -190,6 +191,33 @@ test('a drifted Magic Context threshold fails the doctor', (t) => {
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'magic context thresholds'), 'FAIL');
   assert.equal(result.status, 1);
+});
+
+test('a Magic Context fallback level the model does not support is a WARN that lists the valid levels', (t) => {
+  // The historical drift: `magpie/deepseek/deepseek-v4-pro` maps medium to null, so a medium
+  // fallback was a silent no-op. A fallback only matters when the primary fails, so this stays a
+  // WARN and the doctor still exits 0 - but the detail has to name a level that would work.
+  const dir = fixture(t);
+  const file = path.join(dir, 'magic-context-config/cortexkit/magic-context.jsonc');
+  edit(file, '"model": "magpie/deepseek/deepseek-v4-pro",\n          "thinking_level": "high"',
+    '"model": "magpie/deepseek/deepseek-v4-pro",\n          "thinking_level": "medium"');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'magic context model thinking'), 'WARN');
+  const detail = result.report.results.find((item) => item.label === 'magic context model thinking').detail;
+  assert.match(detail, /thinking medium has no effect on magpie\/deepseek\/deepseek-v4-pro/);
+  assert.match(detail, /supported: off\/low\/high\/max/);
+  assert.equal(result.status, 0, 'an unsupported fallback level must not fail the deployment');
+});
+
+test('a Magic Context fallback model missing from the registry is reported, not guessed', (t) => {
+  const dir = fixture(t);
+  edit(path.join(dir, 'magic-context-config/cortexkit/magic-context.jsonc'),
+    '"model": "magpie/deepseek/deepseek-v4-pro",',
+    '"model": "magpie/deepseek/does-not-exist",');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'magic context model thinking'), 'WARN');
+  assert.match(result.report.results.find((item) => item.label === 'magic context model thinking').detail,
+    /model not in models\.json: magpie\/deepseek\/does-not-exist/);
 });
 
 test('an agent model missing from the registry fails the doctor', (t) => {

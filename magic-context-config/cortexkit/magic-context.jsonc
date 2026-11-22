@@ -14,7 +14,7 @@
       "fallback_models": [
         {
           "model": "magpie/deepseek/deepseek-v4-pro",
-          "thinking_level": "medium"
+          "thinking_level": "high"
         }
       ]
     }
@@ -28,7 +28,7 @@
       "fallback_models": [
         {
           "model": "magpie/deepseek/deepseek-v4-pro",
-          "thinking_level": "medium"
+          "thinking_level": "high"
         }
       ],
       "tasks": {
