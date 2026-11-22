@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "mode": "smart",
+  "mode": "full",
   "allowProjectWrites": true,
   "allowHomeProject": false,
   "allowedWriteRoots": [
