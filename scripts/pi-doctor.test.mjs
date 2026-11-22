@@ -333,8 +333,8 @@ test('an unsupported search fallback kind fails the doctor', (t) => {
   const dir = fixture(t);
   edit(
     path.join(dir, 'web-search.json'),
-    '"invalid-response"\n    ]',
-    '"invalid-response",\n      "no-such-fallback"\n    ]',
+    '"domain-miss"\n    ]',
+    '"domain-miss",\n      "no-such-fallback"\n    ]',
   );
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'web-search fallbackOn'), 'FAIL');
