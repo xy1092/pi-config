@@ -90,10 +90,12 @@ const USAGE = [
   '  --agent-dir DIR   Pi agent directory (default: the repository this script lives in)',
   '  --modules LIST    comma list of: ' + MODULES.join(', ') + ' (default: all)',
   '                    core:   Pi binary, settings, packages, models, files, placeholders,',
-  '                            roles, judge, APPEND_SYSTEM budget, extensions, role files,',
-  '                            web-search, subagent config, credentials, codemode, rtk, mcp.json',
+  '                            roles, judge, approval mode, APPEND_SYSTEM budget, extensions,',
+  '                            role files, web-search, subagent config, credentials, codemode,',
+  '                            rtk, mcp.json',
   '                    memory: Magic Context thresholds/vendor packages/embedding,',
-  '                            resident memory canary, local embedding probe',
+  '                            model fallback thinking levels, resident memory canary,',
+  '                            local embedding probe',
   '                    magpie: the magpie provider route in models.json',
   '  --json            print the result as JSON',
   '  --help            show this text',
@@ -1184,6 +1186,45 @@ async function main() {
         judge.provider + '/' + judge.model + ' reasoning=' + judge.reasoning + ' headless=' + judge.headless);
     } else {
       add('FAIL', 'judge config vs AGENTS.md', problems.join('; '));
+    }
+  });
+
+  // 8b. The approval mode itself, and what AGENTS.md says it is.
+  //     This deployment persists `mode: "full"` (no interception, no audit record), while
+  //     AGENTS.md once described the default as smart. A reader of the docs would believe tool
+  //     calls are being reviewed when nothing is even classified. A mismatch is a WARN and never a
+  //     FAIL: full was a deliberate switch, so the check makes the real mode visible instead of
+  //     overruling it.
+  runCore(() => {
+    const configFile = path.join(agent, 'extensions', 'pi-approval', 'config.json');
+    const parsed = tryParse(configFile);
+    if (!parsed.value) {
+      add('FAIL', 'approval mode', (parsed.error || 'unparsable') + ' at ' + configFile);
+      return;
+    }
+    const MODES = ['full', 'smart', 'auto', 'manual', 'locked'];
+    const mode = parsed.value.mode;
+    if (typeof mode !== 'string' || !MODES.includes(mode)) {
+      add('FAIL', 'approval mode', 'mode is ' + JSON.stringify(mode) + ', not one of ' + MODES.join('/')
+        + ' (the handler would fall through to classify() with a mode it does not implement)');
+      return;
+    }
+    const detail = 'mode=' + mode
+      + (mode === 'full' ? ' (no interception, no judge, no audit record)' : '');
+    const agentsText = read(path.join(agent, 'AGENTS.md'));
+    if (agentsText === undefined) {
+      add('WARN', 'approval mode', detail + '; AGENTS.md is missing, so the documented default is unverifiable');
+      return;
+    }
+    const documented = /^[ \t]*[-*][ \t]*`permission\.mode`[ \t]*:[ \t]*`([^`]+)`/m.exec(agentsText);
+    if (!documented) {
+      add('WARN', 'approval mode', detail
+        + '; AGENTS.md has no `permission.mode` bullet, so its default mode cannot be read');
+    } else if (documented[1] !== mode) {
+      add('WARN', 'approval mode', detail + ' but AGENTS.md documents ' + documented[1]
+        + ', so the file and the docs describe different defaults');
+    } else {
+      add('PASS', 'approval mode', detail + ', as documented in AGENTS.md');
     }
   });
 

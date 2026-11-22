@@ -68,6 +68,28 @@ test('model candidates only bypass the judge when the tool comes from the truste
   assert.equal(f.calls(), 0);
 });
 
+test('full mode returns before classify, judge and audit', async () => {
+  // config.json persists `mode: "full"` today, so this is the branch that actually runs here.
+  // It has to be pinned: `full` means no interception AND no audit record, and a future edit that
+  // moved the early return below classify() would silently start recording every tool call.
+  const f = fixture('full');
+  const calls = [
+    { toolName: 'bash', input: { command: 'npm test' } },
+    { toolName: 'bash', input: { command: 'sudo true' } },
+    { toolName: 'bash', input: { command: 'git push origin HEAD' } },
+    { toolName: 'bash', input: { command: 'cat ~/.ssh/id_ed25519' } },
+    { toolName: 'write', input: { path: '/etc/nixos/configuration.nix', content: '{}' } },
+    { toolName: 'custom_unknown', input: {} },
+    { toolName: 'ctx_search', input: { query: 'x' } },
+  ];
+  for (const call of calls) {
+    assert.equal(await f.handler(call, f.ctx), undefined, call.toolName + ' must not be blocked in full mode');
+  }
+  assert.equal(f.calls(), 0, 'full mode must not call the reviewer model');
+  assert.deepEqual(f.records, [], 'full mode must not write an audit record');
+  assert.equal(f.confirms(), 0, 'full mode must not ask the user');
+});
+
 test('only exact read-only shell commands skip the reviewer', async () => {
   const f = fixture();
   for (const cmd of ['pwd', 'uname -r', 'git rev-parse --show-toplevel',

@@ -43,9 +43,14 @@ Magic Context 使用完整功能配置：本地中英多语向量检索、自动
 
 ## 权限
 
-默认 `/permission smart`：策略边界内的普通 Shell、写入和子代理调用由审核模型（judge，`magpie/auto/deepseek-v4.1-flash`）结合最近最多 8 条完整用户消息逐次判断，近似 approve-for-me。allow 执行、ask 询问、deny 阻断；敏感路径、提权、高影响命令、策略要求确认的网络操作和项目外写入仍需人工确认，审核模型不能绕过。普通只读工具及明确列出的 MC 记忆工具直接放行；smart/auto 下已启用 `allowNetworkReads`，明确列出的网页查询工具参数不涉及凭据时直接放行，Shell 网络读取候选命令交审核模型判断，上传发布仍需人工确认；subagent/sweep 仍需审核。审核参数上限 24000 字符，用户上下文上限 64000 字符，每分钟最多审核 120 次；不截断操作参数或最新用户消息，超时、错误、非法 JSON、超限或缺少完整用户请求均失败关闭。当前允许 `pi -p` 使用审核模型（`judge.headless: true`），但需要人工确认时无 UI 会阻断；不复用历史批准缓存。
+`extensions/pi-approval/config.json` 的持久默认是 `full`：不拦截、不询问、也不写 `audit/decisions.jsonl`，`classify` 与审核模型（judge）都不会执行。这是明确选择过的运行模式，不要为了让文档「看起来更安全」把它改回 `smart`，也不要把它写成本机有审批拦截。`smart`/`auto`/`manual`/`locked` 是可选的会话/配置模式：会话内 `/permission <mode>` 只改本会话，改 config.json 的 `mode` 才改新会话默认；两者不同层，重启后回到文件值。
 
-审批扩展的 judge 配置（`extensions/pi-approval/config.json`）：
+`full` 与 `defaultProjectTrust` 也分属两层：前者关掉工具调用前的策略确认，后者只决定项目级配置（`.pi/`）是否被信任（本机未设，按已装文档默认为 `ask`）。`full` 不等于信任任意项目配置，两者都不是操作系统沙箱。
+
+`/permission smart`（可选模式，当前默认不启用）：策略边界内的普通 Shell、写入和子代理调用由审核模型（judge，`magpie/auto/deepseek-v4.1-flash`）结合最近最多 8 条完整用户消息逐次判断，近似 approve-for-me。allow 执行、ask 询问、deny 阻断；敏感路径、提权、高影响命令、策略要求确认的网络操作和项目外写入仍需人工确认，审核模型不能绕过。普通只读工具及明确列出的 MC 记忆工具直接放行；smart/auto 下已启用 `allowNetworkReads`，明确列出的网页查询工具参数不涉及凭据时直接放行，Shell 网络读取候选命令交审核模型判断，上传发布仍需人工确认；subagent/sweep 仍需审核。审核参数上限 24000 字符，用户上下文上限 64000 字符，每分钟最多审核 120 次；不截断操作参数或最新用户消息，超时、错误、非法 JSON、超限或缺少完整用户请求均失败关闭。当前允许 `pi -p` 使用审核模型（`judge.headless: true`），但需要人工确认时无 UI 会阻断；不复用历史批准缓存。
+
+审批扩展的持久配置（`extensions/pi-approval/config.json`）：
+- `permission.mode`: `full`（持久默认：不拦截、不询问、不写审计记录，`classify` 与 judge 都不执行）
 - `judge.provider`: `magpie`
 - `judge.model`: `auto/deepseek-v4.1-flash`
 - `judge.reasoning`: `off`（关闭推理模式，降低延迟）
@@ -53,7 +58,7 @@ Magic Context 使用完整功能配置：本地中英多语向量检索、自动
 
 `reasoning=off` 意味着审核决策不请求显式推理，依赖快速分类判断。`headless=true` 允许无 UI 场景（如 `pi -p`、后台脚本）使用审批，但遇到必须人工确认的操作时会失败关闭而非弹窗。
 
-`/permission auto` 是按策略放行（常规操作直接过，高影响才问）；`manual` 每次询问；`locked` 拒绝需询问的操作；`full` 本会话不拦截。该扩展是工具调用前的策略确认，不是操作系统沙箱。
+可选模式：`auto` 按策略放行（常规操作直接过，高影响才问）；`manual` 每次询问；`locked` 拒绝需询问的操作；`full` 不拦截（当前持久默认）。该扩展是工具调用前的策略确认，不是操作系统沙箱；`full` 下既没有策略确认，也不留审计记录。
 
 home 目录本身是 git 仓库（只为了让 magic-context 拿到稳定的项目身份），因此不能靠「在仓库内」放行 home 下的写入。`write`/`edit` 的自动放行目录写在 `extensions/pi-approval/config.json` 的 `allowedWriteRoots`：`~/.pi/agent`、`~/.agents`、`~/projects`、`~/ppt-master`、`~/tmp`、`~/campus-net`、`/etc/nixos`（smart 模式下审核模型也会拿到这份清单）。审批扩展自身的 `.ts/.js/package.json` 即使位于 `~/.pi/agent` 也必须确认，防止改白名单绕过。
 高影响或需求不明确的方案选择使用 `ask_user`；不要为普通、已明确的操作重复确认。

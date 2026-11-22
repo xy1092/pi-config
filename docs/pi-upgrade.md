@@ -48,12 +48,12 @@ bash scripts/run-tests.sh       # 期望 8 个测试文件全绿，退出码 0
 
 | 测试文件 | 用例数 | 覆盖 |
 |---|---|---|
-| `scripts/pi-doctor.test.mjs` | 64 | doctor 全部检查项的正例与逐项变异负例（含 agentOverrides 模型解析） |
+| `scripts/pi-doctor.test.mjs` | 66 | doctor 全部检查项的正例与逐项变异负例（含 agentOverrides 模型解析、审批 mode 与文档一致性） |
 | `scripts/compact-tools-config.test.mjs` | 4 | `compact-tools.json` 的真实解析与真 Pi 加载 |
 | `extensions/resident-memory.test.mjs` | 8 | 常驻记忆的清洗、预算、截断与 IO |
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home 与配置副本解析 |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 |
-| `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 |
+| `extensions/pi-approval/approval.test.mjs` | 20 | 审批判定与 judge 接线（含 full 模式提前返回） |
 | `scripts/docs-commands.test.mjs` | 9 | 文档围栏可粘贴性、验收入口的过滤拒绝、测试清单对账 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本自身（TAP 汇总、Node 发现规则、配置解析） |
 

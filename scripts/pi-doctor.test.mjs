@@ -143,6 +143,7 @@ test('--json reports a parseable result with consistent counts', () => {
 test('a healthy deployment passes the checks that describe documented config', () => {
   const { report } = run(['--json']);
   assert.equal(statusOf(report, 'judge config vs AGENTS.md'), 'PASS');
+  assert.equal(statusOf(report, 'approval mode'), 'PASS');
   assert.equal(statusOf(report, 'magic context thresholds'), 'PASS');
   assert.equal(statusOf(report, 'subagent roles'), 'PASS');
   assert.equal(statusOf(report, 'settings.json'), 'PASS');
@@ -155,6 +156,31 @@ test('a drifted judge model in the approval config fails the doctor', (t) => {
   edit(path.join(dir, 'extensions/pi-approval/config.json'), '"model": "auto/deepseek-v4.1-flash"', '"model": "auto/gpt-6.1-sol"');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'judge config vs AGENTS.md'), 'FAIL');
+  assert.equal(result.status, 1);
+});
+
+test('AGENTS.md describing a different default mode than the config is a WARN, not a FAIL', (t) => {
+  // `full` is a deliberate choice here, so the doctor must not fail the deployment for it. It has
+  // to stop the docs from claiming reviews happen, though: this deployment persisted `full` while
+  // AGENTS.md still called smart the default.
+  const dir = fixture(t);
+  edit(path.join(dir, 'AGENTS.md'), '- `permission.mode`: `full`', '- `permission.mode`: `smart`');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'approval mode'), 'WARN');
+  assert.match(result.report.results.find((item) => item.label === 'approval mode').detail,
+    /mode=full .*AGENTS\.md documents smart/);
+  assert.equal(result.status, 0, 'a documented-mode drift must not fail the deployment');
+
+  // No bullet at all is the same class of problem: unreadable, not broken.
+  edit(path.join(dir, 'AGENTS.md'), '- `permission.mode`: `smart`（持久默认：不拦截、不询问、不写审计记录，`classify` 与 judge 都不执行）', '');
+  assert.equal(statusOf(run(['--json', '--agent-dir', dir]).report, 'approval mode'), 'WARN');
+});
+
+test('an approval mode the handler does not implement fails the doctor', (t) => {
+  const dir = fixture(t);
+  edit(path.join(dir, 'extensions/pi-approval/config.json'), '"mode": "full"', '"mode": "approve-everything"');
+  const result = run(['--json', '--agent-dir', dir]);
+  assert.equal(statusOf(result.report, 'approval mode'), 'FAIL');
   assert.equal(result.status, 1);
 });
 

@@ -4,7 +4,10 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-type Mode = "manual" | "auto" | "smart" | "locked";
+// `full` is a real mode, not an absent one: it is the value `config.json` persists here, and the
+// handler returns before classify/judge/record. It was missing from this union, so the type
+// contract disagreed with the config the extension actually reads (the JSON cast hid it).
+type Mode = "full" | "manual" | "auto" | "smart" | "locked";
 type Decision = "allow" | "ask" | "deny";
 
 interface JudgeConfig {
@@ -48,7 +51,7 @@ function loadConfig(): Config {
 }
 
 let config = loadConfig();
-let sessionMode: Mode | "full" | null = null;
+let sessionMode: Mode | null = null;
 
 const secretKey = /(api[-_]?key|token|secret|password|passwd|authorization|cookie)/i;
 const sensitivePath = /(?:^|[\s/])(?:\.ssh|\.gnupg|\.aws|\.kube|\.docker|auth\.json|credentials?|id_(?:rsa|ed25519)|\.env(?:\.[^/]+)?)(?:[\s/]|$)/i;
@@ -560,6 +563,9 @@ export function createApprovalHandler(
     config = readConfig();
     if (!config.enabled) return;
     const effectiveMode = sessionMode ?? config.mode;
+    // `full` short-circuits BEFORE classify() and judge(): no policy classification, no model call,
+    // no audit record. Nothing below this line observes the call, so the audit trail is empty by
+    // design while this mode is active - read it as "disabled", never as "everything was allowed".
     if (effectiveMode === "full") return;
 
     const input = event.input as Record<string, unknown>;
@@ -686,7 +692,7 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify("用法：/permission smart|auto|manual|locked|full|status", "warning");
       return;
     }
-    sessionMode = selected as Mode | "full";
+    sessionMode = selected as Mode;
     const label = selected === "full" ? "完全访问" : selected;
     ctx.ui.notify(`本会话权限已切换为 ${label}`, selected === "full" ? "warning" : "info");
   };
