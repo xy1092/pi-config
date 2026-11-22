@@ -34,6 +34,9 @@ cd ~/.pi/agent && node --test scripts/pi-doctor.test.mjs scripts/compact-tools-c
 ```
 
 **跑测试用 `bash scripts/run-tests.sh`；不要把不带参数的 `node --test` 当验收命令。**
+耗时几乎全在一个文件上：`scripts/pi-upgrade-gates.test.mjs` 每个用例都 `restic init` 一个临时仓库，
+再真做备份、还原与重列（实测 **30 条 ≈250 秒**），所以包一层 `timeout 600` 而不是 `timeout 300`；
+被 timeout 截断的运行是失败的运行，不是“用例少一点的运行”。
 Node 24 的测试发现不看 `.gitignore`（只跳过 `node_modules` 与点目录），所以 `backups/` 里的
 归档也会被扫进去。那个归档里的 `magic-context-overflow.test.mjs` 引用了备份时没带上的 vendor
 chunk，裸跑会以 `ERR_MODULE_NOT_FOUND` 退出 1；另一个归档测试能跑通，但会把它的用例算进总数：
@@ -45,7 +48,8 @@ chunk，裸跑会以 `ERR_MODULE_NOT_FOUND` 退出 1；另一个归档测试能�
 python3 scripts/pi-upgrade-gates.py archive-check "$HOME/.pi/agent/backups/pi-baseline-20261113-143834" scripts/magic-context-overflow.test.mjs extensions/pi-approval/approval.test.mjs
 ```
 
-归档闸门先对所有原名与 `.bak` 做完整预检；任一冲突都在改名前失败。
+归档闸门先把**整批**目标做完预检再动手：同一批里 `x` 与 `x.bak` 互为原名与 `.bak`、
+或目录里已经有 `x.bak.bak`（说明现状不是本闸门留下的）都算冲突，任一冲突整体退出 1、一个都不改名。
 执行期间普通异常会撤销已做的重命名，SIGINT/SIGTERM 延后到整批完成；重复执行直接核对已有 `.bak`。
 
 现在裸 `node --test` 与 `run-tests.sh` 跑的是同一批文件、同一份总数；`node scripts/pi-doc-numbers.mjs`
@@ -81,8 +85,8 @@ worker 的标记，继承它会打印 `skipping running files` 并退出 0。最
 | `extensions/pi-approval/approval.test.mjs` | 19 | 审批判定与 judge 接线 | — |
 | `scripts/docs-commands.test.mjs` | 34 | 文档源码及渲染后的 Bash 语法、粘贴规则、真实 Git HEAD/索引恢复、Node 环境与过滤入口、Nix/HM 失败路径、Restic 本次成功 ID 与非零退出、知识库 schema/列/FTS/向量与三处包 pin 闸门、配置原子替换、向量隔离、报告独立存档与生产目录清理 | review-3 原负例；review-sol-2：NODE_TEST_CONTEXT、零汇总、PYTHONOPTIMIZE、部分路径、缺失/短读/错配向量、同秒报告与隔离变量遗留；review-sol-3：快照向量成员、链接配置捕获与篡改、缺 MC 文件和报告生成失败 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本本身：TAP 汇总（含数字对不上）、声明数 > 执行数、Node 发现规则（与真 `node --test` 逐项对齐）、配置解析、空选择、window 数字 | C13（`# fail` 缺失/空清单/缺配置/`--test-name-pattern` 藏掉用例仍退出 0）；第八轮的 `.ts/.mts/.cts` 与 `test-*` |
-| `scripts/pi-upgrade-gates.test.mjs` | 22 | 集中快照/配置/Git/归档闸门，真 Restic 每次先 init，固定成员/SHA256/模式、链接捕获与隔离截断 | review-sol-5：已提交 WAL、MC 状态/零字节成员、无知识库 pin 的通用配置、access/default ACL、rollback/WAL 写锁、真实 SIGINT/SIGKILL 与日志恢复、后置归档冲突 |
-| **合计** | **173** | | |
+| `scripts/pi-upgrade-gates.test.mjs` | 30 | 集中快照/配置/Git/归档/Nix 代际闸门，真 Restic 每次先 init，固定成员/SHA256/模式、链接捕获与隔离截断 | review-sol-5：已提交 WAL、MC 状态/零字节成员、无知识库 pin 的通用配置、access/default ACL、rollback/WAL 写锁、真实 SIGINT/SIGKILL 与日志恢复、后置归档冲突；review-sol-6：回滚 flock 互斥与日志归属、WAL 读事务前置条件与 `--force-after-stop`、零字节 WAL、缺 SHM 的快照、源侧 ACL、符号链接目录的 realpath、批内归档冲突、代际必须是 system 目录 |
+| **合计** | **181** | | |
 
 doctor 本身：默认 28 项（`24 PASS / 4 WARN / 0 FAIL`，退出码 0），拆开跑是
 `--modules core` 22 项、`--modules memory` 5 项、`--modules magpie` 1 项，三者相加 = 28
@@ -194,7 +198,9 @@ echo "$SNAP"
 标签只写 `pre-upgrade`，不要写成 `pre-upgrade-$(date +%F)`：restic 的 `--tag` 是精确匹配，带日期的标签再用 `--tag pre-upgrade` 查会一条都查不到。日期本来就在快照的 `time` 字段里。
 
 备份前要求两处源目录及 `magic-context-storage/` 都存在，`AGENTS.md`、`settings.json`、
-`magic-context.jsonc` 都是非空常规文件；文件和父目录均拒绝符号链接。
+`magic-context.jsonc` 都是非空常规文件。**符号链接本身是合法的部署形状**（本机 `~/.config/cortexkit`
+就是指回仓库的链接），所有路径先 `realpath` 解析：Restic 把符号链接存成链接而不是内容，
+所以归档与成员检查都按解析后的路径；只有资产**文件**本身是链接时才拒绝。
 MC 存储至少有非空常规状态库 `context.db` 或 `state.sqlite`。整个存储目录的文件递归列入清单，
 包含零字节成员；每项固定相对路径、大小、SHA256 与模式，备份还原后缺项、多项或变化均失败。
 通用配置只校验 JSON 对象、`packages` 列表且不含被否决的 `defaultProjectTrust`，允许 `{"packages":[]}`。
@@ -217,8 +223,11 @@ Restic 非零退出（包括带 summary 的 3）直接失败，闸门在 `PYTHON
 python3 scripts/pi-upgrade-gates.py sync-config "$HOME/.config/cortexkit/magic-context.jsonc" "$HOME/.pi/agent/magic-context-config/cortexkit/magic-context.jsonc"
 ```
 
-源和目标为同一 inode 时 `sync-config` 直接通过；否则同目录暂存、原子替换，保留更严格的模式。
-源/目标拒绝目录和符号链接，目标或父目录带 ACL 直接失败。同步成功后再用 `git status` 检查改动。
+源和目标为同一 inode 时 `sync-config` 直接通过（比较用 `realpath` 解析后的路径，硬链接仍算同一个文件）；
+否则同目录暂存、原子替换，保留更严格的模式。
+源/目标拒绝目录与符号链接**文件**，源或目标（含目标父目录）带 ACL 直接失败：
+本工具不保留 ACL，不会静默把权限改窄或改宽。源路径上的符号链接目录（如 `~/.config/cortexkit`）
+先解析再判断。同步成功后再用 `git status` 检查改动。
 
 回滚时先还原到临时目录核对，再覆盖回原位；不要直接覆盖正在被 Pi 使用的数据库：
 
@@ -234,7 +243,8 @@ cd ~/.pi/agent && git status          # 确认没有未提交改动被覆盖
 
 确认暂存产物后，单独恢复 `settings.json` 可调用同一个配置闸门。
 目标必须是常规文件；模式取快照与现有权限的交集，0600 不会扩成 0644。
-目标或直接父目录带 access/default ACL 时直接失败；此工具不保留 ACL，须先由操作者处理。
+源或目标（含直接父目录）带 access/default ACL 时直接失败；此工具不保留 ACL，
+源带非默认 ACL 就属于「该配置不支持自动还原」，须先由操作者处理，不会静默去 ACL。
 通用配置恢复不要求 pi-knowledge pin；知识库版本 pin 由知识库回滚单独核对。
 
 ```bash
@@ -289,6 +299,8 @@ sudo nixos-rebuild switch --rollback    # 无异常再落盘，重启后仍是�
 ```
 
 `nix-active` 核对的是**非当前代际里 id 最大的那一代**，而不是 `CUR-1`。
+代际必须**真的是一代**：链接名匹配 `system-<数字>-link`，且解析后的目标是一个目录、里面有
+`nixos` 与 `kernel`；指向普通文件的 `system-2-link` 不算代际（旧版会把它当成 current=2 并放行）。
 代际是 `18,22*` 时 `test --rollback` 会去 `system-18-link`；闸门拒绝缺失的代际或运行时链接。
 `nix-check` 要求当前代际等于最高代际，否则停止并提示显式选择 `$GEN`。
 不要用 `ls -l /nix/var/nix/profiles/ | grep -E 'system(-[0-9]+)?-link' | tail -3` 判断：

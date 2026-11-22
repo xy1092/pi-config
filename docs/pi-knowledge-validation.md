@@ -70,7 +70,8 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
    `backup` 固定预检的 knowledge.db、每个向量与配置的 SHA256/模式，按本次 summary ID
    在 `~/tmp` 全新目录实际还原，复核 host/tag/精确路径与全部文件成员，再重跑 SQLite/schema/FTS/向量/版本闸门。
    SQLite 先用 backup API 复制含已提交 WAL 的一致性副本，再在副本检查 schema；不能取得副本就失败并要求先停 Pi。
-   数据库及现存 WAL/SHM 都列入文件校验；不再使用会忽略 WAL 的 `immutable=1`。
+   数据库与源里**实际存在**的 WAL 都列入文件校验（checkpoint 后的零字节 WAL 是合法成员，且仍是必需的）；
+   `-shm` 不列入必需成员：SQLite 打开就会重建，快照缺它不算失败，旧版因此把还原验证弄得一定失败。
    预检后文件被删除、向量被截断或内容变化、常规配置被替换为链接，都不会发布成功 ID。
    所有 Pi 进程必须已退出，防止备份期间 SQLite/WAL 与向量并发变化。
    链接配置捕获到私有 `~/tmp/knowledge-settings.*` 的常规文件，manifest 记录原始路径、
@@ -172,9 +173,15 @@ mkdir -p "$(dirname "$PI_KNOWLEDGE_DIR")" "$HOME/tmp/kb-probe-src"
 
 ## 回滚
 
-先退出升级后启动的全部 Pi 会话与索引进程，再运行下面的命令。
-闸门在替换前以 `BEGIN EXCLUSIVE` 检测现用库写锁，并持有该事务直到交换完成；
-被占用时失败且不更换目录。WAL 模式的独占事务不能检测空闲连接，退出 Pi 是必要前提。
+先退出升级后启动的全部 Pi 会话与索引进程，再运行下面的命令。回滚有两个互不替代的前置条件：
+
+- **进程级互斥**：回滚全程持有 `~/.pi/knowledge-restore.lock`（`flock` 独占）。只有持锁者能写或删
+  `~/.pi/knowledge-restore.json` 事务日志；第二个回滚抢不到锁就退出 1 并提示，不会去“恢复”别人
+  正在用的日志（旧版因此会把 A 的日志删掉）。锁文件在目标目录之外，不要手工删它。
+- **Pi 已退出**：WAL 模式下的 `BEGIN EXCLUSIVE` 拦不住读事务（读事务仍 `in_transaction=True`），
+  因此闸门不再靠它对抗 WAL 语义，而是要求可观测状态：`~/.pi/knowledge/` 下没有 `knowledge.db-shm`，
+  `knowledge.db-wal` 不存在或为空。检测到就 FAIL 并提示先停 Pi；停 Pi 后这两个文件仍在（崩溃会话
+  留下的）时，确认没有 Pi 进程再显式加 `--force-after-stop`。写锁检查仍然保留，但它只是补刀。
 
 ```bash
 python3 scripts/pi-upgrade-gates.py restore-knowledge --repo /run/media/xy/shandisk/restic-nixos --id "${SNAP:?先保存完整备份闸门成功公布的 ID}"
@@ -183,7 +190,7 @@ python3 scripts/pi-upgrade-gates.py restore-knowledge --repo /run/media/xy/shand
 `restore-knowledge` 在任何生产目录移动前核对同一 ID 的 host/tag/精确路径、文件成员、
 SQLite/schema/FTS/向量与配置版本；配置目标若是目录或符号链接立即拒绝。
 配置通过 `restore-config` 同目录暂存、校验与 `os.replace`，模式取快照与现有文件权限的交集，
-不会把 0600 扩成 0644；目标或父目录带 ACL 则失败，工具不保留 ACL。
+不会把 0600 扩成 0644；源或目标（含父目录）带 ACL 则失败，工具不保留 ACL，也不会静默去 ACL。
 替换前同步旧配置副本与 `~/.pi/knowledge-restore.json` 事务日志，再交换库与配置；
 提交或回退期间推迟 SIGINT/SIGTERM，普通异常同时恢复两者。SIGKILL 后日志保留，
 再次运行同一命令先按日志恢复两者并非零退出，确认现场后再单独重试回滚。
