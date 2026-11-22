@@ -59,6 +59,7 @@ bash scripts/run-tests.sh       # 判据：每个测试文件全绿、退出码 
 | `extensions/pi-approval/approval.test.mjs` | 20 | 审批判定与 judge 接线（含 full 模式提前返回） |
 | `scripts/docs-commands.test.mjs` | 9 | 文档围栏可粘贴性、验收入口的过滤拒绝、测试清单对账 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本自身（TAP 汇总、Node 发现规则、配置解析） |
+| `extensions/pi-safety/undo.test.mjs` | 3 | `/undo` 满额裁剪顺序：恢复最旧快照、恢复后再撤回、目标缺失不写保护快照 |
 
 单独重跑某一个文件只需要点名它，例如 `node --test scripts/pi-doctor.test.mjs`。
 

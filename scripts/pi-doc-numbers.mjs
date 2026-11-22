@@ -48,6 +48,7 @@ const DEFAULT_TEST_FILES = [
   'scripts/magic-context-home.test.mjs',
   'scripts/magic-context-overflow.test.mjs',
   'extensions/pi-approval/approval.test.mjs',
+  'extensions/pi-safety/undo.test.mjs',
   // The docs' own bash fences and the rollback block: a documented command that cannot be
   // pasted is a bug in the docs, and three reviews in a row found one.
   'scripts/docs-commands.test.mjs',

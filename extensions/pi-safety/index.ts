@@ -159,10 +159,25 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify("没有匹配的快照序号", "error");
 				return;
 			}
-			if (fs.existsSync(pick.target)) {
-				snapshot(pick.target, ctx.cwd); // pre-restore guard shot
+			// The pre-restore guard shot runs prune(), and prune deletes the oldest
+			// snapshots once the project is at KEEP_PER_PROJECT. Restoring that oldest
+			// shot therefore deleted the very file about to be copied back (ENOENT, and
+			// the chosen snapshot was gone). Stage the content outside the manifest
+			// first, then snapshot, then write the staged bytes.
+			const staged = pick.file + ".restore-tmp";
+			fs.copyFileSync(pick.file, staged);
+			try {
+				if (fs.existsSync(pick.target)) {
+					snapshot(pick.target, ctx.cwd); // pre-restore guard shot
+				}
+				fs.copyFileSync(staged, pick.target);
+			} finally {
+				try {
+					fs.unlinkSync(staged);
+				} catch {
+					/* already gone */
+				}
 			}
-			fs.copyFileSync(pick.file, pick.target);
 			ctx.ui.notify(`已恢复 ${pick.target}`, "info");
 		},
 	});
