@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run Pi with full permissions for this session only:
+#   - PI_CODEX_EXEC_SANDBOX=off disables the bwrap sandbox for exec_command
+#   - --auto-approve auto-approves all pi-permission-system `ask` gates
+# Still delegates to ./pi so agent-lab.slice memory/task limits remain active.
+set -eu
+
+scripts_dir=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+
+# Place --auto-approve after any prompt/flags (or right before `--`), because Pi
+# treats a bare word immediately following a flag as that flag's value.
+has_auto_approve=0
+before_sep=()
+after_sep=()
+seen_sep=0
+for arg in "$@"; do
+  if [[ $seen_sep -eq 0 && $arg == "--" ]]; then
+    seen_sep=1
+    continue
+  fi
+  if [[ $seen_sep -eq 0 ]]; then
+    if [[ $arg == "--auto-approve" || $arg == --auto-approve=* ]]; then
+      has_auto_approve=1
+    fi
+    before_sep+=("$arg")
+  else
+    after_sep+=("$arg")
+  fi
+done
+
+args=("${before_sep[@]}")
+if [[ $has_auto_approve -eq 0 ]]; then
+  args+=("--auto-approve")
+fi
+if [[ $seen_sep -eq 1 ]]; then
+  args+=("--" "${after_sep[@]}")
+fi
+
+export PI_CODEX_EXEC_SANDBOX=off
+exec "$scripts_dir/pi" "${args[@]}"

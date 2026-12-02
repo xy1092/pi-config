@@ -15,6 +15,7 @@ link_file() {
 }
 
 link_file "$scripts_dir/pi" "$HOME/.local/bin/pi"
+link_file "$scripts_dir/pi-full" "$HOME/.local/bin/pi-full"
 for name in pi-insights pi-insights-weekly; do
   link_file "$scripts_dir/systemd/$name.service" "$unit_dir/$name.service"
   link_file "$scripts_dir/systemd/$name.timer" "$unit_dir/$name.timer"
