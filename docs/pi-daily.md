@@ -49,7 +49,7 @@ Magic Context 是日常 Pi 的主要记忆与压缩层，普通 Pi 复用 `agent
 
 规则文件是 `extensions/pi-permission-system/config.json`；**同一 scope 内最后一条匹配的规则胜出**，链式命令按 `&&`/`||`/`;`/`|` 拆开后逐条匹配、取最严格结果。`*` 通配符跨空格，所以 `rm -rf /tmp/*` 这类规则会连带放行 `rm -rf /tmp/a ../src`：本机不写目录级 `rm` 放行规则，递归删除一律先问（一次会话内批准）。`sudo`、`xargs`、`find -exec`、`bash -c` 等包装命令的 allow 会被强制抬到 ask。
 
-`bwrap` 内 `/mnt` 不挂载，`~/.pi/agent` 与 `/etc/nixos` 只读，`nix build` / `nixos-rebuild build` 可用（挂载了 daemon socket），`switch` 不可用。手动进出沙箱用 `/sandbox status|on|offline|off`。单次会话需要完全放行（关闭 `bwrap` 且自动批准所有 `ask` 门禁）时，使用 `~/.local/bin/pi-full`（等价于 `PI_CODEX_EXEC_SANDBOX=off` + `--auto-approve`，仍复用 `agent-lab.slice`），或在会话内依次执行 `/permission-system:auto-approve on` 与 `/sandbox off`。旧 `extensions/pi-approval` 已归档到 `archive/disabled-extensions/pi-approval`，不再加载。
+`bwrap` 内 `/mnt` 不挂载，`~/.pi/agent` 与 `/etc/nixos` 只读，`nix build` / `nixos-rebuild build` 可用（挂载了 daemon socket），`switch` 不可用。手动进出沙箱用 `/sandbox status|on|offline|off`。单次交互会话需要完全放行（同时开启 `auto-approve` 并关闭 `bwrap` 沙箱）时，在 Pi 内直接执行 `/full`（或 `/full on`），恢复保护执行 `/full off`，查看状态执行 `/full status`（由 `extensions/full-mode.ts` 联动 `/permission-system:auto-approve` 与 `/sandbox`，仅影响当前会话，不写文件）。旧 `extensions/pi-approval` 已归档到 `archive/disabled-extensions/pi-approval`，不再加载。
 
 ## 子代理角色与派发
 
