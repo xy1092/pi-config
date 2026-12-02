@@ -292,6 +292,33 @@ test("describeBwrapPlan summarises writable roots, chdir and masking", () => {
   assert.match(text, /masked credentials: .*\.ssh/);
 });
 
+test("credential patterns mask rotated backups beside the canonical file", () => {
+  const plan = buildSandboxPlan(options({
+    credentialFiles: [`${HOME}/.pi/agent/auth.json`],
+    credentialPatterns: [`${HOME}/.pi/agent/auth.json.*`, `${HOME}/.pi/agent/*.bak-*`],
+    listDir: (dir) => {
+      if (dir !== `${HOME}/.pi/agent`) return [];
+      return ["auth.json", "auth.json.bak-pre-rename", "models.json.bak-200k", "settings.json"];
+    },
+    exists: () => true,
+  }));
+  const masked = plan.maskedPaths;
+  assert.ok(masked.includes(`${HOME}/.pi/agent/auth.json.bak-pre-rename`), "rotated auth backup must be masked");
+  assert.ok(masked.includes(`${HOME}/.pi/agent/models.json.bak-200k`), "rotated models backup must be masked");
+  assert.equal(masked.includes(`${HOME}/.pi/agent/settings.json`), false, "unrelated files stay readable");
+
+  const lastBind = plan.args.lastIndexOf("--bind");
+  const firstMask = plan.args.findIndex((arg) => arg === "--tmpfs");
+  assert.ok(firstMask > lastBind, "credential masking must follow every writable bind");
+});
+
+test("the shipped credential list covers the canonical secret files", () => {
+  const plan = buildSandboxPlan(options({ listDir: (dir) => (dir === `${HOME}/.pi/agent` ? [] : []), exists: () => true }));
+  for (const path of [`${HOME}/.pi/agent/auth.json`, `${HOME}/.pi/agent/models.json`]) {
+    assert.ok(plan.maskedPaths.includes(path), `${path} must be masked by default`);
+  }
+});
+
 test("isWithin is path-component aware", () => {
   assert.equal(isWithin("/a/b", "/a/b/c"), true);
   assert.equal(isWithin("/a/b", "/a/bc"), false);

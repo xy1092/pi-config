@@ -53,3 +53,6 @@ pi-web-access/
 
 # 子代理运行态
 subagent-sessions/
+
+# /vision 运行时保存的配置（扩展启动时重写）
+vision.json

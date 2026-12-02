@@ -1,18 +1,5 @@
-From efbd6abf6a3e744800ddb1244b94ca8d991c355b Mon Sep 17 00:00:00 2001
-From: xy1092 <186387525+xy1092@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 18:48:11 +0800
-Subject: [PATCH] feat(sandbox): Linux bwrap backend via managed bwrap-core.ts
-
-Replace the macOS-only sandbox gate with a per-exec launch vector:
-bwrap on Linux (on/offline/off, /sandbox status), Seatbelt on macOS.
-Writable roots come from the Pi session cwd only; exec workdir reaches
---chdir and can never add a --bind.
----
- index.ts | 225 +++++++++++++++++++++++++++++++++++++++++++++----------
- 1 file changed, 185 insertions(+), 40 deletions(-)
-
 diff --git a/index.ts b/index.ts
-index c6bafad..f4891b2 100644
+index c6bafad..cd12ea3 100644
 --- a/index.ts
 +++ b/index.ts
 @@ -8,6 +8,14 @@ import { StringDecoder } from "node:string_decoder";
@@ -164,7 +151,7 @@ index c6bafad..f4891b2 100644
    const sandboxDenyWritePaths = [...(resolved.denyWritePaths ?? [])];
    let sandboxSource: SandboxSource | "runtime" = resolved.source;
    const sandboxWarnings = [...resolved.warnings];
-@@ -835,6 +890,46 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+@@ -835,6 +890,56 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
    let ui: ExtensionContext["ui"] | undefined;
    let processSampler: NodeJS.Timeout | undefined;
  
@@ -195,6 +182,16 @@ index c6bafad..f4891b2 100644
 +      return wrapCommandForSandbox(input.shell, input.shellArgs, sandboxProfile);
 +    }
 +    const plan = planFor(input.sessionCwd, input.targetCwd);
++    // Fail closed: an active sandbox mode that cannot build a plan means bwrap is
++    // missing. Running the command unsandboxed there would silently drop every
++    // read-only control plane and credential mask, so refuse unless the operator
++    // explicitly opts in.
++    if (!plan && sandboxActive() && process.env.PI_CODEX_EXEC_ALLOW_UNSANDBOXED !== "1") {
++      throw new Error(
++        `sandbox mode "${sandboxMode}" is active but bwrap is unavailable; refusing to run unsandboxed. ` +
++          `Install bubblewrap or set PI_CODEX_EXEC_BWRAP, or set PI_CODEX_EXEC_ALLOW_UNSANDBOXED=1 to opt in.`,
++      );
++    }
 +    if (!plan || !plan.enabled) {
 +      return { bin: input.shell, argv: input.shellArgs, sandboxed: false, plan };
 +    }
@@ -205,13 +202,13 @@ index c6bafad..f4891b2 100644
 +  function bwrapAvailabilityWarning() {
 +    if (process.platform !== "linux" || !sandboxActive()) return undefined;
 +    if (resolveBwrapBinary()) return undefined;
-+    return `bwrap not found (install bubblewrap or set ${BWRAP_ENV}); exec_command runs UNSANDBOXED until it is available.`;
++    return `bwrap not found (install bubblewrap or set ${BWRAP_ENV}); exec_command is REFUSED until it is available (set PI_CODEX_EXEC_ALLOW_UNSANDBOXED=1 to override).`;
 +  }
 +
    function sampleProcesses() {
      const live = [...sessions.values()].filter((session) => session.pid && session.exitCode === undefined);
      if (!live.length) {
-@@ -857,32 +952,37 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+@@ -857,32 +962,37 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
    function updateStatus() {
      const liveTtys = active().filter((session) => session.tty);
      const count = liveTtys.length;
@@ -261,7 +258,7 @@ index c6bafad..f4891b2 100644
          ui.setWidget(
            "pi-codex-exec",
            (_tui, theme) => ({
-@@ -909,6 +1009,13 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+@@ -909,6 +1019,13 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
        const msg = "pi-codex-exec sandbox config warning:\n" + sandboxWarnings.map((w) => "- " + w).join("\n");
        emitNotice(msg, "warning", ctx);
      }
@@ -275,7 +272,7 @@ index c6bafad..f4891b2 100644
    }
  
    function forget(session: Session) {
-@@ -956,7 +1063,10 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+@@ -956,7 +1073,10 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
        });
        sessions.set(id, session);
        try {
@@ -287,7 +284,7 @@ index c6bafad..f4891b2 100644
          processSampler ??= setInterval(sampleProcesses, PROCESS_SAMPLE_MS).unref();
          await session.wait(yieldWindow(yield_time_ms), signal);
          signal?.throwIfAborted();
-@@ -1088,27 +1198,49 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+@@ -1088,27 +1208,49 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
    };
  
    const sandboxCommand = {
@@ -344,7 +341,7 @@ index c6bafad..f4891b2 100644
          return;
        }
        if (action === "off") {
-@@ -1120,25 +1252,38 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+@@ -1120,25 +1262,38 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
          sandboxSource = "runtime";
          sandboxProfile = undefined;
          updateStatus();
@@ -388,6 +385,3 @@ index c6bafad..f4891b2 100644
        const showWarningsInStatus = ctx?.mode === "tui" && getNoticeUI(ctx) && sandboxWarnings.length > 0;
        if (showWarningsInStatus) {
          lines.push("  warnings:");
--- 
-2.54.0
-

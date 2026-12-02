@@ -16,7 +16,7 @@
  *     writable bind so that a writable parent can never re-expose them.
  */
 import { mkdirSync } from "node:fs";
-import { realpathSync, existsSync } from "node:fs";
+import { realpathSync, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -38,7 +38,19 @@ export const DEFAULT_SENSITIVE_ROOTS = [
 
 /** Credential material hidden inside the sandbox (appended last). */
 export const DEFAULT_CREDENTIAL_DIRS = ["~/.ssh", "~/.gnupg", "~/.config/magpie", "~/.aws", "~/.kube"] as const;
-export const DEFAULT_CREDENTIAL_FILES = ["~/.pi/agent/auth.json"] as const;
+export const DEFAULT_CREDENTIAL_FILES = ["~/.pi/agent/auth.json", "~/.pi/agent/models.json", "~/.pi/agent/models-store.json"] as const;
+
+/**
+ * Credential files that exist under generated names (rotated backups, export
+ * dumps). Masking only the canonical path leaks every copy beside it, so the
+ * builder expands these globs against the real directory listing.
+ */
+export const DEFAULT_CREDENTIAL_PATTERNS = [
+  "~/.pi/agent/auth.json.*",
+  "~/.pi/agent/models.json.bak*",
+  "~/.pi/agent/*.bak-*",
+  "~/.pi/agent/auth*.json",
+] as const;
 
 /** Host system trees reused read-only. */
 export const DEFAULT_SYSTEM_READ_ONLY = ["/nix", "/run/current-system", "/etc", "/bin", "/usr"] as const;
@@ -95,6 +107,10 @@ export interface BuildSandboxOptions {
   sensitiveRoots?: readonly string[];
   credentialDirs?: readonly string[];
   credentialFiles?: readonly string[];
+  /** Glob patterns (one path segment) expanded against the real directory listing. */
+  credentialPatterns?: readonly string[];
+  /** Injectable directory listing for the credential globs. */
+  listDir?: (dir: string) => string[];
   systemReadOnly?: readonly string[];
   systemProtectedPrefixes?: readonly string[];
 }
@@ -129,6 +145,17 @@ export function isWithin(parent: string, child: string): boolean {
 
 function stripTrailingSlash(value: string): string {
   return value.length > 1 && value.endsWith("/") ? value.slice(0, -1) : value;
+}
+
+/** Translate a single path-segment glob (*, ?) into an anchored RegExp. */
+function globToRegExp(pattern: string): RegExp {
+  let source = "";
+  for (const char of pattern) {
+    if (char === "*") source += "[^/]*";
+    else if (char === "?") source += "[^/]";
+    else source += char.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp("^" + source + "$");
 }
 
 /**
@@ -202,6 +229,7 @@ export function resolveSandboxScope(options: BuildSandboxOptions): SandboxScope 
  */
 export function buildSandboxPlan(options: BuildSandboxOptions): SandboxPlan {
   const exists = options.exists ?? existsSync;
+  const listDir = options.listDir ?? ((dir: string) => readdirSync(dir));
   const realpath = options.realpath ?? ((path: string) => {
     try {
       return realpathSync(path);
@@ -299,6 +327,24 @@ export function buildSandboxPlan(options: BuildSandboxOptions): SandboxPlan {
       if (!exists(target)) continue;
       args.push("--ro-bind", "/dev/null", target);
       maskedPaths.push(target);
+    }
+    for (const pattern of options.credentialPatterns ?? DEFAULT_CREDENTIAL_PATTERNS) {
+      const expanded = resolve(toAbsolute(pattern, home));
+      const dir = resolve(expanded, "..");
+      const matcher = globToRegExp(expanded.slice(dir.length + 1));
+      let names: string[] = [];
+      try {
+        names = listDir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names.sort()) {
+        if (!matcher.test(name)) continue;
+        const target = join(dir, name);
+        if (!exists(target) || maskedPaths.includes(target)) continue;
+        args.push("--ro-bind", "/dev/null", target);
+        maskedPaths.push(target);
+      }
     }
   }
 
