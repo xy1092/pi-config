@@ -50,21 +50,33 @@
   },
   "defaultProjectTrust": "ask",
   "subagents": {
+    "disableBuiltins": true,
+    "defaultModel": "magpie/auto/deepseek-v4.1-flash",
+    "defaultExtensions": [
+      "npm:pi-web-access",
+      "npm:@gotgenes/pi-permission-system"
+    ],
     "agentOverrides": {
-      "explorer-fast": {
+      "explore": {
         "model": "magpie/auto/deepseek-v4.1-flash"
       },
-      "analyst-deep": {
+      "implement": {
+        "model": "magpie/auto/deepseek-v4.1-flash"
+      },
+      "analyze": {
         "model": "magpie/auto/deepseek-v4-pro"
       },
-      "implementer": {
-        "model": "magpie/auto/deepseek-v4.1-flash"
+      "review": {
+        "model": "magpie/group/gpt6.2sol"
       },
-      "planner": {
-        "model": "magpie/auto/gpt-6.1-sol"
-      },
-      "reviewer": {
-        "model": "magpie/auto/gpt-6.1-sol"
+      "lead": {
+        "model": "magpie/group/gpt6.2sol"
+      }
+    },
+    "watchdog": {
+      "enabled": false,
+      "children": {
+        "enabled": false
       }
     }
   },
@@ -96,7 +108,7 @@
       ],
       "themes": []
     },
-    "npm:pi-subagents@0.88.1"
+    "npm:pi-subagents@0.90.0"
   ],
   "quietStartup": false,
   "lastChangelogVersion": "1.7.0",
@@ -112,6 +124,7 @@
     "{\"source\":\"npm:pi-atelier@0.22.0\",\"scope\":\"user\"}": "0.22.0",
     "{\"source\":\"npm:pi-compact-tools@0.18.0\",\"scope\":\"user\"}": "0.18.0",
     "{\"source\":\"npm:@gotgenes/pi-permission-system@45.0.0\",\"scope\":\"user\"}": "45.0.0",
-    "{\"source\":\"npm:pi-native-questions@0.2.0\",\"scope\":\"user\"}": "0.2.0"
+    "{\"source\":\"npm:pi-native-questions@0.2.0\",\"scope\":\"user\"}": "0.2.0",
+    "{\"source\":\"npm:pi-subagents@0.90.0\",\"scope\":\"user\"}": "0.90.0"
   }
 }

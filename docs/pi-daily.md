@@ -22,7 +22,7 @@ systemctl --user list-timers 'pi-insights*'
 
 ## 模型、快捷命令与视图
 
-- `/use-fast`：DeepSeek Flash / low；`/use-balanced`：`auto/deepseek-v4.1-flash`（Magpie 路由）/ low；`/use-deep`：DeepSeek Pro / high；`/use-gpt`：GPT Sol / high。全部经 Magpie，DeepSeek 直连 provider 余额不足会返回 402。
+- `/use-fast`：`auto/deepseek-v4.1-flash` / low；`/use-balanced`：`auto/deepseek-v4.1-flash`（Magpie 路由）/ high；`/use-deep`：`auto/deepseek-v4-pro` / high；`/use-gpt`：`group/gpt6.2sol` / high。四档以 `extensions/model-switch.ts` 的 presets 为准（`/use-balanced` 是 high，不是 low）。全部经 Magpie，DeepSeek 直连 provider 余额不足会返回 402。
 - `/agent-status` 查看实际模型与工具；`/undo list` 与 `/undo last` 查看或恢复 `edit`/`write` 前快照（`pi-safety` 扩展）。
 - 模型 scope 由 `settings.json` 的 `enabledModels` 决定，`magpie visible pi` 是 Magpie 侧的隐藏名单，两者不是同一层。
 
@@ -36,7 +36,7 @@ Magic Context 是日常 Pi 的主要记忆与压缩层，普通 Pi 复用 `agent
 
 - 向量模型由用户服务 `magic-context-embedding.service` 通过 `127.0.0.1:19384/v1` 提供，Node/ONNX 后端运行，文本仅发往本机，不走云端 embedding。
 - Dreamer 的定时任务依赖 Pi 进程运行，不是独立的系统定时服务；本机已按方案关闭 Dreamer 注入。
-- Historian 默认 GPT Sol / medium，DeepSeek Pro / high 为后备（该模型 `thinkingLevelMap.medium` 为 null，写 medium 等于不生效），历史摘要启用二次编辑。
+- Historian 默认 `magpie/group/gpt6.2sol` / medium，后备 `magpie/auto/deepseek-v4-pro` / high（该模型 `thinkingLevelMap.medium` 为 null，写 medium 等于不生效），历史摘要启用二次编辑，超时 `historian_timeout_ms: 600000`。
 - `ctx_*` 与 `todowrite` 在 smart/auto 权限模式下直接放行；后台助手只加载 Magic Context 自带的作用域工具，不加载主会话的整套扩展。
 - 定时 SQLite 备份由 `pi-memory-backup.timer` 调用 `scripts/backup-magic-context.py`，保留最近 7 份，目录不入库。
 
@@ -57,16 +57,15 @@ Magic Context 是日常 Pi 的主要记忆与压缩层，普通 Pi 复用 `agent
 
 | 角色 | 工具面 | 用途 |
 | --- | --- | --- |
-| `explorer-fast` | 只读定位 | 找文件、符号、依赖、调用链 |
-| `analyst-deep` | 只读 + 命令/联网 | 大日志、文档、复杂上下文取证 |
-| `planner` | 只读 | 复杂或高风险任务的实施计划 |
-| `implementer` | 写 + 命令/联网 | 实现、调试、验证 |
-| `reviewer` | 只读 + 命令/联网 | 独立验收，输出 PASS/FAIL/BLOCKED |
-| `ecosystem-researcher` | 只读 + 联网 | 生态调研，核对社区与官方来源 |
-| `kaoyan-researcher` | 写 + 联网 | 考研资料调研并按项目 SCHEMA 落盘 |
+| `explore` | 只读 + 联网 | 找文件、符号、依赖、调用链（无 shell） |
+| `analyze` | 只读 + 命令/联网 | 大日志、文档、复杂上下文取证，兼做架构方案设计 |
+| `implement` | 写 + 命令/联网 | 实现、调试、验证 |
+| `review` | 只读 + 命令/联网 | 独立验收，输出 PASS/FAIL/BLOCKED |
 | `lead` | 写 + 派工 | 两层委派，最多嵌套 2 层 |
 
-派发一次的六要素：目标、精确路径与所有权、已知证据、约束与禁区、必跑检查、验收标准。builtin 写角色已通过 `subagents.disableBuiltins` 关闭。只读角色无法写报告文件，需要落盘时改用 `implementer` 或由主会话落盘。子代理运行态写入 `subagent-sessions/`，`globalConcurrencyLimit` 为 4，每会话最多 2 个活动异步 run。
+旧角色 `explorer-fast`/`implementer`/`analyst-deep`/`reviewer` 已重命名为上表 5 个通用名；`planner`、`ecosystem-researcher`、`kaoyan-researcher` 已归档到 `archive/disabled-agents/`（方案设计并入 `analyze`，生态调研由带联网的 `explore`/`analyze` 覆盖）。`implement`/`analyze`/`review`/`lead` 四个有 shell 的角色在 frontmatter 用 `subagentOnlyExtensions` 强制挂 `extensions/rtk.ts` 与 `vendor/pi-codex-exec`，因此子代理同样受 `bwrap` 沙箱与权限门禁约束。写多步 workflow 前先读技能 `pi-workflow-notes`。
+
+派发一次的六要素：目标、精确路径与所有权、已知证据、约束与禁区、必跑检查、验收标准。builtin 写角色已通过 `subagents.disableBuiltins` 关闭。只读角色无法写报告文件，需要落盘时改用 `implement` 或由主会话落盘。子代理运行态写入 `subagent-sessions/`，`globalConcurrencyLimit` 为 4，每会话最多 2 个活动异步 run。
 
 ## 升级与体检
 

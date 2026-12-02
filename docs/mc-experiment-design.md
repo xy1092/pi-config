@@ -3,6 +3,13 @@
 本文件只写设计与闸门，**不改生产配置**。任何一节要落地，先按「闸门」一节给出实测数据，
 再单独提交；本文件本身不构成改动授权。
 
+> **2026-12-02 现状**：本文件仍是设计稿，但生产配置此后已按 Phase 4 瘦身采纳了实验组方向——
+> `memory.injection_budget_tokens` 16000 → 3000、`execute_threshold_percentage: 60` →
+> `execute_threshold_tokens: { "default": 400000 }`、`dreamer.disable: true`。
+> 因此下面「当前基线」表与「本机 60% 阈值」一列保留的是**设计时**的对照数据，不再是现值；
+> 现值以 `magic-context-config/cortexkit/magic-context.jsonc`、`docs/pi-daily.md` 与
+> `scripts/pi-doctor.mjs` 的 `PINNED_MC` 为准。
+
 ## 当前基线（生产值，勿在实验前改）
 
 `magic-context-config/cortexkit/magic-context.jsonc`（`~/.config/cortexkit/` 那份是同值副本，

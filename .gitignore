@@ -50,3 +50,6 @@ insights/
 extensions/herdr-desktop-observer.ts
 # pi-web-access 运行态版本戳
 pi-web-access/
+
+# 子代理运行态
+subagent-sessions/

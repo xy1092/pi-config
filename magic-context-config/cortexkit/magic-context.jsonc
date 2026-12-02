@@ -9,19 +9,19 @@
     "two_pass": true,
     "maxTokens": 32768,
     "pi": {
-      "model": "magpie/auto/gpt-6.1-sol",
+      "model": "magpie/group/gpt6.2sol",
       "thinking_level": "medium",
       "fallback_models": [
         {
-          "model": "magpie/deepseek/deepseek-v4-pro",
+          "model": "magpie/auto/deepseek-v4-pro",
           "thinking_level": "high"
         }
       ]
     }
   },
   "dreamer": {
-    "disable": false,
-    "inject_docs": true,
+    "disable": true,
+    "inject_docs": false,
     "pi": {
       "model": "magpie/auto/gpt-6.1-sol",
       "thinking_level": "medium",
@@ -94,15 +94,15 @@
   },
   "memory": {
     "enabled": true,
-    "injection_budget_tokens": 16000,
-    "auto_promote": true,
+    "injection_budget_tokens": 3000,
+    "auto_promote": false,
     "auto_search": {
-      "enabled": true,
+      "enabled": false,
       "score_threshold": 0.55,
       "min_prompt_chars": 5
     },
     "git_commit_indexing": {
-      "enabled": true,
+      "enabled": false,
       "since_days": 3650,
       "max_commits": 20000
     }
@@ -115,8 +115,9 @@
   "prompt_surface": {
     "default": "full"
   },
-  "execute_threshold_percentage": 60,
-  "protected_tokens": 96000,
+  "execute_threshold_tokens": {
+    "default": 400000
+  },
   "keep_reasoning_tokens": 32000,
   "history_budget_percentage": 0.25,
   "smart_notes": {

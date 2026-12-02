@@ -1,5 +1,14 @@
 {
+  "defaultSessionDir": "/home/xy/.pi/agent/subagent-sessions",
   "globalConcurrencyLimit": 4,
   "maxActiveAsyncRunsPerSession": 2,
+  "scheduledRuns": { "enabled": false },
+  "missions": { "enabled": false },
+  "inlineToolDisplay": "summary",
+  "fleetView": true,
+  "asyncWidget": false,
+  "toolActivation": "eager",
+  "pinToolDeclarations": true,
+  "timeoutMs": 1800000,
   "checkpointBeforeDeadlineMs": 300000
 }

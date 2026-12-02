@@ -3,7 +3,7 @@ const presets = {
   fast: ["magpie", "auto/deepseek-v4.1-flash", "low"],
   balanced: ["magpie", "auto/deepseek-v4.1-flash", "high"],
   deep: ["magpie", "auto/deepseek-v4-pro", "high"],
-  gpt: ["magpie", "auto/gpt-6.1-sol", "high"],
+  gpt: ["magpie", "group/gpt6.2sol", "high"],
 } as const;
 export default function(pi: ExtensionAPI) {
   for (const [name, [provider, id, thinking]] of Object.entries(presets)) {

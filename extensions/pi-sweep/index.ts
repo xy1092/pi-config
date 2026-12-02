@@ -9,8 +9,8 @@
  * a deep analyst for one deduplicated, cited report.
  *
  * Model roles are taken from your existing user agents when present:
- *   fan-out  prefers explorer-fast   (cheap/fast)
- *   synthesize prefers analyst-deep  (strong reasoning)
+ *   fan-out  prefers explore   (cheap/fast)
+ *   synthesize prefers analyze  (strong reasoning)
  */
 
 import { spawn } from "node:child_process";
@@ -252,12 +252,12 @@ export default function (pi: ExtensionAPI) {
 		const agents = discoverUserAgents();
 		const fanoutSpec = pickRole(
 			agents,
-			["explorer-fast", "explorer"],
+			["explore"],
 			["read", "grep", "find", "ls"],
 		);
 		const synthSpec = pickRole(
 			agents,
-			["analyst-deep", "analyst", "planner"],
+			["analyze"],
 			["read", "grep", "find", "ls"],
 		);
 

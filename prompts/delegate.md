@@ -15,15 +15,17 @@
 
 额外指定**返回格式**（算验收标准的一部分）：写代码的给改动文件清单 + 验证输出；审查的给唯一一行 `VERDICT:` + 证据；调研的给结论 + 出处 URL。
 
-只读角色写不了报告文件：需要落盘的报告改用 `implementer`，或由主会话自己写。
+只读角色写不了报告文件：需要落盘的报告改用 `implement`，或由主会话自己写。
 
 ## 按工具面选角色
 
-不看模型看工具面：`explorer-fast` 侦察（只读）、`analyst-deep` 证据与方案（只读，有 exec_command）、`planner` 只读规划、`implementer` 写（exec_command/edit/write）、`reviewer` 验收（只读，输出 VERDICT）、`lead` 两层带队（有写工具与 subagent，慎用）。
+不看模型看工具面（只有 5 个通用角色）：`explore` 侦察（只读，无 shell）、`analyze` 证据与架构方案（只读，有 `exec_command`/`pty_session`，无 `write_stdin`）、`implement` 写（`exec_command`/`pty_session`/`write_stdin`/edit/write）、`review` 验收（只读，工具面同 `analyze`，输出唯一一行 VERDICT）、`lead` 两层带队（`implement` 全部工具 + `subagent`，只能派 `implement`/`explore`，慎用）。
+
+命令行工具是 `exec_command`（长任务返回 `session_id` 用 `pty_session` 轮询，交互输入才用 `write_stdin`）；旧文档里的 `bash` 已不存在。写多步 workflow 前先读技能 `pi-workflow-notes`：用 `options: { script: "..." }` 传脚本、脚本内禁用 `${...}` 模板插值、并行多个写者必须 `worktree: true`、`subagent_supervisor` 回复协议、`modelResponseAliases`。
 
 默认模型档位在 `settings.json` 的 `subagents.agentOverrides`，思考档在角色文件（`agents/*.md` 的 `thinking:`）；
-两处都会被调用上的 `model:` 覆盖，确实需要别的档位时就在这里显式写（例如熔断后要最强档 implementer），
-不要再去改角色文件。临时改变运行方式用 `options`，但只能用 pi-subagents 0.83.0 白名单里的键：`timeoutMs`、`toolTimeoutMs`、`context`、`toolBudget`、`acceptance`、`gate`、`outputSchema`、`maxOutput`。**没有 `options.tools`**（白名单里不存在，写错键会直接报 `unknown options key`）；真的要给子代理额外工具，只能新建或改角色文件的 `tools:` 白名单。
+两处都会被调用上的 `model:` 覆盖，确实需要别的档位时就在这里显式写（例如熔断后要最强档 `magpie/group/gpt6.2` 派一次 `implement`），
+不要再去改角色文件。临时改变运行方式用 `options`，合法键以 `subagent({ action: "guide", options: { topic: "tool-reference" } })` 为准（常用 `timeoutMs`、`toolTimeoutMs`、`context`、`toolBudget`、`acceptance`、`gate`、`outputSchema`、`maxOutput`、`script`）。**没有 `options.tools`**（写错键会直接报 `unknown options key`）；真的要给子代理额外工具，只能新建或改角色文件的 `tools:` 白名单。
 
 ## fresh context
 
