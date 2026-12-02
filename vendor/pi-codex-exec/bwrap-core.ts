@@ -37,7 +37,16 @@ export const DEFAULT_SENSITIVE_ROOTS = [
 ] as const;
 
 /** Credential material hidden inside the sandbox (appended last). */
-export const DEFAULT_CREDENTIAL_DIRS = ["~/.ssh", "~/.gnupg", "~/.config/magpie", "~/.aws", "~/.kube"] as const;
+export const DEFAULT_CREDENTIAL_DIRS = [
+  "~/.ssh",
+  "~/.gnupg",
+  "~/.config/magpie",
+  "~/.aws",
+  "~/.kube",
+  // Cold snapshots and Magic Context dumps carry auth.json copies and full
+  // conversation history, so they are as sensitive as the live files.
+  "~/.pi/agent/backups",
+] as const;
 export const DEFAULT_CREDENTIAL_FILES = ["~/.pi/agent/auth.json", "~/.pi/agent/models.json", "~/.pi/agent/models-store.json"] as const;
 
 /**

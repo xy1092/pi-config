@@ -119,7 +119,7 @@ outcome=hard-blocked；depth=1/maxDepth=1 时 blocked=true；默认允许 ambien
 
 ## 1. Pi 本体
 
-**版本策略**：`pinned`，当前 **1.5.2**（`settings.json` 的 `lastChangelogVersion`）。二进制由 NixOS 提供
+**版本策略**：`pinned`，当前 **1.7.0**（`settings.json` 的 `lastChangelogVersion`）。二进制由 NixOS 提供
 （`/etc/nixos/flake.nix` 的 `llm-agents.packages.${system}.pi`），**不要**用 `npm install -g` 覆盖，
 否则 PATH 上会出现两个版本、Nix 代际回滚也带不回来。
 
@@ -280,11 +280,12 @@ node scripts/pi-doctor.mjs
 ```
 
 判据：doctor 的 `permission system`（`@gotgenes/pi-permission-system` 已装且配置含
-`shellTools.exec_command`）、`sandbox backend`（`~/.pi/vendor/pi-codex-exec` 存在、`zigpty` 可加载、
-`bwrap`/`rtk` 可执行）、`pdf parser`（`pi-pdf-parse` 服务或 `/health` 200）、
+`shellTools.exec_command`）、`permission rules`、`bwrap sandbox`（`bubblewrap` 可执行）、
+`pi-codex-exec`（`~/.pi/vendor/pi-codex-exec` 存在、`zigpty` 原生绑定可加载）、
+`pdf parse service`（`/health` 必须返回 JSON `{"ok": true}`，仅端口可达不算通过）、
 `APPEND_SYSTEM.md budget`（≤6000 字节）、`subagent roles`（5 个角色均由
 `settings.subagents.agentOverrides` 提供模型且能在 `models.json` 解析）、`subagent config`、
-`placeholders resolved` 全部 PASS；
+`placeholders resolved` 全部 PASS；`rtk availability` 缺失只是可选 WARN，不阻断 PASS；
 `git status --porcelain` 只剩你预期的那几个文件。
 
 **回滚方案**：见下文「Git 回滚」。
