@@ -1,0 +1,67 @@
+From ef6c06b90abe6be81aa2d48d50a4fc15100d172e Mon Sep 17 00:00:00 2001
+From: xy1092 <186387525+xy1092@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:28:04 +0800
+Subject: [PATCH] fix(pty): drain master fd before exit to avoid Linux
+ short-output loss
+
+---
+ index.ts | 40 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/index.ts b/index.ts
+index cd12ea3..517e623 100644
+--- a/index.ts
++++ b/index.ts
+@@ -630,11 +630,47 @@ class Session {
+     };
+     if (this.tty) {
+       if (!hasNative) throw new Error("Native zigpty bindings are required for tty:true.");
+-      const pty = spawnPty(bin, argv, {
++      let pty: ReturnType<typeof spawnPty> | undefined;
++      const drainPtyBeforeExit = () => {
++        if (!pty) return;
++        const internal = pty as unknown as {
++          _fd?: unknown;
++          _readable?: { read?: () => Buffer | string | null };
++        };
++        if (internal._readable && typeof internal._readable.read === "function") {
++          try {
++            let chunk: Buffer | string | null;
++            while ((chunk = internal._readable.read()) !== null) {
++              const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
++              if (bytes.length) this.append(stdout.write(bytes));
++            }
++          } catch {
++            // Ignore stream errors while draining on exit.
++          }
++        }
++        // Only drain via readSync when tty.ReadStream has already put _fd in non-blocking mode.
++        if (internal._readable && typeof internal._fd === "number" && internal._fd >= 0) {
++          const buf = Buffer.allocUnsafe(16 * 1024);
++          for (let reads = 0; reads < 256; reads += 1) {
++            try {
++              const n = readSync(internal._fd, buf, 0, buf.length, null);
++              if (n <= 0) break;
++              this.append(stdout.write(Buffer.from(buf.subarray(0, n))));
++            } catch {
++              // EAGAIN / EWOULDBLOCK / EIO / EBADF all mean no more buffered bytes.
++              break;
++            }
++          }
++        }
++      };
++      pty = spawnPty(bin, argv, {
+         cwd,
+         encoding: null,
+         name: "xterm-256color",
+-        onExit: (code, signal) => finish(signal ? 128 + signal : code),
++        onExit: (code, signal) => {
++          drainPtyBeforeExit();
++          return finish(signal ? 128 + signal : code);
++        },
+       });
+       this.pid = pty.pid;
+       pty.onData((bytes) => this.append(stdout.write(bytes as Buffer)));
+-- 
+2.54.0
+
