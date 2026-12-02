@@ -282,7 +282,11 @@ test('an agent model missing from the registry fails the doctor', (t) => {
 
 test('a role model missing from the registry in settings.agentOverrides fails the doctor', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'settings.json'), '"reviewer": { "model": "magpie/auto/gpt-6.1-sol" }', '"reviewer": { "model": "magpie/auto/does-not-exist" }');
+  // pi 会重写 settings.json 的排版，按 JSON 结构改而不是匹配字面量
+  const file = path.join(dir, 'settings.json');
+  const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+  settings.subagents.agentOverrides.reviewer.model = 'magpie/auto/does-not-exist';
+  fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
   assert.match(result.report.results.find((item) => item.label === 'subagent roles').detail,
