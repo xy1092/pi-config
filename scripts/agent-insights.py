@@ -27,7 +27,10 @@ AGENT_DIR = os.path.expanduser("~/.pi/agent")
 SESS_DIR = os.path.join(AGENT_DIR, "sessions")
 OUT_DIR = os.path.join(AGENT_DIR, "insights")
 CTX_DB = os.path.join(AGENT_DIR, "magic-context-storage", "context.db")
-APPROVAL_LOG = os.path.join(AGENT_DIR, "extensions", "pi-approval", "audit", "decisions.jsonl")
+# pi-approval 已停用并归档（2026-12-02，改用 @gotgenes/pi-permission-system）。旧的审计
+# 日志保留在归档目录里，只读聚合仍指向它；新会话不再产生 decisions.jsonl。
+APPROVAL_LOG = os.path.join(AGENT_DIR, "archive", "disabled-extensions", "pi-approval",
+                            "audit", "decisions.jsonl")
 JUDGE_DURATION = re.compile(r"\bjudge:[^:\s]+:(\d+)ms\b")
 
 DAILY_FIELDS = ("sessions", "tokens_in", "tokens_out", "total_tokens",

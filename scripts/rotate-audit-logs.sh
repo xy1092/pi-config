@@ -2,14 +2,16 @@
 # Pi 审计日志轮转脚本
 # 用法：将此脚本加入 cron 或定期手动执行
 
-APPROVAL_DIR="$HOME/.pi/agent/extensions/pi-approval/audit"
+# pi-approval 已停用并归档到 archive/disabled-extensions/（2026-12-02）；
+# 轮转只服务归档里那份历史日志，不再有新的 decisions.jsonl 产生。
+APPROVAL_DIR="$HOME/.pi/agent/archive/disabled-extensions/pi-approval/audit"
 SAFETY_DIR="$HOME/.pi/agent/extensions/pi-safety/shots"
 ARCHIVE_DIR="$HOME/.pi/agent/archive/audit-logs"
 
 # 创建归档目录
 mkdir -p "$ARCHIVE_DIR"
 
-# 轮转 pi-approval 审计日志（当超过 1MB 时）
+# 轮转已归档的 pi-approval 审计日志（当超过 1MB 时）
 if [ -f "$APPROVAL_DIR/decisions.jsonl" ]; then
   SIZE=$(stat -c%s "$APPROVAL_DIR/decisions.jsonl" 2>/dev/null || stat -f%z "$APPROVAL_DIR/decisions.jsonl" 2>/dev/null)
   if [ "$SIZE" -gt 1048576 ]; then

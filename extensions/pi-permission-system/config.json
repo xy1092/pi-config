@@ -1,0 +1,110 @@
+{
+  "$schema": "https://raw.githubusercontent.com/gotgenes/pi-packages/main/packages/pi-permission-system/schemas/permissions.schema.json",
+  "debugLog": false,
+  "permissionReviewLog": true,
+  "permission": {
+    "*": "allow",
+    "pty_session": "allow",
+    "write_stdin": "ask",
+    "external_directory_read": {
+      "*": "allow"
+    },
+    "external_directory_write": {
+      "*": "ask",
+      "/tmp/*": "allow",
+      "~/tmp/*": "allow",
+      "~/.cache/*": "allow"
+    },
+    "path_write": {
+      "~/.pi/agent/sessions/*": "ask",
+      "~/.pi/agent/memory/*": "ask",
+      "~/.pi/agent/magic-context-storage/*": "ask",
+      "~/.pi/knowledge/*": "ask",
+      "~/.pi/vendor": "ask",
+      "~/.pi/vendor/*": "ask",
+      "~/.pi/agent/extensions": "ask",
+      "~/.pi/agent/extensions/*": "ask",
+      "~/.pi/agent/vendor": "ask",
+      "~/.pi/agent/vendor/*": "ask",
+      "~/.pi/agent/settings.json": "ask",
+      "~/.pi/agent/auth.json": "ask",
+      "~/.config/magpie": "ask",
+      "~/.config/magpie/*": "ask",
+      "~/.config/cortexkit": "ask",
+      "~/.config/cortexkit/*": "ask",
+      "~/.config/systemd/user": "ask",
+      "~/.config/systemd/user/*": "ask",
+      "/etc/nixos": "ask",
+      "/etc/nixos/*": "ask"
+    },
+    "bash": {
+      "*": "allow",
+      "rm -r*": "ask",
+      "rm -R*": "ask",
+      "rm -fr*": "ask",
+      "rm -fR*": "ask",
+      "rm --recursive*": "ask",
+      "rm * -r*": "ask",
+      "rm * -R*": "ask",
+      "rm * --recursive*": "ask",
+      "rm *..*": "ask",
+      "git push *--force*": "ask",
+      "git push * -f*": "ask",
+      "git push * +*": "ask",
+      "rtk git push *--force*": "ask",
+      "rtk git push * -f*": "ask",
+      "rtk git push * +*": "ask",
+      "git -C * push *--force*": "ask",
+      "rtk git -C * push *--force*": "ask",
+      "git reset --hard*": "ask",
+      "rtk git reset --hard*": "ask",
+      "git clean *": "ask",
+      "rtk git clean *": "ask",
+      "git filter-branch *": "ask",
+      "git filter-repo *": "ask",
+      "sudo *": "ask",
+      "doas *": "ask",
+      "pkexec *": "ask",
+      "nixos-rebuild switch*": "ask",
+      "nixos-rebuild boot*": "ask",
+      "nh os switch*": "ask",
+      "nh os boot*": "ask",
+      "nh clean*": "ask",
+      "pi install *": "ask",
+      "pi remove *": "ask",
+      "npm publish *": "ask",
+      "pnpm publish *": "ask",
+      "cargo publish *": "ask"
+    }
+  },
+  "shellTools": {
+    "exec_command": {
+      "commandArgument": "cmd",
+      "workdirArgument": "workdir"
+    }
+  },
+  "commandEffects": {
+    "df": { "effects": "read" },
+    "du": { "effects": "read" },
+    "jq": { "effects": "read" },
+    "readlink": { "effects": "read" },
+    "rtk": {
+      "subcommands": {
+        "ls": "read",
+        "tree": { "effects": "read", "unlessOption": ["-o", "--output"] },
+        "find": {
+          "effects": "read",
+          "unlessOption": ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]
+        },
+        "read": "read",
+        "grep": "read",
+        "wc": "read",
+        "stat": "read",
+        "du": "read",
+        "json": "read",
+        "diff": "read",
+        "smart": "read"
+      }
+    }
+  }
+}

@@ -47,7 +47,8 @@ const DEFAULT_TEST_FILES = [
   'extensions/resident-memory.test.mjs',
   'scripts/magic-context-home.test.mjs',
   'scripts/magic-context-overflow.test.mjs',
-  'extensions/pi-approval/approval.test.mjs',
+  // Local pi-codex-exec: the bwrap sandbox backend that exec_command runs behind.
+  'vendor/pi-codex-exec/bwrap.test.mjs',
   'extensions/pi-safety/undo.test.mjs',
   // The docs' own bash fences and the rollback block: a documented command that cannot be
   // pasted is a bug in the docs, and three reviews in a row found one.

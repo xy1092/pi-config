@@ -11,7 +11,6 @@
   ],
   "defaultTools": [
     "read",
-    "bash",
     "edit",
     "write",
     "grep",
@@ -31,8 +30,25 @@
   "retry": {
     "enabled": true,
     "maxRetries": 2,
-    "baseDelayMs": 2000
+    "baseDelayMs": 2000,
+    "provider": {
+      "timeoutMs": 3600000,
+      "maxRetries": 0,
+      "maxRetryDelayMs": 60000
+    }
   },
+  "httpIdleTimeoutMs": 600000,
+  "branchSummary": {
+    "reserveTokens": 16384,
+    "skipPrompt": false
+  },
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  },
+  "defaultProjectTrust": "ask",
   "subagents": {
     "agentOverrides": {
       "explorer-fast": {
@@ -54,19 +70,33 @@
   },
   "extensions": [
     "-builtin:codemode",
-    "+~/.pi/agent/extensions/pi-approval/index.ts",
+    "+~/.pi/agent/extensions/rtk.ts",
     "+~/.pi/agent/extensions/magic-context-loader.ts",
     "+~/.pi/agent/extensions/pi-safety/index.ts",
     "+~/.pi/agent/extensions/resident-memory.ts"
   ],
   "packages": [
     "npm:pi-web-access@0.48.0",
-    "npm:pi-ask-user@0.17.0",
-    "npm:pi-atelier@0.16.0",
-    "npm:pi-subagents@0.88.1",
-    "npm:pi-compact-tools@0.16.6",
     "npm:pi-powerpoint@1.0.0",
-    "npm:pi-knowledge@0.15.0"
+    "npm:pi-knowledge@0.15.0",
+    "/home/xy/.pi/vendor/pi-codex-exec",
+    "npm:@gotgenes/pi-permission-system@45.0.0",
+    "npm:pi-native-questions@0.2.0",
+    "npm:@getpipher/vision@0.5.3",
+    {
+      "source": "npm:pi-atelier@0.22.0",
+      "extensions": [
+        "+extensions/index.ts"
+      ]
+    },
+    {
+      "source": "npm:pi-compact-tools@0.18.0",
+      "extensions": [
+        "+extensions/compact-tools.ts"
+      ],
+      "themes": []
+    },
+    "npm:pi-subagents@0.88.1"
   ],
   "quietStartup": false,
   "lastChangelogVersion": "1.7.0",
@@ -78,6 +108,10 @@
     "{\"source\":\"npm:pi-knowledge@0.12.0\",\"scope\":\"user\"}": "0.12.0",
     "{\"source\":\"npm:pi-web-access@0.48.0\",\"scope\":\"user\"}": "0.48.0",
     "{\"source\":\"npm:pi-subagents@0.88.1\",\"scope\":\"user\"}": "0.88.1",
-    "{\"source\":\"npm:pi-knowledge@0.15.0\",\"scope\":\"user\"}": "0.15.0"
+    "{\"source\":\"npm:pi-knowledge@0.15.0\",\"scope\":\"user\"}": "0.15.0",
+    "{\"source\":\"npm:pi-atelier@0.22.0\",\"scope\":\"user\"}": "0.22.0",
+    "{\"source\":\"npm:pi-compact-tools@0.18.0\",\"scope\":\"user\"}": "0.18.0",
+    "{\"source\":\"npm:@gotgenes/pi-permission-system@45.0.0\",\"scope\":\"user\"}": "45.0.0",
+    "{\"source\":\"npm:pi-native-questions@0.2.0\",\"scope\":\"user\"}": "0.2.0"
   }
 }

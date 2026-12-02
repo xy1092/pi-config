@@ -6,7 +6,7 @@ description: 为复杂编码任务选择已配置的 Pi 子代理，或在用户
 使用 subagent 工具；角色来自 ~/.pi/agent/agents/ 下的 Markdown 定义。
 
 - explorer-fast：快速查找文件、符号、依赖（只读）。
-- analyst-deep：分析复杂日志和大量证据（只读，有 bash 与联网读取工具）。
+- analyst-deep：分析复杂日志和大量证据（只读，有 exec_command 与联网读取工具）。
 - planner：复杂实现的具体方案（只读）。
 - implementer：代码实现与验证（可写）。
 - reviewer：独立检查具体缺陷，给出 VERDICT（只读）。

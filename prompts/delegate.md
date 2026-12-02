@@ -19,7 +19,7 @@
 
 ## 按工具面选角色
 
-不看模型看工具面：`explorer-fast` 侦察（只读）、`analyst-deep` 证据与方案（只读，有 bash）、`planner` 只读规划、`implementer` 写（bash/edit/write）、`reviewer` 验收（只读，输出 VERDICT）、`lead` 两层带队（有写工具与 subagent，慎用）。
+不看模型看工具面：`explorer-fast` 侦察（只读）、`analyst-deep` 证据与方案（只读，有 exec_command）、`planner` 只读规划、`implementer` 写（exec_command/edit/write）、`reviewer` 验收（只读，输出 VERDICT）、`lead` 两层带队（有写工具与 subagent，慎用）。
 
 默认模型档位在 `settings.json` 的 `subagents.agentOverrides`，思考档在角色文件（`agents/*.md` 的 `thinking:`）；
 两处都会被调用上的 `model:` 覆盖，确实需要别的档位时就在这里显式写（例如熔断后要最强档 implementer），

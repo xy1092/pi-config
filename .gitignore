@@ -5,8 +5,16 @@ models-store.json
 # 会话和状态
 sessions/
 magic-context-storage/
-extensions/pi-approval/audit/
+# pi-approval 已归档到 archive/disabled-extensions/（2026-12-02）。
+# extensions/pi-approval/ 下只剩一个临时兼容壳：仍在运行的旧 pi 进程每个 tool_call 都会
+# 读 config.json，删掉会让它们崩。所有 pi 重启后可整目录删除，并删掉这两行。
+extensions/pi-approval/
 extensions/pi-safety/shots/
+
+# 运行态（版本戳、通知已读标记，不进仓库）
+compact-tools-notices/
+# pi-permission-system 的决策日志（含每条命令原文，不进仓库）
+extensions/pi-permission-system/logs/
 
 # 运行时数据（mission 索引、子代理运行态）
 missions/

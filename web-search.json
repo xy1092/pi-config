@@ -1,5 +1,18 @@
 {
   "workflow": "none",
+  "pdf": {
+    "provider": "auto",
+    "endpointUrl": "http://127.0.0.1:8791/parse"
+  },
+  "allowBrowserCookies": true,
+  "githubClone": {
+    "enabled": true,
+    "maxRepoSizeMB": 350,
+    "cloneTimeoutSeconds": 45
+  },
+  "youtube": {
+    "enabled": true
+  },
   "searchRouting": {
     "providers": [
       "exa",
@@ -25,4 +38,3 @@
   "maxInlineContentChars": 16000,
   "ssrf": { "allowRanges": ["198.18.0.0/16"] }
 }
-

@@ -35,9 +35,9 @@ export default function (pi: ExtensionAPI) {
               codemode:
                 `${changes?.descriptions?.codemode ?? tool.description}\n\n` +
                 (only
-                  ? "Use Codemode for routine tool calls, including single calls. Start with tools.read, tools.grep, tools.find, tools.ls, tools.edit, tools.write, or tools.bash as appropriate. Read a matching skill with tools.read before using it. "
+                  ? "Use Codemode for routine tool calls, including single calls. Start with tools.read, tools.grep, tools.find, tools.ls, tools.edit, tools.write, or tools.exec_command as appropriate. Read a matching skill with tools.read before using it. "
                   : "Source verification (source_check) and knowledge-base administration are available on demand. ") +
-                "Use searchTools() and describeTool() to find unfamiliar tools and their exact arguments. Call model-only tools such as ask_user and subagent directly.",
+                "Use searchTools() and describeTool() to find unfamiliar tools and their exact arguments. Call model-only tools such as ask_user_question and subagent directly.",
             },
             hiddenDeclarations: [...new Set([
               ...(changes?.hiddenDeclarations ?? []),
