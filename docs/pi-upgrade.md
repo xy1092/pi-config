@@ -188,6 +188,17 @@ node scripts/pi-doctor.mjs | grep -E 'packages installed|web-search'
 **版本策略**：`pinned-reason`，当前 **0.49.12**（`vendor/node_modules/@cortexkit/pi-magic-context`，
 由 `extensions/magic-context-loader.ts` 加载），存储目录 `~/.pi/agent/magic-context-storage`。
 
+**一键升级到 0.49.87**（退出所有 Pi 后执行，含补丁重放、单测、兼容壳清理与回滚提示）：
+
+```bash
+cd "$HOME/.pi/agent" && bash scripts/upgrade-magic-context.sh
+```
+
+> 0.49.87 起上游 **移除了** `/context window is full/i` 这条 overflow 模式（0.49.87/0.49.93/0.49.100
+> 都没有），而 Pi 的真实溢出错误正是这句话。只升包会让 MC 把溢出当普通失败、不触发压缩，
+> 所以 `scripts/patch-magic-context-overflow.py` 必须一起重放；`scripts/magic-context-overflow.test.mjs`
+> 就是这条补丁的守门测试，升完必须仍绿。
+
 升级前先读新版 CHANGELOG 里的 **database migration**：它有自己的持久化记忆库，破坏性迁移之后仅退回旧版包，
 旧版可能读不了新库。
 
