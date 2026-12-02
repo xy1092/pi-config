@@ -1,0 +1,59 @@
+From d6f14dd7023ea267367b089ee85de71990ac3754 Mon Sep 17 00:00:00 2001
+From: xy1092 <186387525+xy1092@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:37:44 +0800
+Subject: [PATCH] fix: select available platform shell with explicit override
+
+---
+ index.ts | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/index.ts b/index.ts
+index 27fd584..0458ed2 100644
+--- a/index.ts
++++ b/index.ts
+@@ -1,6 +1,6 @@
+ import { execFileSync, spawn } from "node:child_process";
+ import { randomUUID } from "node:crypto";
+-import { appendFileSync, closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
++import { accessSync, constants as fsConstants, appendFileSync, closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+ import { constants, homedir, tmpdir } from "node:os";
+ import { basename, dirname, join, resolve } from "node:path";
+ import { Writable } from "node:stream";
+@@ -9,6 +9,18 @@ import { setTimeout as delay } from "node:timers/promises";
+ import { hasNative, spawn as spawnPty } from "zigpty";
+ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+ 
++export function resolveDefaultShell(env = process.env, platform = process.platform): string {
++  const preferred = env.PI_CODEX_SHELL || (platform === "darwin" ? "/bin/zsh" : "/run/current-system/sw/bin/bash");
++  for (const candidate of [preferred, "bash", "/bin/sh"]) {
++    const paths = candidate.includes("/") ? [candidate] : (env.PATH ?? "").split(":").map((dir) => join(dir || ".", candidate));
++    if (paths.some((path) => {
++      try { accessSync(path, fsConstants.X_OK); return statSync(path).isFile(); } catch { return false; }
++    })) return candidate;
++  }
++  throw new Error("No executable shell found (PI_CODEX_SHELL, bash, /bin/sh).");
++}
++const DEFAULT_SHELL = resolveDefaultShell();
++
+ const DEFAULT_TOKENS = 10_000;
+ const MEMORY_LIMIT = 64 * 1024;
+ const TAIL_LENGTH = 4_000;
+@@ -923,13 +935,13 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+       cmd: { ...string, description: "Shell command to execute." },
+       workdir: { ...string, description: "Working directory, relative to the Pi session cwd when applicable." },
+       tty: { ...boolean, default: true, description: "Allocate a native PTY. Set false for pipes." },
+-      shell: { ...string, default: "/bin/zsh", description: "Shell executable." },
++      shell: { ...string, default: DEFAULT_SHELL, description: "Shell executable." },
+       login: { ...boolean, default: false, description: "Start a login shell." },
+       ...options,
+       yield_time_ms: { ...options.yield_time_ms, default: 10_000 },
+     }, ["cmd"]),
+     outputSchema: execOutputSchema,
+-    async execute(_id: string, { cmd, workdir, yield_time_ms = 10_000, max_output_tokens, tty = true, shell = "/bin/zsh", login = false }: ExecOptions, signal?: AbortSignal, _update?: unknown, ctx?: ExecutionContext) {
++    async execute(_id: string, { cmd, workdir, yield_time_ms = 10_000, max_output_tokens, tty = true, shell = DEFAULT_SHELL, login = false }: ExecOptions, signal?: AbortSignal, _update?: unknown, ctx?: ExecutionContext) {
+       signal?.throwIfAborted();
+       if (shuttingDown) throw new Error("The execution session is shutting down.");
+       const limit = outputLimit(max_output_tokens);
+-- 
+2.54.0
+

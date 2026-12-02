@@ -1,0 +1,6 @@
+{
+  "name": "pi-codex-exec-nixos-patches",
+  "private": true,
+  "type": "module",
+  "description": "Managed NixOS adaptation patches, the bwrap sandbox core (single source of truth) and its tests for ~/.pi/vendor/pi-codex-exec."
+}

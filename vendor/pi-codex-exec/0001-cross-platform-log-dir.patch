@@ -1,0 +1,120 @@
+From 8f1c4469c5ac231ad962ce8bd684aa20d5f28c53 Mon Sep 17 00:00:00 2001
+From: xy1092 <186387525+xy1092@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:37:14 +0800
+Subject: [PATCH] fix: use cross-platform log and fixture temp directory
+
+---
+ index.ts           |  4 ++--
+ test/exec.test.mjs | 25 +++++++++++++------------
+ 2 files changed, 15 insertions(+), 14 deletions(-)
+
+diff --git a/index.ts b/index.ts
+index 253dccf..27fd584 100644
+--- a/index.ts
++++ b/index.ts
+@@ -1,7 +1,7 @@
+ import { execFileSync, spawn } from "node:child_process";
+ import { randomUUID } from "node:crypto";
+ import { appendFileSync, closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+-import { constants, homedir } from "node:os";
++import { constants, homedir, tmpdir } from "node:os";
+ import { basename, dirname, join, resolve } from "node:path";
+ import { Writable } from "node:stream";
+ import { StringDecoder } from "node:string_decoder";
+@@ -18,7 +18,7 @@ const PROCESS_SAMPLE_MS = 250;
+ const PROCESS_TERM_MS = 100;
+ const PROCESS_REAP_MS = 500;
+ const TRUNCATION_MARKER = "\n… output truncated …\n";
+-const LOG_DIR = "/private/tmp";
++const LOG_DIR = tmpdir();
+ const LOG_PREFIX = "pi-codex-exec-";
+ const LOG_SUFFIX = ".log";
+ const LOG_FILENAME_RE = /^pi-codex-exec-p[1-9a-z][0-9a-z]*-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.log$/;
+diff --git a/test/exec.test.mjs b/test/exec.test.mjs
+index 980d5aa..b270ea2 100644
+--- a/test/exec.test.mjs
++++ b/test/exec.test.mjs
+@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
+ import { execFileSync } from "node:child_process";
+ import { randomUUID } from "node:crypto";
+ import { mkdir, mkdtemp, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
+ import { Writable } from "node:stream";
+ import { test } from "node:test";
+ import { setTimeout as delay } from "node:timers/promises";
+@@ -56,7 +57,7 @@ function cleanupPid(pid) {
+ }
+ 
+ function trackLog(t, path) {
+-  assert.match(path, /^\/private\/tmp\/pi-codex-exec-.+\.log$/);
++  assert.ok(path.startsWith(tmpdir() + "/pi-codex-exec-") && path.endsWith(".log"));
+   t.after(() => unlink(path).catch((error) => {
+     if (error.code !== "ENOENT") throw error;
+   }));
+@@ -317,7 +318,7 @@ test("shutdown reaps a sampled group member that calls setsid before the shell e
+ 
+ test("AbortSignal reaps an initial exec_command wait, preserves background sessions/output across poll aborts, and still honors pre-aborted kill", { timeout: 5_000 }, async (t) => {
+   const { exec, ptySession, write } = harness(t);
+-  const pidFile = `/private/tmp/pi-codex-exec-abort-pid-${randomUUID()}.txt`;
++  const pidFile = `${tmpdir()}/pi-codex-exec-abort-pid-${randomUUID()}.txt`;
+   t.after(() => unlink(pidFile).catch(() => {}));
+ 
+   const controller = new AbortController();
+@@ -328,7 +329,7 @@ test("AbortSignal reaps an initial exec_command wait, preserves background sessi
+   t.after(() => cleanupPid(initialPid));
+   await assertGone(initialPid);
+ 
+-  const releaseFile = `/private/tmp/pi-codex-exec-abort-release-${randomUUID()}.txt`;
++  const releaseFile = `${tmpdir()}/pi-codex-exec-abort-release-${randomUUID()}.txt`;
+   t.after(() => unlink(releaseFile).catch(() => {}));
+   const run = await exec({
+     tty: false,
+@@ -468,12 +469,12 @@ test("recreating a deleted live mirrored log file preserves 0600 permissions", {
+ });
+ 
+ test("pruneStaleLogs deletes only stale generated logs, preserves unrelated filenames and live session logs", { timeout: 5_000 }, async (t) => {
+-  const staleGenerated = `/private/tmp/pi-codex-exec-p1z-${randomUUID()}.log`;
+-  const freshGenerated = `/private/tmp/pi-codex-exec-p2z-${randomUUID()}.log`;
+-  const staleUnrelated = "/private/tmp/pi-codex-exec-test-stale.log";
+-  const staleUppercase = `/private/tmp/PI-CODEX-EXEC-P1-${randomUUID().toUpperCase()}.log`;
+-  const staleP0 = `/private/tmp/pi-codex-exec-p0-${randomUUID()}.log`;
+-  const staleNonV4 = "/private/tmp/pi-codex-exec-p1-11111111-1111-1111-1111-111111111111.log";
++  const staleGenerated = `${tmpdir()}/pi-codex-exec-p1z-${randomUUID()}.log`;
++  const freshGenerated = `${tmpdir()}/pi-codex-exec-p2z-${randomUUID()}.log`;
++  const staleUnrelated = `${tmpdir()}/pi-codex-exec-test-stale.log`;
++  const staleUppercase = `${tmpdir()}/PI-CODEX-EXEC-P1-${randomUUID().toUpperCase()}.log`;
++  const staleP0 = `${tmpdir()}/pi-codex-exec-p0-${randomUUID()}.log`;
++  const staleNonV4 = `${tmpdir()}/pi-codex-exec-p1-11111111-1111-1111-1111-111111111111.log`;
+   const allTemp = [staleGenerated, freshGenerated, staleUnrelated, staleUppercase, staleP0, staleNonV4];
+   await Promise.all(allTemp.map((p) => writeFile(p, p, { mode: 0o600 })));
+   t.after(() => Promise.all(allTemp.map((p) => unlink(p).catch(() => {}))));
+@@ -508,7 +509,7 @@ test("buildSeatbeltProfile is undefined when off and covers sensitive defaults w
+ });
+ 
+ test("protect-sensitive Seatbelt sandbox blocks direct and indirect writes in PTY and pipe modes while allowing reads and workspace writes", { timeout: 10_000, skip: process.platform !== "darwin" }, async (t) => {
+-  const root = await mkdtemp("/private/tmp/pi-codex-exec-sb-");
++  const root = await mkdtemp(`${tmpdir()}/pi-codex-exec-sb-`);
+   const protectedDir = root + "/protected";
+   const workDir = root + "/work";
+   await mkdir(protectedDir);
+@@ -551,7 +552,7 @@ test("expandSandboxPath expands ~/, rejects relative paths, and buildSeatbeltPro
+ });
+ 
+ test("resolveSandboxConfig reports malformed config, invalid entries, and env override precedence", async (t) => {
+-  const dir = await mkdtemp("/private/tmp/pi-codex-exec-cfg-");
++  const dir = await mkdtemp(`${tmpdir()}/pi-codex-exec-cfg-`);
+   t.after(() => rm(dir, { recursive: true, force: true }));
+ 
+   const badJson = dir + "/bad.json";
+@@ -650,7 +651,7 @@ test("print emits the /sandbox status report with all effective protected paths
+ });
+ 
+ test("/sandbox hot-toggles subsequent exec_command calls, rejects headless and RPC off, clips widget width, and tracks per-PTY status accurately", { timeout: 10_000, skip: process.platform !== "darwin" }, async (t) => {
+-  const root = await mkdtemp("/private/tmp/pi-codex-exec-toggle-");
++  const root = await mkdtemp(`${tmpdir()}/pi-codex-exec-toggle-`);
+   const protectedDir = root + "/protected";
+   await mkdir(protectedDir);
+   t.after(() => rm(root, { recursive: true, force: true }));
+-- 
+2.54.0
+

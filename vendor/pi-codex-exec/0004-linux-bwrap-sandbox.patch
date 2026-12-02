@@ -1,0 +1,393 @@
+From efbd6abf6a3e744800ddb1244b94ca8d991c355b Mon Sep 17 00:00:00 2001
+From: xy1092 <186387525+xy1092@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:48:11 +0800
+Subject: [PATCH] feat(sandbox): Linux bwrap backend via managed bwrap-core.ts
+
+Replace the macOS-only sandbox gate with a per-exec launch vector:
+bwrap on Linux (on/offline/off, /sandbox status), Seatbelt on macOS.
+Writable roots come from the Pi session cwd only; exec workdir reaches
+--chdir and can never add a --bind.
+---
+ index.ts | 225 +++++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 185 insertions(+), 40 deletions(-)
+
+diff --git a/index.ts b/index.ts
+index c6bafad..f4891b2 100644
+--- a/index.ts
++++ b/index.ts
+@@ -8,6 +8,14 @@ import { StringDecoder } from "node:string_decoder";
+ import { setTimeout as delay } from "node:timers/promises";
+ import { hasNative, spawn as spawnPty } from "zigpty";
+ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
++import {
++  SENSITIVE_CWD_NOTICE,
++  buildSandboxPlan,
++  describeBwrapPlan,
++  prepareSandboxDirs,
++  type SandboxMode as BwrapSandboxMode,
++  type SandboxPlan,
++} from "../../agent/vendor/pi-codex-exec/bwrap-core.ts";
+ 
+ export function resolveDefaultShell(env = process.env, platform = process.platform): string {
+   const preferred = env.PI_CODEX_SHELL || (platform === "darwin" ? "/bin/zsh" : "/run/current-system/sw/bin/bash");
+@@ -37,8 +45,12 @@ const LOG_FILENAME_RE = /^pi-codex-exec-p[1-9a-z][0-9a-z]*-[0-9a-f]{8}-[0-9a-f]{
+ const LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+ const activeLogPaths = new Set<string>();
+ const SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec";
++const BWRAP_ENV = "PI_CODEX_EXEC_BWRAP";
+ 
+-export type SandboxMode = "off" | "protect-sensitive";
++export type SandboxMode = "off" | "protect-sensitive" | "on" | "offline";
++const SANDBOX_MODE_VALUES = new Set<SandboxMode>(["off", "protect-sensitive", "on", "offline"]);
++/** Linux defaults to bwrap; macOS keeps the opt-in Seatbelt behaviour. */
++const DEFAULT_SANDBOX_MODE: SandboxMode = process.platform === "linux" ? "on" : "off";
+ export type SandboxSource = "override" | "env" | "config" | "default";
+ export interface SandboxConfig {
+   mode: SandboxMode;
+@@ -50,6 +62,14 @@ export interface ResolvedSandboxConfig extends SandboxConfig {
+   configPath: string;
+ }
+ 
++/** Concrete launch vector for one execution (bwrap, Seatbelt or plain shell). */
++interface LaunchedCommand {
++  bin: string;
++  argv: string[];
++  sandboxed: boolean;
++  plan?: SandboxPlan;
++}
++
+ function defaultSensitiveWritePaths(home = homedir()): string[] {
+   return [
+     join(home, ".pi/agent/sessions"),
+@@ -133,11 +153,11 @@ export function resolveSandboxConfig(
+           }
+         }
+         if (parsed.sandbox !== undefined) {
+-          if (parsed.sandbox === "protect-sensitive" || parsed.sandbox === "off") {
+-            mode = parsed.sandbox;
++          if (typeof parsed.sandbox === "string" && SANDBOX_MODE_VALUES.has(parsed.sandbox as SandboxMode)) {
++            mode = parsed.sandbox as SandboxMode;
+             source = "config";
+           } else {
+-            warnings.push(`Invalid sandbox mode in ${configPath}: ${JSON.stringify(parsed.sandbox)} (expected "off" or "protect-sensitive").`);
++            warnings.push(`Invalid sandbox mode in ${configPath}: ${JSON.stringify(parsed.sandbox)} (expected "on", "offline", "off" or "protect-sensitive").`);
+           }
+         }
+         if (parsed.denyWritePaths !== undefined) {
+@@ -165,11 +185,11 @@ export function resolveSandboxConfig(
+ 
+   const envMode = env.PI_CODEX_EXEC_SANDBOX?.trim();
+   if (envMode) {
+-    if (envMode === "off" || envMode === "protect-sensitive") {
+-      mode = envMode;
++    if (SANDBOX_MODE_VALUES.has(envMode as SandboxMode)) {
++      mode = envMode as SandboxMode;
+       source = "env";
+     } else {
+-      warnings.push(`Ignoring invalid PI_CODEX_EXEC_SANDBOX=${JSON.stringify(envMode)} (expected "off" or "protect-sensitive").`);
++      warnings.push(`Ignoring invalid PI_CODEX_EXEC_SANDBOX=${JSON.stringify(envMode)} (expected "on", "offline", "off" or "protect-sensitive").`);
+     }
+   }
+ 
+@@ -214,12 +234,46 @@ export function buildSeatbeltProfile(config: SandboxConfig, home = homedir()): s
+   return rules.join("\n");
+ }
+ 
+-function wrapCommandForSandbox(shell: string, args: string[], profile?: string): { bin: string; argv: string[] } {
+-  if (!profile) return { bin: shell, argv: args };
++function wrapCommandForSandbox(
++  shell: string,
++  args: string[],
++  profile?: string,
++): { bin: string; argv: string[]; sandboxed: boolean } {
++  if (!profile) return { bin: shell, argv: args, sandboxed: false };
+   if (process.platform !== "darwin" || !existsSync(SANDBOX_EXEC_BIN)) {
+     throw new Error("PI_CODEX_EXEC_SANDBOX=protect-sensitive requires macOS /usr/bin/sandbox-exec.");
+   }
+-  return { bin: SANDBOX_EXEC_BIN, argv: ["-p", profile, shell, ...args] };
++  return { bin: SANDBOX_EXEC_BIN, argv: ["-p", profile, shell, ...args], sandboxed: true };
++}
++
++function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
++  for (const dir of (env.PATH ?? "").split(":")) {
++    if (!dir) continue;
++    const candidate = join(dir, name);
++    try {
++      accessSync(candidate, fsConstants.X_OK);
++      if (statSync(candidate).isFile()) return candidate;
++    } catch { /* keep looking */ }
++  }
++  return undefined;
++}
++
++let cachedBwrapBin: string | null | undefined;
++
++/** Locate `bwrap`: `PI_CODEX_EXEC_BWRAP` override, then `PATH` (NixOS profile first). */
++export function resolveBwrapBinary(): string | undefined {
++  if (cachedBwrapBin !== undefined) return cachedBwrapBin ?? undefined;
++  const explicit = process.env[BWRAP_ENV]?.trim();
++  cachedBwrapBin = explicit ? (existsSync(explicit) ? explicit : null) : findExecutable("bwrap") ?? null;
++  return cachedBwrapBin ?? undefined;
++}
++
++/** Map the plugin sandbox mode onto the bwrap-core vocabulary. */
++function bwrapMode(mode: SandboxMode): BwrapSandboxMode {
++  if (mode === "off") return "off";
++  if (mode === "offline") return "offline";
++  // `on` and the legacy macOS `protect-sensitive` both mean "bwrap protection".
++  return "on";
+ }
+ 
+ // Pi accepts JSON Schema here. These definitions also load in standalone Node.
+@@ -564,10 +618,9 @@ class Session {
+     this.log = new SessionLog(id);
+   }
+ 
+-  start(cmd: string, shell: string, login: boolean, cwd: string, sandboxProfile?: string) {
+-    const shellArgs = login ? ["-l", "-c", cmd] : ["-c", cmd];
+-    const { bin, argv } = wrapCommandForSandbox(shell, shellArgs, sandboxProfile);
+-    this.sandboxed = Boolean(sandboxProfile);
++  start(cwd: string, launch: LaunchedCommand) {
++    const { bin, argv } = launch;
++    this.sandboxed = launch.sandboxed;
+     const stdout = new TerminalText();
+     const stderr = new TerminalText();
+     const finish = (code: number) => {
+@@ -824,7 +877,9 @@ function emitNotice(message: string, type: NoticeType, ctx?: ExecutionContext) {
+ export function createExecution(sandboxOverride?: SandboxConfig) {
+   pruneStaleLogs();
+   const resolved = resolveSandboxConfig(sandboxOverride);
+-  let sandboxMode: SandboxMode = resolved.mode;
++  // Platform default: Linux runs bwrap unless explicitly disabled; macOS keeps
++  // the upstream opt-in Seatbelt behaviour.
++  let sandboxMode: SandboxMode = resolved.source === "default" ? DEFAULT_SANDBOX_MODE : resolved.mode;
+   const sandboxDenyWritePaths = [...(resolved.denyWritePaths ?? [])];
+   let sandboxSource: SandboxSource | "runtime" = resolved.source;
+   const sandboxWarnings = [...resolved.warnings];
+@@ -835,6 +890,46 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+   let ui: ExtensionContext["ui"] | undefined;
+   let processSampler: NodeJS.Timeout | undefined;
+ 
++  function sandboxActive() {
++    return sandboxMode !== "off";
++  }
++
++  function sandboxTag() {
++    if (!sandboxActive()) return "off";
++    return sandboxMode === "offline" ? "NET-OFF" : "SB";
++  }
++
++  /** Sandbox plan for a single exec_command call (pure aside from `exists`). */
++  function planFor(sessionCwd: string, workdir: string): SandboxPlan | undefined {
++    if (process.platform !== "linux") return undefined;
++    const bwrapBin = resolveBwrapBinary();
++    if (!bwrapBin) return undefined;
++    return buildSandboxPlan({ sessionCwd, workdir, mode: bwrapMode(sandboxMode), bwrapBin });
++  }
++
++  /**
++   * Build the real launch vector: macOS Seatbelt, Linux bwrap, or plain shell.
++   * `workdir` reaches `--chdir` only; the writable root always comes from the
++   * Pi session cwd inside `buildSandboxPlan`.
++   */
++  function launchCommand(input: { shell: string; shellArgs: string[]; sessionCwd: string; targetCwd: string }): LaunchedCommand {
++    if (process.platform !== "linux") {
++      return wrapCommandForSandbox(input.shell, input.shellArgs, sandboxProfile);
++    }
++    const plan = planFor(input.sessionCwd, input.targetCwd);
++    if (!plan || !plan.enabled) {
++      return { bin: input.shell, argv: input.shellArgs, sandboxed: false, plan };
++    }
++    prepareSandboxDirs(plan);
++    return { bin: plan.bin, argv: [...plan.args, input.shell, ...input.shellArgs], sandboxed: true, plan };
++  }
++
++  function bwrapAvailabilityWarning() {
++    if (process.platform !== "linux" || !sandboxActive()) return undefined;
++    if (resolveBwrapBinary()) return undefined;
++    return `bwrap not found (install bubblewrap or set ${BWRAP_ENV}); exec_command runs UNSANDBOXED until it is available.`;
++  }
++
+   function sampleProcesses() {
+     const live = [...sessions.values()].filter((session) => session.pid && session.exitCode === undefined);
+     if (!live.length) {
+@@ -857,32 +952,37 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+   function updateStatus() {
+     const liveTtys = active().filter((session) => session.tty);
+     const count = liveTtys.length;
++    const tag = sandboxTag();
+     let statusText: string | undefined;
+     if (count) {
+       const sbCount = liveTtys.filter((session) => session.sandboxed).length;
+-      if (sbCount === count && sandboxMode === "protect-sensitive") {
+-        statusText = count + " PTY [SB] • /pty";
+-      } else if (sbCount === 0 && sandboxMode === "off") {
++      if (sbCount === count && sandboxActive()) {
++        statusText = count + ` PTY [${tag}] • /pty`;
++      } else if (sbCount === 0 && !sandboxActive()) {
+         statusText = count + " PTY • /pty";
+       } else {
+-        const nextTag = sandboxMode === "protect-sensitive" ? "SB" : "off";
+-        statusText = `${count} PTY (${sbCount}/${count} SB) • next:${nextTag} • /pty`;
++        statusText = `${count} PTY (${sbCount}/${count} ${tag}) • next:${tag} • /pty`;
+       }
+     } else {
+-      statusText = sandboxMode === "protect-sensitive" ? "SB • /pty" : undefined;
++      statusText = sandboxActive() ? `${tag} • /pty` : undefined;
+     }
+     ui?.setStatus?.("pi-codex-exec", statusText);
+ 
+     // Also render a compact belowEditor widget so sandbox state stays visible even when
+     // custom footers (such as pi-atelier) drop crowded extension status rails on narrow terminals.
+     if (typeof ui?.setWidget === "function") {
+-      if (sandboxMode === "protect-sensitive" || sandboxSource === "runtime" || count > 0) {
+-        const sbLabel = sandboxMode === "protect-sensitive"
+-          ? "Sandbox ON"
+-          : `Sandbox OFF (${sandboxSource})`;
+-        const extra = count > 0 ? ` • ${statusText}` : (sandboxMode === "protect-sensitive" ? "" : " • /sandbox on");
++      const unavailable = bwrapAvailabilityWarning();
++      if (sandboxActive() || sandboxSource === "runtime" || count > 0 || unavailable) {
++        const sbLabel = !sandboxActive()
++          ? `Sandbox OFF (${sandboxSource})`
++          : unavailable
++            ? "Sandbox UNAVAILABLE (bwrap missing)"
++            : sandboxMode === "offline"
++              ? "Sandbox OFFLINE (no network)"
++              : "Sandbox ON";
++        const extra = count > 0 ? ` • ${statusText}` : (sandboxActive() ? "" : " • /sandbox on");
+         const line = `  ${sbLabel}${extra}`;
+-        const isWarn = sandboxMode === "off" && sandboxSource === "runtime";
++        const isWarn = (sandboxMode === "off" && sandboxSource === "runtime") || Boolean(unavailable);
+         ui.setWidget(
+           "pi-codex-exec",
+           (_tui, theme) => ({
+@@ -909,6 +1009,13 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+       const msg = "pi-codex-exec sandbox config warning:\n" + sandboxWarnings.map((w) => "- " + w).join("\n");
+       emitNotice(msg, "warning", ctx);
+     }
++    const unavailable = bwrapAvailabilityWarning();
++    if (unavailable) emitNotice("pi-codex-exec sandbox warning:\n- " + unavailable, "warning", ctx);
++    // Decision 1B: sensitive control-plane cwd stays read-only and says so once.
++    if (process.platform === "linux" && sandboxActive()) {
++      const sessionCwd = resolve(ctx?.cwd ?? process.cwd());
++      if (planFor(sessionCwd, sessionCwd)?.sensitive) emitNotice(SENSITIVE_CWD_NOTICE, "warning", ctx);
++    }
+   }
+ 
+   function forget(session: Session) {
+@@ -956,7 +1063,10 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+       });
+       sessions.set(id, session);
+       try {
+-        session.start(cmd, shell, login, resolve(ctx?.cwd ?? process.cwd(), workdir ?? "."), sandboxProfile);
++        const sessionCwd = resolve(ctx?.cwd ?? process.cwd());
++        const targetCwd = resolve(sessionCwd, workdir && workdir.trim() ? workdir : ".");
++        const shellArgs = login ? ["-l", "-c", cmd] : ["-c", cmd];
++        session.start(targetCwd, launchCommand({ shell, shellArgs, sessionCwd, targetCwd }));
+         processSampler ??= setInterval(sampleProcesses, PROCESS_SAMPLE_MS).unref();
+         await session.wait(yieldWindow(yield_time_ms), signal);
+         signal?.throwIfAborted();
+@@ -1088,27 +1198,49 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+   };
+ 
+   const sandboxCommand = {
+-    description: "Inspect or live-toggle macOS Seatbelt write protection: /sandbox [status | on | off].",
++    description: "Inspect or live-toggle the execution sandbox (Linux bwrap / macOS Seatbelt): /sandbox [status | on | offline | off].",
+     async handler(args: string, ctx?: ExecutionContext) {
+       ui = ctx?.ui ?? ui;
+       const notify = (text: string, level: NoticeType) => emitNotice(text, level, ctx);
+       const parts = args.trim().split(/\s+/).filter(Boolean);
+       const action = (parts[0] ?? "status").toLowerCase();
+-      if (parts.length > 1 || (action !== "status" && action !== "on" && action !== "off")) {
+-        notify("Usage: /sandbox [status | on | off]", "warning");
++      const linux = process.platform === "linux";
++      if (parts.length > 1 || !["status", "on", "offline", "off"].includes(action)) {
++        notify("Usage: /sandbox [status | on | offline | off]", "warning");
+         return;
+       }
+-      if (action === "on") {
++      const liveNote = () => active().length ? " Existing background sessions keep their launch policy." : "";
++      if (action === "on" || action === "offline") {
++        if (linux) {
++          if (!resolveBwrapBinary()) {
++            notify(`Cannot enable the sandbox: bwrap not found (install bubblewrap or set ${BWRAP_ENV}).`, "warning");
++            return;
++          }
++          sandboxMode = action === "offline" ? "offline" : "on";
++          sandboxSource = "runtime";
++          sandboxProfile = undefined;
++          updateStatus();
++          notify(
++            (action === "offline"
++              ? "Sandbox enabled (bwrap, offline: --unshare-net) for subsequent exec_command calls."
++              : "Sandbox enabled (bwrap on) for subsequent exec_command calls.") + liveNote(),
++            "info",
++          );
++          return;
++        }
++        if (action === "offline") {
++          notify("offline mode is Linux-only (bwrap --unshare-net).", "warning");
++          return;
++        }
+         if (process.platform !== "darwin" || !existsSync(SANDBOX_EXEC_BIN)) {
+-          notify("protect-sensitive sandbox is currently macOS-only (/usr/bin/sandbox-exec required).", "warning");
++          notify("protect-sensitive sandbox requires macOS /usr/bin/sandbox-exec.", "warning");
+           return;
+         }
+         sandboxMode = "protect-sensitive";
+         sandboxSource = "runtime";
+         sandboxProfile = buildSeatbeltProfile({ mode: sandboxMode, denyWritePaths: sandboxDenyWritePaths });
+         updateStatus();
+-        const liveNote = active().length ? " Existing background sessions keep their launch policy." : "";
+-        notify("Sandbox enabled (protect-sensitive) for subsequent exec_command calls." + liveNote, "info");
++        notify("Sandbox enabled (protect-sensitive) for subsequent exec_command calls." + liveNote(), "info");
+         return;
+       }
+       if (action === "off") {
+@@ -1120,25 +1252,38 @@ export function createExecution(sandboxOverride?: SandboxConfig) {
+         sandboxSource = "runtime";
+         sandboxProfile = undefined;
+         updateStatus();
+-        const liveNote = active().length ? " Existing background sessions keep their launch policy." : "";
+-        notify("Sandbox disabled (off) for subsequent exec_command calls." + liveNote, "warning");
++        notify("Sandbox disabled (off) for subsequent exec_command calls." + liveNote(), "warning");
+         return;
+       }
+       const liveSessions = active();
+       const protectedPaths = resolveProtectedWritePaths(sandboxDenyWritePaths);
++      const activeMode = sandboxMode === "protect-sensitive" && linux ? "on" : sandboxMode;
+       const lines = [
+-        `pi-codex-exec sandbox (macOS-only Seatbelt):`,
++        `pi-codex-exec sandbox (${linux ? "Linux bwrap" : "macOS Seatbelt"}):`,
+         `  mode: ${sandboxMode} (applies to new exec_command calls)`,
+         `  source: ${sandboxSource}`,
+         `  config: ${resolved.configPath}`,
+-        `  effective protected paths (${sandboxMode === "protect-sensitive" ? protectedPaths.length : `0 active; ${protectedPaths.length} configured`}):`,
++        `  effective protected paths (${sandboxMode !== "off" ? protectedPaths.length : `0 active; ${protectedPaths.length} configured`}):`,
+         ...protectedPaths.map((p) => `    - ${p}`),
+         `  active background sessions: ${
+           liveSessions.length
+-            ? liveSessions.map((s) => `${s.id}[${s.sandboxed ? "SB" : "off"}]`).join(", ")
++            ? liveSessions.map((s) => `${s.id}[${s.sandboxed ? sandboxTag() : "off"}]`).join(", ")
+             : "(none)"
+         }`,
+       ];
++      if (linux) {
++        const sessionCwd = resolve(ctx?.cwd ?? process.cwd());
++        const plan = planFor(sessionCwd, sessionCwd);
++        if (plan) {
++          lines.push(`  bwrap: ${resolveBwrapBinary() ?? "(missing)"}`);
++          lines.push(`  bwrap protection: ${activeMode === "off" ? "off" : activeMode}`);
++          lines.push(...describeBwrapPlan(plan));
++        } else {
++          lines.push(`  bwrap: ${resolveBwrapBinary() ?? "(missing)"}`);
++        }
++        const unavailable = bwrapAvailabilityWarning();
++        if (unavailable) lines.push(`  warning: ${unavailable}`);
++      }
+       const showWarningsInStatus = ctx?.mode === "tui" && getNoticeUI(ctx) && sandboxWarnings.length > 0;
+       if (showWarningsInStatus) {
+         lines.push("  warnings:");
+-- 
+2.54.0
+

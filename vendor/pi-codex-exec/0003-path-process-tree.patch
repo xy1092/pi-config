@@ -1,0 +1,84 @@
+From ed9f58589232f0261f26bf0840c5708978c97c1c Mon Sep 17 00:00:00 2001
+From: xy1092 <186387525+xy1092@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:37:44 +0800
+Subject: [PATCH] fix: discover process tools through PATH on NixOS
+
+---
+ index.ts           |  2 +-
+ test/exec.test.mjs | 12 ++++++------
+ 2 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/index.ts b/index.ts
+index 0458ed2..c6bafad 100644
+--- a/index.ts
++++ b/index.ts
+@@ -522,7 +522,7 @@ interface ProcessInfo {
+ }
+ 
+ function processTable() {
+-  const output = execFileSync("/bin/ps", ["-ax", "-o", "pid=,ppid=,pgid=,stat=,lstart="], {
++  const output = execFileSync("ps", ["-ax", "-o", "pid=,ppid=,pgid=,stat=,lstart="], {
+     encoding: "utf8", timeout: 1_000,
+   });
+   return output.trim().split("\n").flatMap((row): ProcessInfo[] => {
+diff --git a/test/exec.test.mjs b/test/exec.test.mjs
+index b270ea2..c3a74c2 100644
+--- a/test/exec.test.mjs
++++ b/test/exec.test.mjs
+@@ -126,7 +126,7 @@ test("pipe Ctrl+D closes stdin after preceding input", { timeout: 5_000 }, async
+ 
+ test("kill:true terminates a PTY process tree including a child in another group", { timeout: 5_000 }, async (t) => {
+   const { exec, write } = harness(t);
+-  const start = await exec({ cmd: 'echo shell:$$; /usr/bin/perl -e \'setpgrp(0,0) or die $!; $|=1; print "child:$$\\n"; sleep 30\' & wait', yield_time_ms: 250 });
++  const start = await exec({ cmd: 'echo shell:$$; perl -e \'setpgrp(0,0) or die $!; $|=1; print "child:$$\\n"; sleep 30\' & wait', yield_time_ms: 250 });
+   const root = Number(start.output.match(/shell:(\d+)/)?.[1]);
+   const child = Number(start.output.match(/child:(\d+)/)?.[1]);
+   assert.equal(start.status, "running");
+@@ -151,7 +151,7 @@ test("output normalizer keeps control-sequence state across polls", { timeout: 5
+ test("large PTY output is previewed within budget and spilled in full", { timeout: 5_000 }, async (t) => {
+   const { exec } = harness(t);
+   const middle = "界😺".repeat(30_000);
+-  const result = await exec({ cmd: "printf 'HEAD'; /usr/bin/yes '界😺' | head -n 30000 | tr -d '\\n'; printf 'TAIL\\n'", max_output_tokens: 22 });
++  const result = await exec({ cmd: "printf 'HEAD'; yes '界😺' | head -n 30000 | tr -d '\\n'; printf 'TAIL\\n'", max_output_tokens: 22 });
+   const path = trackLog(t, result.full_output_path);
+   assert.equal(result.status, "exited");
+   assert.equal(result.exit_code, 0);
+@@ -265,7 +265,7 @@ test("shutdown reaps an observed descendant after it changes session and is repa
+   const start = await exec({
+     tty: false,
+     shell: "/bin/sh",
+-    cmd: "echo shell:$$; /usr/bin/perl -MPOSIX -e '" +
++    cmd: "echo shell:$$; perl -MPOSIX -e '" +
+       "if (my $child = fork()) { sleep 30; exit; } " +
+       "POSIX::setsid() != -1 or die $!; $|=1; print qq(child:$$ parent:), getppid(), qq(\\n); sleep 30' & " +
+       "read parent; kill -KILL \"$parent\"; wait \"$parent\" 2>/dev/null; echo reparented; read x",
+@@ -280,7 +280,7 @@ test("shutdown reaps an observed descendant after it changes session and is repa
+   const reparented = await write(start.session_id, { chars: parent + "\n", yield_time_ms: 100 });
+   assert.equal(reparented.status, "running");
+   assert.match(reparented.output, /reparented/);
+-  const row = execFileSync("/bin/ps", ["-o", "ppid=,pgid=", "-p", String(child)], { encoding: "utf8" });
++  const row = execFileSync("ps", ["-o", "ppid=,pgid=", "-p", String(child)], { encoding: "utf8" });
+   const [newParent, group] = row.trim().split(/\s+/).map(Number);
+   assert.notEqual(newParent, parent);
+   assert.equal(group, child);
+@@ -293,7 +293,7 @@ test("shutdown reaps a sampled group member that calls setsid before the shell e
+   const result = await exec({
+     tty: false,
+     shell: "/bin/sh",
+-    cmd: "trap 'exit 17' USR1; echo shell:$$; /usr/bin/perl -MPOSIX -MTime::HiRes -e '" +
++    cmd: "trap 'exit 17' USR1; echo shell:$$; perl -MPOSIX -MTime::HiRes -e '" +
+       "$SIG{TERM}=q(IGNORE); $|=1; my $parent=getppid(); print qq(child:$$ group:), getpgrp(), qq(\n); " +
+       "Time::HiRes::sleep(0.85); POSIX::setsid() != -1 or die $!; print qq(detached:), getpgrp(), qq(\n); " +
+       "kill q(USR1), $parent or die $!; sleep 30' & wait",
+@@ -311,7 +311,7 @@ test("shutdown reaps a sampled group member that calls setsid before the shell e
+   try {
+     await assertGone(child);
+   } catch (error) {
+-    t.diagnostic(execFileSync("/bin/ps", ["-o", "pid=,ppid=,pgid=,stat=", "-p", String(child)], { encoding: "utf8" }).trim());
++    t.diagnostic(execFileSync("ps", ["-o", "pid=,ppid=,pgid=,stat=", "-p", String(child)], { encoding: "utf8" }).trim());
+     throw error;
+   }
+ });
+-- 
+2.54.0
+
