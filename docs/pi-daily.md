@@ -2,7 +2,7 @@
 
 `pi` 从 PATH 进入 `~/.local/bin/pi`，转交系统自带的 Pi。启动器复用 `agent-lab.slice`，整个 slice 共享 4 GiB 回收阈值、6 GiB 内存上限、1 GiB swap 和 256 个 tasks。子进程自动继承所在 slice 的限额。用户级 systemd 或 slice 不可用时，启动器向 stderr 提示，然后直接运行 Pi。
 
-Magic Context 负责日常记忆和上下文压缩。普通 Pi 使用现有配置和会话目录。`pi-work` 的独立配置适用于隔离验证。
+Magic Context 负责日常记忆和上下文压缩。普通 Pi 使用现有配置和会话目录。
 
 ## 恢复环境后的检查
 
