@@ -231,7 +231,7 @@ const WINDOW_MODELS = [
  * experiment on are 1,048,576 and 1,000,000 tokens, and Magic Context reserves the output limit
  * (capped at 25% of the window), so the numbers that belong in the doc are these.
  */
-function windowRows(ratio, cap) {
+function windowRows(threshold, cap, maxPct) {
   let registry;
   try {
     registry = JSON.parse(fs.readFileSync(path.join(AGENT, 'models.json'), 'utf8'));
@@ -251,6 +251,9 @@ function windowRows(ratio, cap) {
     const maxTokens = Number.isFinite(entry.maxTokens) ? entry.maxTokens : 0;
     const reserve = Math.min(maxTokens, Math.floor(context * cap));
     const usable = Math.floor(context - reserve);
+    const trigger = threshold && threshold.value === undefined
+      ? undefined
+      : triggerTokens(threshold, usable, maxPct);
     return {
       provider,
       model,
@@ -258,7 +261,7 @@ function windowRows(ratio, cap) {
       maxTokens,
       reserve,
       usable,
-      ratioTokens: ratio === undefined ? undefined : Math.round(usable * ratio / 100),
+      ratioTokens: trigger === undefined ? undefined : Math.round(trigger),
     };
   });
 }
@@ -278,11 +281,12 @@ function loadJsonc() {
 }
 
 /**
- * `execute_threshold_percentage` as one number, from either accepted shape.
+ * One compression threshold as a single number, from either accepted shape.
  *
- * The schema is `union([number, object({default: number}).catchall(number)])`, so a per-model
- * object is a legal config; the clamp table needs the `default` entry. A value this function
- * cannot turn into a number is an error string, never a fallback number.
+ * Both keys (`execute_threshold_tokens` and `execute_threshold_percentage`) use the schema
+ * `union([number, object({default: number}).catchall(number)])`, so a per-model object is legal;
+ * the clamp table needs the `default` entry. A value this function cannot turn into a number is
+ * an error string, never a fallback number.
  */
 export function thresholdPercentage(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return { value, form: 'number' };
@@ -291,14 +295,23 @@ export function thresholdPercentage(value) {
       const models = Object.keys(value).length - 1;
       return { value: value.default, form: 'per-model object, `default` entry' + (models > 0 ? ' (' + models + ' model override(s) ignored)' : '') };
     }
-    return { error: 'is a per-model object with no numeric `default` entry; the window clamp has no single ratio' };
+    return { error: 'is a per-model object with no numeric `default` entry; the window clamp has no single threshold' };
   }
   if (value === undefined) return { error: 'is not set in ' + CONFIG_FILE };
   return { error: 'is ' + JSON.stringify(value) + ', which is neither a number nor a per-model object' };
 }
 
-/** The ratio threshold, parsed out of the JSONC config file. */
-function ratioThreshold() {
+/**
+ * The configured compression trigger, in whichever unit the config names.
+ *
+ * 2026-12-02: the deployment moved from `execute_threshold_percentage: 60` to an absolute
+ * `execute_threshold_tokens: { default: 400000 }`. Magic Context clamps a token threshold to
+ * MAX_EXECUTE_THRESHOLD percent of the window, so an absolute value stops a small model from
+ * being asked to hold 400k tokens: the report has to show both numbers, not just one.
+ * `kind` therefore travels with the value: a percentage is multiplied by the window, a token
+ * count is a ceiling the window clamp can lower.
+ */
+function readThreshold() {
   if (!fs.existsSync(CONFIG_FILE)) return { error: 'config file not found: ' + CONFIG_FILE, missing: true };
   const parse = loadJsonc();
   if (!parse) return { error: 'JSONC parser unavailable (vendor/node_modules/comment-json); refusing to regex the config' };
@@ -308,8 +321,43 @@ function ratioThreshold() {
   } catch (error) {
     return { error: 'config is not parsable JSONC: ' + (error && error.message ? error.message : String(error)) };
   }
-  const found = thresholdPercentage(config && config.execute_threshold_percentage);
-  return found.error ? { error: 'execute_threshold_percentage ' + found.error } : { ...found, file: CONFIG_FILE };
+  if (!config || typeof config !== 'object') return { error: 'config root is not an object: ' + CONFIG_FILE };
+  const preferTokens = config.execute_threshold_tokens !== undefined;
+  const key = preferTokens ? 'execute_threshold_tokens' : 'execute_threshold_percentage';
+  const found = thresholdPercentage(config[key]);
+  if (found.error) {
+    // Naming both keys matters: a config that sets neither would otherwise be reported as
+    // "percentage is not set" while the operator had just written the tokens key.
+    const other = preferTokens ? 'execute_threshold_percentage' : 'execute_threshold_tokens';
+    if (!preferTokens && config.execute_threshold_tokens === undefined
+      && config.execute_threshold_percentage === undefined) {
+      return { error: 'neither execute_threshold_tokens nor execute_threshold_percentage is set in ' + CONFIG_FILE };
+    }
+    return { error: key + ' ' + found.error + ' (the other key, ' + other
+      + ', is ' + (config[other] === undefined ? 'not set' : 'set too but not read') + ')' };
+  }
+  return {
+    kind: preferTokens ? 'tokens' : 'percentage',
+    key,
+    value: found.value,
+    form: found.form,
+    file: CONFIG_FILE,
+  };
+}
+
+/**
+ * How many tokens of a window the configured threshold actually triggers at.
+ *
+ * Percentage: a share of the window. Tokens: the absolute count, lowered by the installed
+ * MAX_EXECUTE_THRESHOLD clamp when the window is smaller than the request.
+ */
+function triggerTokens(threshold, window, maxPct) {
+  if (!threshold || typeof threshold.value !== 'number' || !Number.isFinite(window)) return undefined;
+  if (threshold.kind === 'tokens') {
+    const cap = typeof maxPct === 'number' ? window * maxPct / 100 : Number.POSITIVE_INFINITY;
+    return Math.min(threshold.value, Math.floor(cap));
+  }
+  return window * threshold.value / 100;
 }
 
 const thousands = (value) => Math.floor(value).toLocaleString('en-US');
@@ -485,19 +533,19 @@ function collect() {
     fail: withTests ? tests.reduce((sum, row) => sum + (row.fail || 0), 0) : undefined,
   };
 
-  const clamp = { maxExecuteThreshold: maxExecuteThreshold(), ratio: ratioThreshold(), rows: [] };
+  const clamp = { maxExecuteThreshold: maxExecuteThreshold(), ratio: readThreshold(), rows: [] };
   if (clamp.maxExecuteThreshold && clamp.ratio.value !== undefined) {
     for (const window of WINDOWS) {
       clamp.rows.push({
         window,
         capTokens: window * clamp.maxExecuteThreshold.value / 100,
-        ratioTokens: window * clamp.ratio.value / 100,
+        ratioTokens: triggerTokens(clamp.ratio, window, clamp.maxExecuteThreshold.value),
       });
     }
   }
   const reserveCap = outputReserveCap();
   const windows = reserveCap
-    ? windowRows(clamp.ratio.value, reserveCap.value)
+    ? windowRows(clamp.ratio, reserveCap.value, clamp.maxExecuteThreshold && clamp.maxExecuteThreshold.value)
     : WINDOW_MODELS.map(([provider, model]) => ({ provider, model, error: 'OUTPUT_RESERVE_CAP_RATIO not found in the installed bundle' }));
   return { doctor, tests, totals, clamp, windows, reserveCap, discovery: discoveryReport(), withTests };
 }
@@ -539,7 +587,7 @@ function printText(data) {
     : ''));
 
   console.log('');
-  console.log('== clamp: execute_threshold_tokens (installed Magic Context formula)');
+  console.log('== clamp: compression trigger (' + (clamp.ratio.key || 'no key') + ', installed Magic Context formula)');
   if (!clamp.maxExecuteThreshold) {
     console.log('MAX_EXECUTE_THRESHOLD not found in vendor/node_modules/@cortexkit/pi-magic-context/dist');
   } else if (clamp.ratio.error) {
@@ -547,10 +595,11 @@ function printText(data) {
   } else {
     console.log('MAX_EXECUTE_THRESHOLD = ' + clamp.maxExecuteThreshold.value
       + '   (' + clamp.maxExecuteThreshold.source + ')');
-    console.log('execute_threshold_percentage = ' + clamp.ratio.value + '   ('
-      + path.relative(AGENT, clamp.ratio.file) + ', ' + clamp.ratio.form + ')');
+    console.log(clamp.ratio.key + ' = ' + JSON.stringify(clamp.ratio.value) + '   ('
+      + path.relative(AGENT, clamp.ratio.file) + ', ' + clamp.ratio.form + ')'
+      + (clamp.ratio.kind === 'tokens' ? '  [absolute, clamped to MAX_EXECUTE_THRESHOLD% of the window]' : ''));
     console.log(pad('window', 10) + pad(clamp.maxExecuteThreshold.value + '% x window', 16)
-      + Number(clamp.ratio.value) + '% x window');
+      + (clamp.ratio.kind === 'tokens' ? 'trigger (min)' : Number(clamp.ratio.value) + '% x window'));
     for (const row of clamp.rows) {
       console.log(pad(thousands(row.window), 10) + pad(thousands(row.capTokens), 16) + thousands(row.ratioTokens));
     }
@@ -560,7 +609,8 @@ function printText(data) {
   console.log('== usable window: context window minus the output reserve (installed window-geometry.ts)');
   if (reserveCap) console.log('OUTPUT_RESERVE_CAP_RATIO = ' + reserveCap.value + '   (' + reserveCap.source + ')');
   console.log(pad('model', 34) + pad('context', 11) + pad('reserve', 9) + pad('usable', 10)
-    + (clamp.ratio.value === undefined ? '-' : Number(clamp.ratio.value) + '% x usable'));
+    + (clamp.ratio.value === undefined ? '-'
+      : clamp.ratio.kind === 'tokens' ? 'trigger' : Number(clamp.ratio.value) + '% x usable'));
   for (const row of windows) {
     if (row.error) {
       console.log(pad(row.provider + '/' + row.model, 34) + row.error);

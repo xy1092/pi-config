@@ -39,7 +39,7 @@ const CORE_FILES = [
   'models.json',
   'web-search.json',
   'prompts/delegate.md',
-  'extensions/pi-approval/config.json',
+  'extensions/pi-permission-system/config.json',
   'extensions/subagent/config.json',
   'extensions/magic-context-loader.ts',
   'extensions/resident-memory.ts',
@@ -57,19 +57,28 @@ const PLACEHOLDER_FILES = [
   'prompts/delegate.md',
 ];
 
-// The deployment pins these five Magic Context values on purpose (AGENTS.md
-// documents the budgets). Drift here silently changes injection and compaction.
+// The deployment pins these Magic Context values on purpose. Drift here silently changes
+// injection and compaction, so each one is compared in every config copy that exists.
+//
+// 2026-12-02 slimming (Phase 4): the injection budget dropped 16000 -> 3000, the dreamer was
+// switched off, and the percentage/protected-token pair became an absolute token threshold
+// (Magic Context clamps it to 90% of a small window). Pinning values that are no longer in the
+// file would be a permanent FAIL, so the removed keys were removed from this list too.
 const PINNED_MC = [
-  ['memory.injection_budget_tokens', (c) => c.memory && c.memory.injection_budget_tokens, 16000],
-  ['execute_threshold_percentage', (c) => c.execute_threshold_percentage, 60],
-  ['protected_tokens', (c) => c.protected_tokens, 96000],
-  ['history_budget_percentage', (c) => c.history_budget_percentage, 0.25],
+  ['memory.injection_budget_tokens', (c) => c.memory && c.memory.injection_budget_tokens, 3000],
+  ['execute_threshold_tokens.default',
+    (c) => c.execute_threshold_tokens && c.execute_threshold_tokens.default, 400000],
+  ['dreamer.disable', (c) => c.dreamer && c.dreamer.disable, true],
   ['historian_timeout_ms', (c) => c.historian_timeout_ms, 600000],
+  ['history_budget_percentage', (c) => c.history_budget_percentage, 0.25],
 ];
 
-// APPEND_SYSTEM.md is injected on every turn, so it has a hard character budget
-// (roughly 200 tokens). Keep it to the few contract lines that prevent real mistakes.
-const APPEND_SYSTEM_BUDGET = 800;
+// Both prompt files are injected on every turn, so each one has a hard size budget. The
+// numbers are the Phase 3 split (AGENTS.md is the short cross-role baseline, APPEND_SYSTEM.md
+// carries the operational detail), and they are measured in BYTES: `wc -c` is the command the
+// docs quote, and a multi-byte Chinese character costs three bytes on the wire.
+const AGENTS_MD_BUDGET = 2500;
+const APPEND_SYSTEM_BUDGET = 6000;
 
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -79,9 +88,16 @@ const MC_MODEL_ROLES = ['historian', 'dreamer'];
 
 // Tool names this deployment can plausibly declare in an agent's `tools:` list.
 // Unknown names are a WARN, not a FAIL: a new package may add tools at any time.
+//
+// `bash`/`ask_user` are gone as of the 2026-12-02 switch: the shell is `exec_command` (with
+// `pty_session` / `write_stdin` from pi-codex-exec) and questions are `ask_user_question`
+// (pi-native-questions). Keeping the retired names here would make a role that still lists
+// them look valid while the child silently gets no shell.
 const KNOWN_TOOLS = new Set([
-  'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'codemode', 'image', 'skill', 'todowrite',
-  'ask_user', 'subagent', 'subagent_supervisor', 'contact_supervisor', 'bg_wait', 'model_candidates',
+  'read', 'write', 'edit', 'grep', 'find', 'ls', 'codemode', 'image', 'skill', 'todowrite',
+  'exec_command', 'pty_session', 'write_stdin', 'ask_user_question',
+  'subagent', 'subagents_enable', 'subagent_supervisor', 'contact_supervisor', 'bg_wait',
+  'model_candidates',
   'web_search', 'fetch_content', 'get_search_content', 'source_check',
   'knowledge_search', 'knowledge_list', 'knowledge_manage', 'knowledge_index',
   'ctx_search', 'ctx_expand', 'ctx_memory', 'ctx_note', 'ctx_docs',
@@ -95,9 +111,9 @@ const USAGE = [
   '  --agent-dir DIR   Pi agent directory (default: the repository this script lives in)',
   '  --modules LIST    comma list of: ' + MODULES.join(', ') + ' (default: all)',
   '                    core:   Pi binary, settings, packages, models, files, placeholders,',
-  '                            roles, judge, approval mode, APPEND_SYSTEM budget, extensions,',
-  '                            role files, web-search, subagent config, credentials, codemode,',
-  '                            rtk, mcp.json',
+  '                            roles, permission gate, sandbox tools, prompt budgets,',
+  '                            extensions, role files, web-search, subagent config,',
+  '                            credentials, codemode, rtk, bwrap, pdf service, mcp.json',
   '                    memory: Magic Context thresholds/vendor packages/embedding,',
   '                            model fallback thinking levels, resident memory canary,',
   '                            local embedding probe',
@@ -828,6 +844,9 @@ async function main() {
     if (enabled.has(module)) guard(fn);
   };
   const runCore = (fn) => runIn('core', fn);
+  const runCoreAsync = async (fn) => {
+    if (enabled.has('core')) await guardAsync(fn);
+  };
   const runMemory = (fn) => runIn('memory', fn);
   const runMagpie = (fn) => runIn('magpie', fn);
   const runMemoryAsync = async (fn) => {
@@ -1140,117 +1159,197 @@ async function main() {
     if (notes.length > 0) add('PASS', 'thinking passthrough', notes.join('; '));
   });
 
-  // 8. Approval judge config vs what AGENTS.md documents.
-  //    This pair had already drifted once: deepseek-v4-flash vs magpie/auto/deepseek-v4.1-flash.
-  //    The approval extension reads every one of these keys: a missing judge.headless makes it
-  //    refuse to run without a UI, so a missing key is a FAIL, not a documentation nit.
+  // 8. Permission gate: @gotgenes/pi-permission-system replaced the archived pi-approval on
+  //    2026-12-02. Both halves are hard requirements:
+  //      - the package must be installed under npm/node_modules. A missing provider is not a
+  //        broken check, it is a shell with no interception at all, and nothing else in this
+  //        script would notice;
+  //      - its config must declare `shellTools.exec_command`. That is how the extension learns
+  //        which argument of the shell tool holds the command string; without it the AST rules
+  //        are matched against the whole tool input and stop lining up with the command.
   runCore(() => {
-    const configFile = path.join(agent, 'extensions/pi-approval/config.json');
-    // Strict JSON, object root: the approval extension calls JSON.parse on this file, so a
-    // trailing comma or a [] root is a load failure, not the JSONC this repo allows elsewhere.
+    const packageDir = path.join(agent, 'npm', 'node_modules', '@gotgenes', 'pi-permission-system');
+    const pkg = tryParse(path.join(packageDir, 'package.json'));
+    if (!pkg.value) {
+      add('FAIL', 'permission system', 'not installed at ' + packageDir + ' (' + (pkg.error || 'missing')
+        + '); exec_command would run with no permission gate at all');
+      return;
+    }
+    const configFile = path.join(agent, 'extensions', 'pi-permission-system', 'config.json');
+    // Strict JSON, object root: the extension calls JSON.parse on this file, so a trailing
+    // comma or a [] root is a load failure, not the JSONC this repo allows for the MC config.
     const parsed = tryParseStrict(configFile);
     if (!parsed.value) {
-      add('FAIL', 'approval config', (parsed.error || 'unparsable') + ' at ' + configFile);
+      add('FAIL', 'permission system', 'v' + String(pkg.value.version || '?')
+        + ' installed, but ' + (parsed.error || 'unparsable') + ' at ' + configFile);
       return;
     }
-    const agentsText = read(path.join(agent, 'AGENTS.md'));
-    if (agentsText === undefined) {
-      add('FAIL', 'judge config vs AGENTS.md', 'AGENTS.md is missing at ' + path.join(agent, 'AGENTS.md'));
-      return;
-    }
-    const judge = parsed.value.judge;
     const problems = [];
-    if (!judge || typeof judge !== 'object' || Array.isArray(judge)) {
-      add('FAIL', 'judge config vs AGENTS.md', 'the approval config has no judge block');
-      return;
+    const shellTools = parsed.value.shellTools;
+    const exec = shellTools && typeof shellTools === 'object' ? shellTools.exec_command : undefined;
+    if (!exec || typeof exec !== 'object' || Array.isArray(exec)) {
+      problems.push('shellTools.exec_command is missing (the ' + String(pkg.value.version || '?')
+        + ' shell adapter cannot find the command string without it)');
+    } else if (typeof exec.commandArgument !== 'string' || exec.commandArgument.trim() === '') {
+      problems.push('shellTools.exec_command.commandArgument names no argument');
     }
-    const REQUIRED = ['enabled', 'provider', 'model', 'reasoning', 'headless'];
-    for (const key of REQUIRED) {
-      if (judge[key] === undefined || judge[key] === null || judge[key] === '') {
-        problems.push('judge.' + key + ' is missing');
-      }
+    if (!parsed.value.permission || typeof parsed.value.permission !== 'object') {
+      problems.push('the permission block is missing, so no rule can match');
     }
-    if (problems.length > 0) {
-      add('FAIL', 'judge config vs AGENTS.md', problems.join('; '));
-      return;
-    }
-    if (!parsed.value.enabled) problems.push('pi-approval is disabled but AGENTS.md describes smart mode');
-    if (judge.enabled !== true) problems.push('judge.enabled is not true');
-    if (agentsText.indexOf(judge.provider + '/' + judge.model) < 0) {
-      problems.push('AGENTS.md does not name the judge as ' + judge.provider + '/' + judge.model);
-    }
-    const documented = new Map();
-    for (const line of agentsText.split('\n')) {
-      const match = /^\s*[-*]\s*`judge\.([A-Za-z]+)`\s*:\s*`([^`]+)`/.exec(line);
-      if (match) documented.set(match[1], match[2]);
-    }
-    for (const key of ['provider', 'model', 'reasoning', 'headless']) {
-      const actual = String(judge[key]);
-      if (!documented.has(key)) problems.push('AGENTS.md has no `judge.' + key + '` bullet');
-      else if (documented.get(key) !== actual) {
-        problems.push('judge.' + key + ' is ' + actual + ' but AGENTS.md says ' + documented.get(key));
-      }
-    }
-    if (problems.length === 0) {
-      add('PASS', 'judge config vs AGENTS.md',
-        judge.provider + '/' + judge.model + ' reasoning=' + judge.reasoning + ' headless=' + judge.headless);
-    } else {
-      add('FAIL', 'judge config vs AGENTS.md', problems.join('; '));
+    if (problems.length > 0) add('FAIL', 'permission system', problems.join('; '));
+    else {
+      add('PASS', 'permission system', '@gotgenes/pi-permission-system@' + pkg.value.version
+        + ' shellTools.exec_command.commandArgument=' + exec.commandArgument
+        + ' workdirArgument=' + String(exec.workdirArgument === undefined ? '(none)' : exec.workdirArgument));
     }
   });
 
-  // 8b. The approval mode itself, and what AGENTS.md says it is.
-  //     This deployment persists `mode: "full"` (no interception, no audit record), while
-  //     AGENTS.md once described the default as smart. A reader of the docs would believe tool
-  //     calls are being reviewed when nothing is even classified. A mismatch is a WARN and never a
-  //     FAIL: full was a deliberate switch, so the check makes the real mode visible instead of
-  //     overruling it.
+  // 8a. What the gate actually decides, reported instead of judged. A `write_stdin: ask` that
+  //     nobody notices is a shell that looks gated while interactive input runs unconfirmed, and
+  //     `permission["*"]` is the fallback for every tool without a rule of its own.
   runCore(() => {
-    const configFile = path.join(agent, 'extensions', 'pi-approval', 'config.json');
-    const parsed = tryParse(configFile);
-    if (!parsed.value) {
-      add('FAIL', 'approval mode', (parsed.error || 'unparsable') + ' at ' + configFile);
+    const configFile = path.join(agent, 'extensions', 'pi-permission-system', 'config.json');
+    const parsed = tryParseStrict(configFile);
+    const permission = parsed.value && parsed.value.permission;
+    if (!permission || typeof permission !== 'object') {
+      add('WARN', 'permission rules', 'no permission block to summarise in ' + configFile);
       return;
     }
-    const MODES = ['full', 'smart', 'auto', 'manual', 'locked'];
-    const mode = parsed.value.mode;
-    if (typeof mode !== 'string' || !MODES.includes(mode)) {
-      add('FAIL', 'approval mode', 'mode is ' + JSON.stringify(mode) + ', not one of ' + MODES.join('/')
-        + ' (the handler would fall through to classify() with a mode it does not implement)');
-      return;
-    }
-    const detail = 'mode=' + mode
-      + (mode === 'full' ? ' (no interception, no judge, no audit record)' : '');
-    const agentsText = read(path.join(agent, 'AGENTS.md'));
-    if (agentsText === undefined) {
-      add('WARN', 'approval mode', detail + '; AGENTS.md is missing, so the documented default is unverifiable');
-      return;
-    }
-    const documented = /^[ \t]*[-*][ \t]*`permission\.mode`[ \t]*:[ \t]*`([^`]+)`/m.exec(agentsText);
-    if (!documented) {
-      add('WARN', 'approval mode', detail
-        + '; AGENTS.md has no `permission.mode` bullet, so its default mode cannot be read');
-    } else if (documented[1] !== mode) {
-      add('WARN', 'approval mode', detail + ' but AGENTS.md documents ' + documented[1]
-        + ', so the file and the docs describe different defaults');
-    } else {
-      add('PASS', 'approval mode', detail + ', as documented in AGENTS.md');
-    }
+    const pathWrite = permission.path_write && typeof permission.path_write === 'object'
+      ? Object.keys(permission.path_write) : [];
+    const rule = (name) => (typeof permission[name] === 'string' ? permission[name] : 'unset');
+    add('PASS', 'permission rules', 'fallback=' + rule('*')
+      + ' pty_session=' + rule('pty_session')
+      + ' write_stdin=' + rule('write_stdin')
+      + ' path_write=' + pathWrite.length + ' rule(s)'
+      + (pathWrite.length > 0 ? ' (' + pathWrite.slice(0, 4).join(', ') + (pathWrite.length > 4 ? ', …' : '') + ')' : ''));
   });
 
-  // 9. APPEND_SYSTEM.md is injected every turn: it has a hard character budget.
+  // 8b. The sandbox the shell runs behind. `bwrap` is REQUIRED now - without it exec_command
+  //     either runs unsandboxed or refuses to start, and neither is visible from settings.json.
+  //     rtk stays optional and keeps its own check (22) because it only compacts output.
   runCore(() => {
-    const file = path.join(agent, 'APPEND_SYSTEM.md');
-    const text = read(file);
-    if (text === undefined) {
-      add('FAIL', 'APPEND_SYSTEM.md budget', 'missing at ' + file);
+    const problems = [];
+    let bwrapVersion = '';
+    try {
+      bwrapVersion = execFileSync('bwrap', ['--version'], {
+        encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch (error) {
+      const reason = error && error.message ? error.message.split('\n')[0] : String(error);
+      problems.push('bwrap is not executable (' + reason + '); exec_command has no sandbox');
+    }
+    if (problems.length > 0) add('FAIL', 'bwrap sandbox', problems.join('; '));
+    else add('PASS', 'bwrap sandbox', bwrapVersion);
+  });
+
+  // 8c. pi-codex-exec is the local extension behind exec_command/pty_session/write_stdin, and
+  //     `zigpty` is its native PTY addon. A missing prebuild still imports cleanly and only
+  //     fails when a session is opened, so the import is not the test: `hasNative` must be true.
+  await runCoreAsync(async () => {
+    const packageDir = path.join(home, '.pi', 'vendor', 'pi-codex-exec');
+    const pkg = tryParse(path.join(packageDir, 'package.json'));
+    if (!pkg.value) {
+      add('FAIL', 'pi-codex-exec', 'not installed at ' + packageDir + ' (' + (pkg.error || 'missing')
+        + '); exec_command/pty_session/write_stdin have no provider');
       return;
     }
-    const chars = [...text].length;
-    if (chars > APPEND_SYSTEM_BUDGET) {
-      add('WARN', 'APPEND_SYSTEM.md budget', chars + ' chars > ' + APPEND_SYSTEM_BUDGET + ' budget');
-    } else {
-      add('PASS', 'APPEND_SYSTEM.md budget', chars + ' chars of ' + APPEND_SYSTEM_BUDGET);
+    const zigpty = path.join(packageDir, 'node_modules', 'zigpty', 'dist', 'index.mjs');
+    if (!exists(zigpty)) {
+      add('FAIL', 'pi-codex-exec', 'v' + String(pkg.value.version || '?') + ' is present but zigpty is not at '
+        + zigpty + '; no PTY can be opened');
+      return;
+    }
+    let mod;
+    try {
+      mod = await import(pathToFileURL(zigpty).href);
+    } catch (error) {
+      add('FAIL', 'pi-codex-exec', 'zigpty cannot be loaded ('
+        + (error && error.message ? error.message.split('\n')[0] : String(error)) + ')');
+      return;
+    }
+    if (mod.hasNative !== true) {
+      add('FAIL', 'pi-codex-exec', 'v' + String(pkg.value.version || '?') + ' loaded zigpty but hasNative='
+        + JSON.stringify(mod.hasNative) + '; the native addon for ' + process.platform + '-' + process.arch
+        + ' was not built, so every exec_command PTY call would fail');
+      return;
+    }
+    add('PASS', 'pi-codex-exec', 'v' + String(pkg.value.version || '?') + ', zigpty 0.1.6 native addon loads (hasNative=true)');
+  });
+
+  // 8d. The local PDF parse service behind fetch_content (web-search.json pdf.endpointUrl).
+  //     A non-loopback endpoint is refused before any request: this script must not ship a URL
+  //     off the machine because a config was edited. A stopped unit is a WARN, like the
+  //     embedding unit - Pi keeps working and fetch_content falls back to another provider.
+  await runCoreAsync(async () => {
+    const config = tryParseStrict(path.join(agent, 'web-search.json')).value || {};
+    const endpoint = config.pdf && typeof config.pdf.endpointUrl === 'string' ? config.pdf.endpointUrl : '';
+    if (endpoint.trim() === '') {
+      add('WARN', 'pdf parse service', 'web-search.json sets no pdf.endpointUrl; PDFs go through the fallback provider');
+      return;
+    }
+    let url;
+    try {
+      url = new URL(endpoint);
+    } catch {
+      add('FAIL', 'pdf parse service', 'pdf.endpointUrl is not a URL: ' + redactUrl(endpoint));
+      return;
+    }
+    const health = new URL('/health', url.origin).toString();
+    const shown = redactUrl(health);
+    if (!isLoopbackUrl(health)) {
+      add('FAIL', 'pdf parse service', 'refusing to probe a non-loopback endpoint ' + shown
+        + ' (only 127.0.0.0/8, ::1 and localhost are allowed; no request was sent)');
+      return;
+    }
+    let response;
+    try {
+      response = await fetch(health, {
+        method: 'GET', headers: { accept: 'application/json' }, redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch (error) {
+      const reason = redactUrlText(String(error && error.message ? error.message : error).split('\n')[0], health, shown);
+      add('WARN', 'pdf parse service', 'no answer from ' + shown + ' (' + reason + ')'
+        + '; the pi-pdf-parse unit may simply not be running');
+      return;
+    }
+    if (!response.ok) {
+      add('WARN', 'pdf parse service', shown + ' answered HTTP ' + response.status
+        + '; the unit is up but not healthy');
+      return;
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = undefined;
+    }
+    if (payload && payload.ok === true) add('PASS', 'pdf parse service', shown + ' answers {"ok": true}');
+    else if (payload && payload.ok === false) add('FAIL', 'pdf parse service', shown + ' reports ok=false');
+    else add('WARN', 'pdf parse service', shown + ' answered 2xx without an {"ok": …} body');
+  });
+
+  // 9. The two prompts are injected every turn: each has a hard BYTE budget (`wc -c` is the
+  //    command the docs quote, and a Chinese character costs three bytes on the wire). Both are
+  //    checked separately so a file that grew past its own budget is named on its own line.
+  runCore(() => {
+    for (const [label, name, budget] of [
+      ['AGENTS.md budget', 'AGENTS.md', AGENTS_MD_BUDGET],
+      ['APPEND_SYSTEM.md budget', 'APPEND_SYSTEM.md', APPEND_SYSTEM_BUDGET],
+    ]) {
+      const file = path.join(agent, name);
+      const text = read(file);
+      if (text === undefined) {
+        add('FAIL', label, 'missing at ' + file);
+        continue;
+      }
+      const bytes = Buffer.byteLength(text, 'utf8');
+      if (bytes > budget) {
+        add('WARN', label, bytes + ' B > ' + budget + ' B; it is injected on every turn and every child launch');
+      } else {
+        add('PASS', label, bytes + ' B of ' + budget + ' B');
+      }
     }
   });
 
@@ -1330,7 +1429,7 @@ async function main() {
         continue;
       }
       // What the loader sees, not what the first line of the file says. pi-subagents keeps the
-      // LAST duplicate key, so a role that reads `name: reviewer` and then `name: ""` is
+      // LAST duplicate key, so a role that reads `name: review` and then `name: ""` is
       // `name: ""` to `loadAgentsFromDefinitionFiles` and gets skipped (agents.js:1915).
       // fmField() returns the first match, which is exactly the line the loader ignores.
       const parsedRole = subagentsFrontmatter ? subagentsFrontmatter(text).frontmatter : undefined;

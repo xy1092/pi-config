@@ -193,8 +193,13 @@ test('--json reports a parseable result with consistent counts', () => {
 
 test('a healthy deployment passes the checks that describe documented config', () => {
   const { report } = run(['--json']);
-  assert.equal(statusOf(report, 'judge config vs AGENTS.md'), 'PASS');
-  assert.equal(statusOf(report, 'approval mode'), 'PASS');
+  assert.equal(statusOf(report, 'permission system'), 'PASS');
+  assert.equal(statusOf(report, 'permission rules'), 'PASS');
+  assert.equal(statusOf(report, 'bwrap sandbox'), 'PASS');
+  assert.equal(statusOf(report, 'pi-codex-exec'), 'PASS');
+  assert.equal(statusOf(report, 'pdf parse service'), 'PASS');
+  assert.equal(statusOf(report, 'AGENTS.md budget'), 'PASS');
+  assert.equal(statusOf(report, 'APPEND_SYSTEM.md budget'), 'PASS');
   assert.equal(statusOf(report, 'magic context thresholds'), 'PASS');
   assert.equal(statusOf(report, 'magic context model thinking'), 'PASS');
   assert.equal(statusOf(report, 'subagent roles'), 'PASS');
@@ -203,44 +208,62 @@ test('a healthy deployment passes the checks that describe documented config', (
   assert.equal(statusOf(report, 'web-search providers'), 'PASS');
 });
 
-test('a drifted judge model in the approval config fails the doctor', (t) => {
+// The permission gate replaced the archived pi-approval on 2026-12-02. These are the shapes that
+// silently turn the gate off: a missing shell adapter, a missing permission block, a config the
+// extension cannot parse at all, and a package that is not installed.
+test('a permission config without shellTools.exec_command fails the doctor', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'extensions/pi-approval/config.json'), '"model": "auto/deepseek-v4.1-flash"', '"model": "auto/gpt-6.1-sol"');
+  const file = path.join(dir, 'extensions/pi-permission-system/config.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete config.shellTools.exec_command;
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'judge config vs AGENTS.md'), 'FAIL');
+  const entry = result.report.results.find((item) => item.label === 'permission system');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /shellTools\.exec_command is missing/);
   assert.equal(result.status, 1);
 });
 
-test('AGENTS.md describing a different default mode than the config is a WARN, not a FAIL', (t) => {
-  // `full` is a deliberate choice here, so the doctor must not fail the deployment for it. It has
-  // to stop the docs from claiming reviews happen, though: this deployment persisted `full` while
-  // AGENTS.md still called smart the default.
+test('a permission config with no permission block fails the doctor', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'AGENTS.md'), '- `permission.mode`: `full`', '- `permission.mode`: `smart`');
+  const file = path.join(dir, 'extensions/pi-permission-system/config.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete config.permission;
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'approval mode'), 'WARN');
-  assert.match(result.report.results.find((item) => item.label === 'approval mode').detail,
-    /mode=full .*AGENTS\.md documents smart/);
-  assert.equal(result.status, 0, 'a documented-mode drift must not fail the deployment');
-
-  // No bullet at all is the same class of problem: unreadable, not broken.
-  edit(path.join(dir, 'AGENTS.md'), '- `permission.mode`: `smart`（持久默认：不拦截、不询问、不写审计记录，`classify` 与 judge 都不执行）', '');
-  assert.equal(statusOf(run(['--json', '--agent-dir', dir]).report, 'approval mode'), 'WARN');
+  const entry = result.report.results.find((item) => item.label === 'permission system');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /permission block is missing/);
+  assert.equal(result.status, 1);
 });
 
-test('an approval mode the handler does not implement fails the doctor', (t) => {
-  const dir = fixture(t);
-  edit(path.join(dir, 'extensions/pi-approval/config.json'), '"mode": "full"', '"mode": "approve-everything"');
-  const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'approval mode'), 'FAIL');
-  assert.equal(result.status, 1);
+test('the permission rule summary reports the write_stdin gate and the path_write count', () => {
+  // Reported instead of judged: `write_stdin: ask` is a real decision point for an interactive
+  // shell, and a summary that hides it makes the gate look wider than it is.
+  const { report } = run(['--json']);
+  const entry = report.results.find((item) => item.label === 'permission rules');
+  assert.equal(entry.status, 'PASS');
+  assert.match(entry.detail, /write_stdin=ask/);
+  assert.match(entry.detail, /path_write=\d+ rule\(s\)/);
 });
 
 test('a drifted Magic Context threshold fails the doctor', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'magic-context-config/cortexkit/magic-context.jsonc'), '"protected_tokens": 96000', '"protected_tokens": 400000');
+  // The 2026-12-02 slimming pinned the injection budget at 3000 tokens; a silent climb back to
+  // the old 16000 changes what every turn costs, which is the whole point of pinning it.
+  edit(path.join(dir, 'magic-context-config/cortexkit/magic-context.jsonc'), '"injection_budget_tokens": 3000', '"injection_budget_tokens": 9000');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'magic context thresholds'), 'FAIL');
+  assert.equal(result.status, 1);
+});
+
+test('a Magic Context dreamer that was switched back on fails the doctor', (t) => {
+  const dir = fixture(t);
+  edit(path.join(dir, 'magic-context-config/cortexkit/magic-context.jsonc'), '"disable": true', '"disable": false');
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'magic context thresholds');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /dreamer\.disable = false \(expected true\)/);
   assert.equal(result.status, 1);
 });
 
@@ -273,10 +296,19 @@ test('a Magic Context fallback model missing from the registry is reported, not 
 
 test('an agent model missing from the registry fails the doctor', (t) => {
   const dir = fixture(t);
-  // lead.md still pins its model in frontmatter; the five override roles have no model: line.
-  edit(path.join(dir, 'agents/lead.md'), 'model: magpie/auto/gpt-6.1-sol', 'model: magpie/auto/does-not-exist');
+  // Role files no longer pin a model (all five roles resolve through settings.agentOverrides),
+  // so the model: line path is exercised by removing the override that would win over it.
+  const settingsFile = path.join(dir, 'settings.json');
+  const settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  delete settings.subagents.agentOverrides.analyze;
+  fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + '\n');
+  const file = path.join(dir, 'agents/analyze.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8')
+    .replace(/^(name: analyze)$/m, '$1\nmodel: magpie/auto/does-not-exist'));
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
+  const entry = result.report.results.find((item) => item.label === 'subagent roles');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /model not in models\.json: magpie\/auto\/does-not-exist/);
   assert.equal(result.status, 1);
 });
 
@@ -285,7 +317,7 @@ test('a role model missing from the registry in settings.agentOverrides fails th
   // pi 会重写 settings.json 的排版，按 JSON 结构改而不是匹配字面量
   const file = path.join(dir, 'settings.json');
   const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
-  settings.subagents.agentOverrides.reviewer.model = 'magpie/auto/does-not-exist';
+  settings.subagents.agentOverrides.review.model = 'magpie/auto/does-not-exist';
   fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
@@ -298,12 +330,12 @@ test('a role with no model: line and no agentOverrides entry fails the doctor', 
   const dir = fixture(t);
   const file = path.join(dir, 'settings.json');
   const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
-  delete settings.subagents.agentOverrides['explorer-fast'];
+  delete settings.subagents.agentOverrides.explore;
   fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
   assert.match(result.report.results.find((item) => item.label === 'subagent roles').detail,
-    /no model: line and no subagents\.agentOverrides\.explorer-fast\.model/);
+    /no model: line and no subagents\.agentOverrides\.explore\.model/);
 });
 
 test('an unresolved placeholder fails the doctor', (t) => {
@@ -316,7 +348,7 @@ test('an unresolved placeholder fails the doctor', (t) => {
 test('a malformed toolBudget fails the doctor', (t) => {
   const dir = fixture(t);
   edit(
-    path.join(dir, 'agents/reviewer.md'),
+    path.join(dir, 'agents/review.md'),
     '"soft":200',
     '"soft":900',
   );
@@ -384,30 +416,85 @@ test('an unparsable web-search.json fails the doctor', (t) => {
   assert.equal(result.status, 1);
 });
 
-test('a missing judge.headless fails the doctor', (t) => {
+test('a permission config with an empty commandArgument fails the doctor', (t) => {
+  // The shell adapter is what tells the gate which argument holds the command; an empty name
+  // would make every rule match against nothing and quietly allow everything.
   const dir = fixture(t);
-  const file = path.join(dir, 'extensions/pi-approval/config.json');
+  const file = path.join(dir, 'extensions/pi-permission-system/config.json');
   const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-  delete config.judge.headless;
+  config.shellTools.exec_command.commandArgument = '';
   fs.writeFileSync(file, JSON.stringify(config, null, 2));
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'judge config vs AGENTS.md'), 'FAIL');
-  assert.match(result.report.results.find((item) => item.label === 'judge config vs AGENTS.md').detail,
-    /judge\.headless is missing/);
+  const entry = result.report.results.find((item) => item.label === 'permission system');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /commandArgument names no argument/);
   assert.equal(result.status, 1);
 });
 
-test('an unparsable approval config fails the doctor', (t) => {
+test('an unparsable permission config fails the doctor', (t) => {
   const dir = fixture(t);
-  fs.writeFileSync(path.join(dir, 'extensions/pi-approval/config.json'), '{ "enabled": true, "judge": {');
+  fs.writeFileSync(path.join(dir, 'extensions/pi-permission-system/config.json'), '{ "permission": {');
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'approval config'), 'FAIL');
+  assert.equal(statusOf(result.report, 'permission system'), 'FAIL');
   assert.equal(result.status, 1);
+});
+
+test('a missing pi-codex-exec fails the doctor', (t) => {
+  // The extension lives outside the agent dir, under $HOME/.pi/vendor, and registers the only
+  // shell tools this deployment has: a missing copy means exec_command has no provider at all.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-doctor-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = run(['--json', '--home', home]);
+  const entry = result.report.results.find((item) => item.label === 'pi-codex-exec');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /exec_command\/pty_session\/write_stdin have no provider/);
+  assert.equal(result.status, 1);
+});
+
+test('a pi-codex-exec without the native zigpty addon fails the doctor', (t) => {
+  // Importing zigpty succeeds even when no prebuild matches: the failure only shows up when a
+  // PTY is opened. The doctor therefore checks `hasNative` from a copy with a broken prebuild.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-doctor-home-'));
+  const vendor = path.join(home, '.pi/vendor/pi-codex-exec');
+  fs.mkdirSync(path.join(vendor, 'node_modules/zigpty/dist'), { recursive: true });
+  fs.writeFileSync(path.join(vendor, 'package.json'),
+    JSON.stringify({ name: 'pi-codex-exec', version: '1.4.0' }));
+  fs.writeFileSync(path.join(vendor, 'node_modules/zigpty/dist/index.mjs'),
+    'export const hasNative = false;\n');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const result = run(['--json', '--home', home]);
+  const entry = result.report.results.find((item) => item.label === 'pi-codex-exec');
+  assert.equal(entry.status, 'FAIL');
+  assert.match(entry.detail, /hasNative=false/);
+  assert.equal(result.status, 1);
+});
+
+test('a stopped PDF parse service is a WARN and a remote one is refused', (t) => {
+  // The unit only speeds up fetch_content; Pi keeps working without it. A non-loopback
+  // endpoint is different: the doctor must refuse to probe it instead of shipping a request.
+  const dir = fixture(t);
+  const file = path.join(dir, 'web-search.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  config.pdf.endpointUrl = 'http://127.0.0.1:1/parse';
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const stopped = run(['--json', '--agent-dir', dir]);
+  const entry = stopped.report.results.find((item) => item.label === 'pdf parse service');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, /no answer from/);
+  assert.equal(stopped.status, 0, 'a stopped parse unit must not fail the deployment');
+
+  config.pdf.endpointUrl = 'http://pdf.example.invalid/parse';
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  const remote = run(['--json', '--agent-dir', dir]);
+  const refused = remote.report.results.find((item) => item.label === 'pdf parse service');
+  assert.equal(refused.status, 'FAIL');
+  assert.match(refused.detail, /refusing to probe a non-loopback endpoint/);
+  assert.equal(remote.status, 1);
 });
 
 test('a null toolBudget fails the doctor', (t) => {
   const dir = fixture(t);
-  const file = path.join(dir, 'agents/reviewer.md');
+  const file = path.join(dir, 'agents/review.md');
   // `toolBudget: null` is valid JSON but pi-subagents rejects a non-object budget.
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^toolBudget: .*$/m, 'toolBudget: null'));
   const result = run(['--json', '--agent-dir', dir]);
@@ -419,7 +506,7 @@ test('a null toolBudget fails the doctor', (t) => {
 
 test('an empty string in toolBudget.block fails the doctor', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'agents/reviewer.md'), '"block":["read"', '"block":[""');
+  edit(path.join(dir, 'agents/review.md'), '"block":["read"', '"block":[""');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'subagent roles'), 'FAIL');
   assert.match(result.report.results.find((item) => item.label === 'subagent roles').detail,
@@ -428,12 +515,12 @@ test('an empty string in toolBudget.block fails the doctor', (t) => {
 
 test('an unknown toolBudget tool name is only a WARN', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'agents/reviewer.md'), '"block":["read"', '"block":["reed"');
+  edit(path.join(dir, 'agents/review.md'), '"block":["read"', '"block":["reed"');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'subagent roles'), 'PASS');
   const entry = result.report.results.find((item) => item.label === 'toolBudget unknown tools');
   assert.equal(entry.status, 'WARN');
-  assert.match(entry.detail, /reviewer\.md:reed/);
+  assert.match(entry.detail, /review\.md:reed/);
 });
 
 test('a hostname that only starts with localhost is not loopback', (t) => {
@@ -482,9 +569,27 @@ test('--modules decides which checks run, and the parts add up to the whole', ()
 
 test('an oversized APPEND_SYSTEM.md is a WARN', (t) => {
   const dir = fixture(t);
-  fs.appendFileSync(path.join(dir, 'APPEND_SYSTEM.md'), '\n' + 'x'.repeat(300) + '\n');
+  // Measured in bytes against a 6000 B budget: append well past it rather than assuming the
+  // fixture starts close to the limit.
+  fs.appendFileSync(path.join(dir, 'APPEND_SYSTEM.md'), '\n' + 'x'.repeat(2000) + '\n');
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'APPEND_SYSTEM.md budget'), 'WARN');
+  const entry = result.report.results.find((item) => item.label === 'APPEND_SYSTEM.md budget');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, / B > 6000 B/);
+  assert.equal(result.status, 0, 'an oversized prompt is a cost problem, not a broken deployment');
+});
+
+test('an oversized AGENTS.md is a WARN of its own', (t) => {
+  // The two prompts have separate budgets and separate lines: a shared check used to report only
+  // the APPEND_SYSTEM.md number even when AGENTS.md was the file that grew.
+  const dir = fixture(t);
+  fs.appendFileSync(path.join(dir, 'AGENTS.md'), '\n- ' + 'y'.repeat(2000) + '\n');
+  const result = run(['--json', '--agent-dir', dir]);
+  const entry = result.report.results.find((item) => item.label === 'AGENTS.md budget');
+  assert.equal(entry.status, 'WARN');
+  assert.match(entry.detail, / B > 2500 B/);
+  assert.equal(statusOf(result.report, 'APPEND_SYSTEM.md budget'), 'PASS',
+    'the other prompt must keep its own verdict');
 });
 
 test('bad usage exits 2 and the script never calls pi list', () => {
@@ -559,6 +664,8 @@ test('a vendor dependency that is declared but not installed fails', (t) => {
 
 test('an empty RESIDENT.md warns and the disabled switch passes', (t) => {
   const dir = fixture(t);
+  // The shipped RESIDENT.md carries real preferences, so the fixture has to empty it first.
+  fs.writeFileSync(path.join(dir, 'memory/RESIDENT.md'), '');
   assert.equal(fs.statSync(path.join(dir, 'memory/RESIDENT.md')).size, 0);
   const empty = run(['--json', '--agent-dir', dir]);
   const entry = empty.report.results.find((item) => item.label === 'resident memory canary');
@@ -595,11 +702,11 @@ test('an invalid resident memory budget fails instead of silently falling back',
 
 test('a role whose name: does not match its file name fails', (t) => {
   const dir = fixture(t);
-  edit(path.join(dir, 'agents/reviewer.md'), 'name: reviewer', 'name: verifier');
+  edit(path.join(dir, 'agents/review.md'), 'name: review', 'name: verifier');
   const result = run(['--json', '--agent-dir', dir]);
   assert.equal(statusOf(result.report, 'role files'), 'FAIL');
   assert.match(result.report.results.find((item) => item.label === 'role files').detail,
-    /name: verifier does not match the file name reviewer/);
+    /name: verifier does not match the file name review/);
 });
 
 test('a settings.extensions path that no longer exists fails', (t) => {
@@ -646,7 +753,7 @@ test('a resident memory budget below the frame injects nothing, and the doctor f
 // FAIL when the installed package throws or skips the role, PASS only where the code proves
 // the value is harmless.
 
-const APPROVAL_ENTRY = '+~/.pi/agent/extensions/pi-approval/index.ts';
+const EXTENSION_ENTRY = '+~/.pi/agent/extensions/rtk.ts';
 
 /** Rewrite settings.extensions through JSON so a fixture path is never hard-coded. */
 function rewriteExtensions(dir, mapEntry) {
@@ -668,27 +775,27 @@ test('F4: a trailing comma in web-search.json fails instead of being accepted as
   assert.equal(result.status, 1);
 });
 
-test('F4: a trailing comma in the approval config fails', (t) => {
+test('F4: a trailing comma in the permission config fails', (t) => {
   const dir = fixture(t);
-  const file = path.join(dir, 'extensions/pi-approval/config.json');
-  edit(file, '"headless": true\n  }', '"headless": true,\n  }');
+  const file = path.join(dir, 'extensions/pi-permission-system/config.json');
+  edit(file, '"workdirArgument": "workdir"\n    }', '"workdirArgument": "workdir",\n    }');
   const result = run(['--json', '--agent-dir', dir]);
-  assert.equal(statusOf(result.report, 'approval config'), 'FAIL');
-  assert.match(result.report.results.find((item) => item.label === 'approval config').detail, /not strict JSON/);
+  assert.equal(statusOf(result.report, 'permission system'), 'FAIL');
+  assert.match(result.report.results.find((item) => item.label === 'permission system').detail, /not strict JSON/);
   assert.equal(result.status, 1);
 });
 
 test('F4: an array root fails in both strict-JSON configs', (t) => {
   const dir = fixture(t);
   fs.writeFileSync(path.join(dir, 'web-search.json'), '[]');
-  fs.writeFileSync(path.join(dir, 'extensions/pi-approval/config.json'), '[]');
+  fs.writeFileSync(path.join(dir, 'extensions/pi-permission-system/config.json'), '[]');
   const result = run(['--json', '--agent-dir', dir]);
   const web = result.report.results.find((item) => item.label === 'web-search.json');
-  const approval = result.report.results.find((item) => item.label === 'approval config');
+  const permission = result.report.results.find((item) => item.label === 'permission system');
   assert.equal(web.status, 'FAIL');
   assert.match(web.detail, /root value must be a JSON object, got an array/);
-  assert.equal(approval.status, 'FAIL');
-  assert.match(approval.detail, /root value must be a JSON object, got an array/);
+  assert.equal(permission.status, 'FAIL');
+  assert.match(permission.detail, /root value must be a JSON object, got an array/);
   assert.equal(result.status, 1);
 });
 
@@ -858,7 +965,7 @@ test('F8: a vendor manifest with no dependencies fails', (t) => {
 // F9: settings.extensions entries must name a real extension entry point.
 test('F9: an empty settings.extensions entry fails', (t) => {
   const dir = fixture(t);
-  rewriteExtensions(dir, (entry) => (entry === APPROVAL_ENTRY ? '' : entry));
+  rewriteExtensions(dir, (entry) => (entry === EXTENSION_ENTRY ? '' : entry));
   const result = run(['--json', '--agent-dir', dir]);
   const entry = result.report.results.find((item) => item.label === 'extensions paths');
   assert.equal(entry.status, 'FAIL', 'an empty string is not a valid loaded path');
@@ -868,7 +975,7 @@ test('F9: an empty settings.extensions entry fails', (t) => {
 
 test('F9: a settings.extensions entry that resolves to the agent dir fails', (t) => {
   const dir = fixture(t);
-  rewriteExtensions(dir, (entry) => (entry === APPROVAL_ENTRY ? dir : entry));
+  rewriteExtensions(dir, (entry) => (entry === EXTENSION_ENTRY ? dir : entry));
   const result = run(['--json', '--agent-dir', dir]);
   const entry = result.report.results.find((item) => item.label === 'extensions paths');
   assert.equal(entry.status, 'FAIL');
@@ -879,7 +986,7 @@ test('F9: a settings.extensions entry that resolves to the agent dir fails', (t)
 // (src/agents/agents.js:1915: `if (!frontmatter.name || !frontmatter.description) continue;`).
 test('F10: a role file without description fails', (t) => {
   const dir = fixture(t);
-  const file = path.join(dir, 'agents/reviewer.md');
+  const file = path.join(dir, 'agents/review.md');
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, ''));
   const result = run(['--json', '--agent-dir', dir]);
   const entry = result.report.results.find((item) => item.label === 'role files');
@@ -1145,7 +1252,7 @@ test('C6: without the semver package an uncomparable range fails closed', (t) =>
 
 test('C7: the role verdict follows the loader for every description shape', (t) => {
   const dir = fixture(t);
-  const file = path.join(dir, 'agents/reviewer.md');
+  const file = path.join(dir, 'agents/review.md');
   const original = fs.readFileSync(file, 'utf8');
   const lines = original.split('\n');
   const descLine = lines.findIndex((line) => line.startsWith('description:'));
@@ -1479,7 +1586,7 @@ test('C7: the loader name decides, so a second empty name: fails', (t) => {
   // valid role: the loader read name="" and skipped the role, the doctor read the first
   // `name:` with its own regex and printed PASS.
   const dir = fixture(t);
-  const file = path.join(dir, 'agents/reviewer.md');
+  const file = path.join(dir, 'agents/review.md');
   const original = fs.readFileSync(file, 'utf8');
   const lines = original.split('\n');
   const at = lines.findIndex((line) => line.startsWith('name:'));
@@ -1501,7 +1608,7 @@ test('C7: the loader name decides, so a second empty name: fails', (t) => {
   // A duplicate that renames the role is read the same way: the last one has to be the file name.
   const renamed = withSecondName('name: someone-else');
   assert.equal(renamed.entry.status, 'FAIL');
-  assert.match(renamed.entry.detail, /does not match the file name reviewer/);
+  assert.match(renamed.entry.detail, /does not match the file name review/);
 
   // Control: the role as shipped still passes.
   fs.writeFileSync(file, original);

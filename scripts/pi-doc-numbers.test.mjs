@@ -188,16 +188,22 @@ test('a TAP summary without # fail is incomplete, not a clean run', () => {
   assert.match(verdict.doctorFailures[0], /default \(exit 1 with 0 FAIL/);
 });
 
-test('the usable window and 60% numbers match the experiment doc', () => {
-  // docs/mc-experiment-design.md quotes these: 786432 / 471859 and 868928 / 521357. They come
-  // from models.json plus the installed window-geometry.ts, not from a round "1M window".
+test('the usable window and trigger numbers match the experiment doc', () => {
+  // docs/mc-experiment-design.md quotes the usable windows: 786432 and 868928. They come from
+  // models.json plus the installed window-geometry.ts, not from a round "1M window".
+  //
+  // 2026-12-02 slimming: the deployment adopted the experiment's absolute threshold, so the
+  // trigger is `execute_threshold_tokens.default` clamped to 90% of the window - 400000 for both
+  // models here, not the 60% control-group pair (471859 / 521357), which the doc keeps as history.
   const data = jsonOf(run(['--no-tests', '--json']));
   assert.equal(data.reserveCap.value, 0.25, 'OUTPUT_RESERVE_CAP_RATIO must be read from the bundle');
+  assert.equal(data.clamp.ratio.kind, 'tokens', 'the shipped config uses the absolute token threshold');
+  assert.equal(data.clamp.ratio.value, 400000);
   const byModel = Object.fromEntries(data.windows.map((row) => [row.provider + '/' + row.model, row]));
   assert.equal(byModel['magpie/auto/deepseek-v4-pro'].usable, 786432);
-  assert.equal(byModel['magpie/auto/deepseek-v4-pro'].ratioTokens, 471859);
+  assert.equal(byModel['magpie/auto/deepseek-v4-pro'].ratioTokens, 400000);
   assert.equal(byModel['deepseek/deepseek-v4-pro'].usable, 868928);
-  assert.equal(byModel['deepseek/deepseek-v4-pro'].ratioTokens, 521357);
+  assert.equal(byModel['deepseek/deepseek-v4-pro'].ratioTokens, 400000);
 });
 
 test('static counts agree with the executed counts of real test files', () => {

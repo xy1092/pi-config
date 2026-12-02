@@ -83,11 +83,20 @@ async function runProbe(requestedDir) {
     write('extensions/subagent/config.json', { scheduledRuns: { enabled: false }, missions: { enabled: false } });
     const extensions = ['extensions/codemode-on-demand.ts', 'extensions/resident-memory.ts',
       'extensions/magpie-model-candidates/index.ts'];
-    for (const name of ['pi-ask-user', 'pi-subagents', 'pi-web-access', 'pi-knowledge']) {
+    // `pi-ask-user` was replaced by `pi-native-questions` when the question tool became
+    // `ask_user_question`; naming the old package made every run die with ENOENT while looking
+    // like a probe failure. Each package declares its own entry points in package.json `pi.extensions`.
+    for (const name of ['pi-native-questions', 'pi-subagents', 'pi-web-access', 'pi-knowledge']) {
       const base = path.join(ROOT, 'npm/node_modules', name);
       const pkg = JSON.parse(fs.readFileSync(path.join(base, 'package.json'), 'utf8'));
       for (const entry of pkg.pi.extensions) extensions.push(path.join(base, entry));
     }
+    // The local extension that registers exec_command / pty_session / write_stdin. It lives under
+    // $HOME/.pi/vendor and is installed through settings.packages, so the probe has to name it
+    // explicitly: a request that never loads it cannot prove the shell tool surface is intact.
+    const codexExec = path.join(os.homedir(), '.pi', 'vendor', 'pi-codex-exec');
+    const codexPkg = JSON.parse(fs.readFileSync(path.join(codexExec, 'package.json'), 'utf8'));
+    for (const entry of codexPkg.pi.extensions) extensions.push(path.join(codexExec, entry));
     const env = { PATH: process.env.PATH, LANG: 'C.UTF-8', HOME: path.join(dir, 'home'),
       XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_CACHE_HOME: path.join(dir, 'cache'),
       PI_CODING_AGENT_DIR: dir, PI_MAGIC_CONTEXT_OFF: '1', PI_KNOWLEDGE_DIR: path.join(dir, 'knowledge'),

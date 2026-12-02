@@ -522,7 +522,11 @@ test('mc rollback reads committed HEAD when experiment config is staged in the i
   git(['init', '-q']);
   fs.writeFileSync(path.join(repo, rel), 'committed baseline\n');
   git(['add', rel]);
-  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'baseline']);
+  // `commit.gpgsign=false`: the operator's global config signs with an ssh key that a read-only
+  // `bwrap` sandbox masks, and signing is irrelevant to what this fixture proves. Without it the
+  // setup commit fails here with exit 128 and the case reports a false failure.
+  git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'baseline']);
   fs.writeFileSync(path.join(repo, rel), 'staged experiment\n'); git(['add', rel]);
   fs.writeFileSync(path.join(home, '.config/cortexkit/magic-context.jsonc'), 'live experiment\n');
   const fence = bashFences(path.join(DOCS, 'mc-experiment-design.md'))

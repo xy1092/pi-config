@@ -88,22 +88,23 @@ test('the shipped compact-tools.json loads without a single warning', async (t) 
   assert.equal(resolved.auto_compact.bash, true);
   assert.equal(resolved.auto_compact.read, true);
 
-  // Custom tools get a bounded preview rather than a fully hidden row...
+  // Custom tools get a bounded preview rather than a fully hidden row. auto_compact is true as of
+  // the 2026-12-02 switch: extension tools now produce the same compact rows as the built-ins.
   assert.equal(resolved.custom_tools.enabled, true);
-  assert.equal(resolved.custom_tools.auto_compact, false);
+  assert.equal(resolved.custom_tools.auto_compact, true);
 
   // ...except the interactive and delegation tools, which keep Pi's own renderer.
   const excluded = resolved.custom_tools.exclude;
-  // Names come from the installed packages, not from akis-pi: pi-ask-user registers
-  // ask_user; pi-subagents registers subagent and bg_wait; the intercom channel
+  // Names come from the installed packages, not from akis-pi: pi-native-questions registers
+  // ask_user_question; pi-subagents registers subagent and bg_wait; the intercom channel
   // registers contact_supervisor and subagent_supervisor. `subagents_enable` is the
-  // delegation loader pi-subagents 0.83.0 registers itself
-  // (npm/node_modules/pi-subagents/src/extension/tool-activation.js:6 LOADER_NAME,
-  // registered at :117) - the collapse list matches on the exact tool name
+  // delegation loader pi-subagents registers itself
+  // (npm/node_modules/pi-subagents/src/extension/tool-activation.js:7 LOADER_NAME,
+  // registered at :142) - the collapse list matches on the exact tool name
   // (pi-compact-tools extensions/compact-tools.ts:552
   // `customTools.exclude.includes(row.toolName)`), so a missing entry is not a prefix match.
   assert.deepEqual(excluded,
-    ['ask_user', 'subagent', 'subagents_enable', 'bg_wait', 'contact_supervisor', 'subagent_supervisor']);
+    ['ask_user_question', 'subagent', 'subagents_enable', 'bg_wait', 'contact_supervisor', 'subagent_supervisor']);
 
   // Negative case: the loader name must be in the list, and the list must be what the config
   // parser produced (not a copy that happens to be sorted differently).
