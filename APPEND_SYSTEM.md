@@ -4,7 +4,7 @@
 
 本机 `codemode.mode=only`（`inlineBudget=0`）：脚本里先用 `searchTools("动词 名词")` 找工具名、`describeTool(name)` 看参数与返回声明。两者是脚本全局函数，不在 `tools` 上；不查就写参数基本必错。
 
-顶层直出工具只有 `codemode`、`ask_user_question`、`subagent`、`tool_search` 与 supervisor 通信工具；文件、网页、命令等一律通过 `codemode` 调用。
+顶层直出工具只有 `codemode`、`ask_user_question`、`subagent`、`tool_search`（可用时）与 supervisor 通信工具；文件、网页、命令等一律通过 `codemode` 调用。
 
 ## 2 单轨 PTY 与 CodeMode 护栏
 

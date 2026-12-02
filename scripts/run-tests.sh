@@ -79,7 +79,8 @@ log=$(mktemp "$HOME/tmp/pi-tests.XXXXXX")
 trap 'rm -f "$log"' EXIT
 node --test "$@" "${files[@]}" | tee "$log"
 # Both supported reporters print the executed case count. No summary (or zero) fails closed.
-if ! grep -Eq '^(#|ℹ) tests [1-9][0-9]*$' "$log"; then
+# A TTY turns on ANSI colour, which would defeat the anchored match below.
+if ! sed -e 's/\x1b\[[0-9;]*m//g' "$log" | grep -Eq '^(#|ℹ) tests [1-9][0-9]*$'; then
   echo 'run-tests: no nonzero test summary; refusing a zero-case green run.' >&2
   exit 1
 fi

@@ -59,7 +59,7 @@ bash scripts/run-tests.sh       # 判据：每个测试文件全绿、退出码 
 | `extensions/pi-safety/undo.test.mjs` | 3 | `/undo` 满额裁剪顺序：恢复最旧快照、恢复后再撤回、目标缺失不写保护快照 |
 | `scripts/docs-commands.test.mjs` | 9 | 文档围栏可粘贴性、验收入口的过滤拒绝、测试清单对账 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本自身（TAP 汇总、Node 发现规则、配置解析） |
-| `vendor/pi-codex-exec/bwrap.test.mjs` | 26 | 本地 `pi-codex-exec` 的 `bwrap` 沙箱后端：参数拼装、只读挂载、网络与 offline 开关、提权负例 |
+| `vendor/pi-codex-exec/bwrap.test.mjs` | 28 | 本地 `pi-codex-exec` 的 `bwrap` 沙箱后端：参数拼装、只读挂载、网络与 offline 开关、凭据备份遮蔽、提权负例 |
 
 单独重跑某一个文件只需要点名它，例如 `node --test scripts/pi-doctor.test.mjs`。
 
@@ -86,10 +86,10 @@ ask-user/subagents/web-access/knowledge，排除 MC、审批、安全快照与�
 预期 `ok:true`、Pi exit 0、至少一个请求、codemode 存在、每个请求 residentMarker=true。
 不要求固定工具名单；升级后将统计与本机上一份记录对比，确认变化来源。
 
-本机本轮运行：Pi 1.5.2；requestBytes=14220，toolBytes=10396；
-工具名为 codemode、ask_user、subagent、contact_supervisor、subagent_supervisor；
-residentMarker=true；Pi exit=0，stderrBytes=0；未请求任何工具调用。
-各工具 schema bytes 依次为 1841 / 4241 / 3400 / 454 / 454。
+本机本轮运行：Pi 1.7.0；requestBytes=11672，toolBytes=8096；
+工具名为 codemode、ask_user_question、subagent、contact_supervisor、subagent_supervisor；
+residentMarker=true；Pi exit=0，stderrBytes=95；未请求任何工具调用。
+各工具 schema bytes 依次为 1858 / 1790 / 3534 / 454 / 454。
 这些是当前隔离实测，后续版本不应把这些数字当断言。
 
 共享运行模块的合成边界记录：hard=1 时第 1 次 read 放行，第 2 次 read 被阻断，
@@ -216,8 +216,8 @@ cd "$HOME/.pi/agent"
 node scripts/pi-doctor.mjs | grep -E 'magic context|vendor packages'
 ```
 
-判据：`magic context thresholds` 为 PASS（5 个钉住值：`memory.injection_budget_tokens` 16000、
-`execute_threshold_percentage` 60、`protected_tokens` 96000、`history_budget_percentage` 0.25、
+判据：`magic context thresholds` 为 PASS（5 个钉住值：`memory.injection_budget_tokens` 3000、
+`execute_threshold_tokens.default` 400000、`dreamer.disable` true、`history_budget_percentage` 0.25、
 `historian_timeout_ms` 600000）；`vendor packages` 同时给出已装版本与「declared range and lock file agree」；
 再开一个小会话走一次压缩，确认摘要正常。
 
@@ -279,10 +279,11 @@ git status --porcelain
 node scripts/pi-doctor.mjs
 ```
 
-判据：doctor 的 `judge config vs AGENTS.md`（AGENTS.md 描述的 judge 必须等于
-`extensions/pi-approval/config.json`）、`APPEND_SYSTEM.md budget`（≤800 字符）、`subagent roles`
-（每个角色在 `settings.subagents.agentOverrides` 或角色文件里有模型，且能在 `models.json` 解析）、
-`approval mode`（打印实际 mode，并与 AGENTS.md 的 `permission.mode` 一致）、`subagent config`、
+判据：doctor 的 `permission system`（`@gotgenes/pi-permission-system` 已装且配置含
+`shellTools.exec_command`）、`sandbox backend`（`~/.pi/vendor/pi-codex-exec` 存在、`zigpty` 可加载、
+`bwrap`/`rtk` 可执行）、`pdf parser`（`pi-pdf-parse` 服务或 `/health` 200）、
+`APPEND_SYSTEM.md budget`（≤6000 字节）、`subagent roles`（5 个角色均由
+`settings.subagents.agentOverrides` 提供模型且能在 `models.json` 解析）、`subagent config`、
 `placeholders resolved` 全部 PASS；
 `git status --porcelain` 只剩你预期的那几个文件。
 
