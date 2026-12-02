@@ -1,1 +1,0 @@
-/nix/store/va57ia3yr7yndnyzqhyacmrg6q1mn9xc-home-manager-files/.pi/agent/extensions/herdr-desktop-observer.ts

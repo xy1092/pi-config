@@ -37,3 +37,8 @@ auth.json.bak-*
 
 # Agent 自优化数据（含 prompt 原文与私人历史，禁止提交）
 insights/
+
+# HM 生成的符号链接（每次 nixos-rebuild 换 store 路径，不追踪）
+extensions/herdr-desktop-observer.ts
+# pi-web-access 运行态版本戳
+pi-web-access/

@@ -128,10 +128,10 @@
         {
           "contextWindow": 1048576,
           "cost": {
-            "cacheRead": 0.1,
+            "cacheRead": 0.2,
             "cacheWrite": 0,
-            "input": 2,
-            "output": 10
+            "input": 4,
+            "output": 20
           },
           "id": "group/gemini",
           "input": [
@@ -573,10 +573,10 @@
           },
           "contextWindow": 1048576,
           "cost": {
-            "cacheRead": 0.1,
+            "cacheRead": 0.2,
             "cacheWrite": 0,
-            "input": 2,
-            "output": 10
+            "input": 4,
+            "output": 20
           },
           "id": "huanling-claude/gemini-4-carbon",
           "input": [
@@ -602,12 +602,11 @@
           "compat": {
             "forceAdaptiveThinking": true
           },
-          "contextWindow": 1048576,
           "cost": {
-            "cacheRead": 0.1,
+            "cacheRead": 0.2,
             "cacheWrite": 0,
-            "input": 2,
-            "output": 10
+            "input": 4,
+            "output": 20
           },
           "id": "huanling-claude/gemini-4-carbon-high",
           "input": [
@@ -845,6 +844,52 @@
           }
         },
         {
+          "contextWindow": 1000000,
+          "cost": {
+            "cacheRead": 0.1,
+            "cacheWrite": 0,
+            "input": 1,
+            "output": 2.7
+          },
+          "id": "workbuddy/step-5",
+          "input": [
+            "text",
+            "image"
+          ],
+          "maxTokens": 64000,
+          "name": "Step-5 · WorkBuddy",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "high": "high",
+            "low": "low",
+            "max": "max",
+            "medium": "medium",
+            "minimal": null,
+            "off": null,
+            "xhigh": "xhigh"
+          }
+        },
+        {
+          "contextWindow": 256000,
+          "id": "workbuddy/auto",
+          "input": [
+            "text",
+            "image"
+          ],
+          "maxTokens": 32000,
+          "name": "Auto · WorkBuddy",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "high": "high",
+            "low": "low",
+            "max": "max",
+            "medium": null,
+            "minimal": null,
+            "off": null,
+            "xhigh": null
+          }
+        },
+        {
           "contextWindow": 960000,
           "id": "workbuddy/hy4std",
           "input": [
@@ -911,26 +956,6 @@
           }
         },
         {
-          "contextWindow": 256000,
-          "id": "workbuddy/auto",
-          "input": [
-            "text",
-            "image"
-          ],
-          "maxTokens": 32000,
-          "name": "Auto · WorkBuddy",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "high": "high",
-            "low": "low",
-            "max": "max",
-            "medium": null,
-            "minimal": null,
-            "off": null,
-            "xhigh": null
-          }
-        },
-        {
           "contextWindow": 1000000,
           "cost": {
             "cacheRead": 0.003,
@@ -959,24 +984,24 @@
         {
           "contextWindow": 1000000,
           "cost": {
-            "cacheRead": 0.1,
+            "cacheRead": 0.29879,
             "cacheWrite": 0,
-            "input": 1,
-            "output": 2.7
+            "input": 1.19516,
+            "output": 4.18306
           },
-          "id": "workbuddy/step-5-preview",
+          "id": "workbuddy/glm-5.4",
           "input": [
             "text",
             "image"
           ],
-          "maxTokens": 64000,
-          "name": "Step-5-Preview · WorkBuddy",
+          "maxTokens": 32768,
+          "name": "GLM-5.4 · WorkBuddy",
           "reasoning": true,
           "thinkingLevelMap": {
             "high": "high",
             "low": "low",
-            "max": null,
-            "medium": "medium",
+            "max": "max",
+            "medium": null,
             "minimal": null,
             "off": null,
             "xhigh": null
@@ -1269,12 +1294,12 @@
             "text",
             "image"
           ],
-          "maxTokens": 131072,
+          "maxTokens": 65536,
           "name": "Qwen3.8-Max · QwenWork",
           "reasoning": true
         },
         {
-          "contextWindow": 116000,
+          "contextWindow": 1000000,
           "cost": {
             "cacheRead": 0.003,
             "cacheWrite": 0,
