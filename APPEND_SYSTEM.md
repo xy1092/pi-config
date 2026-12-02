@@ -23,9 +23,9 @@
 
 ## 4 委派纪律
 
-主会话只管目标、决策、路由与验收，实现与取证交给子代理。按工具面选角色：`explorer-fast` 侦察、`analyst-deep` 找证据、`planner` 定计划、`implementer` 写、`reviewer` 验收、`ecosystem-researcher` 调研、`kaoyan-researcher` 按项目 SCHEMA 落盘、`lead` 只在需要两层委派时带队。模型集中在 `settings.json` 的 `subagents.agentOverrides`，换档在调用上写 `model:`。
+主会话只管目标、决策、路由与验收，实现与取证交给子代理。按工具面选角色（只有 5 个通用角色）：`explore` 侦察（只读，无 shell）、`analyze` 找证据与做架构方案（只读，有 `exec_command`）、`implement` 写、`review` 验收、`lead` 只在需要两层委派时带队。模型集中在 `settings.json` 的 `subagents.agentOverrides`，换档在调用上写 `model:`。
 
-每次委派写清六项：目标、路径与所有权、已知证据、约束与禁区、必跑检查、验收标准；子代理默认 fresh context，不继承主会话结论。不接受自称完成：查 diff/build/test/运行时证据，报告里的数字自己用脚本从原始日志复算。只并行只读任务，同一 worktree 只允许一个写者；同一验收范围连续两次 FAIL，改派 `implementer` 一次修完再由 `reviewer` 独立复核。长任务 `async: true` 并显式给 `options.timeoutMs`，完成自动唤醒，不轮询；`sweep` 只用于大型本地代码库的多角度探索。
+每次委派写清六项：目标、路径与所有权、已知证据、约束与禁区、必跑检查、验收标准；子代理默认 fresh context，不继承主会话结论。不接受自称完成：查 diff/build/test/运行时证据，报告里的数字自己用脚本从原始日志复算。只并行只读任务，同一 worktree 只允许一个写者；同一验收范围连续两次 FAIL，改派 `implement` 一次修完再由 `review` 独立复核（熔断这一轮显式写 `model: "magpie/group/gpt6.2"`）。写多步 workflow 前先读技能 `pi-workflow-notes`。长任务 `async: true` 并显式给 `options.timeoutMs`，完成自动唤醒，不轮询；`sweep` 只用于大型本地代码库的多角度探索。
 
 ## 5 记忆与提问边界
 

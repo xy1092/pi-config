@@ -4,7 +4,7 @@
     "provider": "auto",
     "endpointUrl": "http://127.0.0.1:8791/parse"
   },
-  "allowBrowserCookies": true,
+  "allowBrowserCookies": false,
   "githubClone": {
     "enabled": true,
     "maxRepoSizeMB": 350,
