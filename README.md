@@ -20,8 +20,10 @@ This repository is the live `~/.pi/agent` configuration tree built for daily eng
 4. **Role-Scoped Subagents**: Five general-purpose roles (`explore`, `analyze`, `implement`, `review`, `lead`) with centralized model overrides in `settings.json` and compact parent-visible receipts.
 5. **Verifiable Operations**: Read-only `pi-doctor.mjs`, 9 automated Node test suites (`scripts/run-tests.sh`), live runtime probing, local SQLite/Restic backups, and a zero-token self-optimization review loop.
 
-> [!NOTE]
-> **Privacy & Secrets**: No credentials, API keys, `auth.json`, session histories, SQLite stores, or audit logs are stored in this repository (guarded by [`.gitignore`](.gitignore) and checked by [`scripts/pi-doctor.mjs`](scripts/pi-doctor.mjs)). Some scripts and paths contain host-specific NixOS defaults (such as `/home/xy` and local gateway ports) that should be adapted before reuse.
+> [!WARNING]
+> **Platform Scope (NixOS Only)**: Core system-level features in this repository — especially the Linux `bubblewrap` (`bwrap`) sandbox, `pi-codex-exec` NixOS patches (`/nix/store`, `/etc/nixos`, Nix daemon socket, and default shell handling), `systemd` `agent-lab.slice` resource limits, and systemd user timers — are implemented and verified **exclusively on NixOS**. They have **not been tested on other Linux distributions, macOS, or Windows**; behavior, compatibility, and sandbox isolation guarantees outside NixOS cannot be assumed without your own adaptation and verification.
+
+**Privacy & Secrets**: No credentials, API keys, `auth.json`, session histories, SQLite stores, or audit logs are stored in this repository (guarded by [`.gitignore`](.gitignore) and checked by [`scripts/pi-doctor.mjs`](scripts/pi-doctor.mjs)). Some scripts and paths contain host-specific NixOS defaults (such as `/home/xy` and local gateway ports) that should be adapted before reuse.
 
 ### Architecture at a Glance
 
@@ -92,7 +94,7 @@ Models are configured centrally in [`settings.json`](settings.json) under `subag
 ### Security & Sandbox Model
 
 1. **Pre-execution AST Gate (`@gotgenes/pi-permission-system`)**: Configured in [`extensions/pi-permission-system/config.json`](extensions/pi-permission-system/config.json). Guards sensitive writes (`~/.pi/agent`, `/etc/nixos`, `~/.config/magpie`, `~/.config/systemd/user`) and destructive commands (`rm -r*`, force-push, `git reset --hard`, `sudo`, `nixos-rebuild switch`, publish commands).
-2. **OS Sandbox (`bubblewrap`)**: Enforced inside `pi-codex-exec` via [`vendor/pi-codex-exec/bwrap-core.ts`](vendor/pi-codex-exec/bwrap-core.ts) and patch [`0004-linux-bwrap-sandbox.patch`](vendor/pi-codex-exec/0004-linux-bwrap-sandbox.patch). Masks credential files/backups, hides `/mnt`, mounts `~/.pi/agent` and `/etc/nixos` read-only, allows `nix build` / `nixos-rebuild build` via daemon socket, and refuses silent fallback if `bwrap` is missing.
+2. **OS Sandbox (`bubblewrap`, NixOS-tested only)**: Enforced inside `pi-codex-exec` via [`vendor/pi-codex-exec/bwrap-core.ts`](vendor/pi-codex-exec/bwrap-core.ts) and patch [`0004-linux-bwrap-sandbox.patch`](vendor/pi-codex-exec/0004-linux-bwrap-sandbox.patch). Masks credential files/backups, hides `/mnt`, mounts `~/.pi/agent` and `/etc/nixos` read-only, allows `nix build` / `nixos-rebuild build` via daemon socket, and refuses silent fallback if `bwrap` is missing. *(Mount layout and behavior are verified only on NixOS; untested on other Linux distributions and not applicable to macOS/Windows.)*
 3. **Interactive Escape Hatch**: Run `/full` (or `/full on`) inside an idle interactive TUI session to enable auto-approve and disable `bwrap` for that session; run `/full off` to restore protections. Rejected automatically in headless/RPC mode.
 
 ### Quick Start & Adaptation
@@ -144,8 +146,10 @@ bash "$HOME/.pi/agent/scripts/run-tests.sh"
 4. **5 角色纯功能子代理**：`explore` / `analyze` / `implement` / `review` / `lead` 分工明确，模型集中配置在 `settings.json`，配合精简结构化回执避免父上下文膨胀。
 5. **可验证运维体系**：内置只读体检脚本 `pi-doctor.mjs`、9 组自动化单测（`scripts/run-tests.sh`）、运行时探针、SQLite/Restic 备份与零 token 自优化复盘闭环。
 
-> [!NOTE]
-> **隐私与凭据边界**：仓库不包含任何 API Key、Token、`auth.json`、会话记录、记忆数据库或决策日志（由 [`.gitignore`](.gitignore) 与 [`scripts/pi-doctor.mjs`](scripts/pi-doctor.mjs) 双重把关）。部分脚本包含本机 NixOS 路径（如 `/home/xy`、本地 Magpie 网关地址等），复用前请按自身环境调整。
+> [!WARNING]
+> **平台适用范围（仅在 NixOS 验证）**：本仓库中的核心系统级能力——尤其是 Linux `bubblewrap`（`bwrap`）沙箱、`pi-codex-exec` 的 NixOS 适配补丁（`/nix/store`、`/etc/nixos`、Nix daemon socket 与默认 shell 处理）、`systemd` `agent-lab.slice` 资源限额以及用户级 systemd 定时服务——均**基于 NixOS 实现并仅在 NixOS 上完成测试**。尚未在其他 Linux 发行版、macOS 或 Windows 上验证，切换平台后的可用性与沙箱隔离边界均无法保证，需自行适配并实测。
+
+**隐私与凭据边界**：仓库不包含任何 API Key、Token、`auth.json`、会话记录、记忆数据库或决策日志（由 [`.gitignore`](.gitignore) 与 [`scripts/pi-doctor.mjs`](scripts/pi-doctor.mjs) 双重把关）。部分脚本包含本机 NixOS 路径（如 `/home/xy`、本地 Magpie 网关地址等），复用前请按自身环境调整。
 
 ### 整体架构
 
@@ -216,7 +220,7 @@ bash "$HOME/.pi/agent/scripts/run-tests.sh"
 ### 权限门禁与沙箱机制
 
 1. **调用前 AST 规则门禁（`@gotgenes/pi-permission-system`）**：规则位于 [`extensions/pi-permission-system/config.json`](extensions/pi-permission-system/config.json)，对敏感路径写入（`~/.pi/agent`、`/etc/nixos`、`~/.config/magpie`、`~/.config/systemd/user`）和高危命令（递归 `rm`、`git push --force`、`git reset --hard`、`sudo`、`nixos-rebuild switch`、发包命令等）默认拦截询问。
-2. **执行期 Linux 沙箱（`bubblewrap`）**：通过 [`vendor/pi-codex-exec/bwrap-core.ts`](vendor/pi-codex-exec/bwrap-core.ts) 与补丁 [`0004-linux-bwrap-sandbox.patch`](vendor/pi-codex-exec/0004-linux-bwrap-sandbox.patch) 实现：遮蔽凭据及备份目录、隐藏 `/mnt`、`~/.pi/agent` 与 `/etc/nixos` 只读挂载，支持 `nix build`/`nixos-rebuild build` 但无法 `switch`，缺失 `bwrap` 时拒绝静默降级。
+2. **执行期 Linux 沙箱（`bubblewrap`，仅在 NixOS 实测）**：通过 [`vendor/pi-codex-exec/bwrap-core.ts`](vendor/pi-codex-exec/bwrap-core.ts) 与补丁 [`0004-linux-bwrap-sandbox.patch`](vendor/pi-codex-exec/0004-linux-bwrap-sandbox.patch) 实现：遮蔽凭据及备份目录、隐藏 `/mnt`、`~/.pi/agent` 与 `/etc/nixos` 只读挂载，支持 `nix build`/`nixos-rebuild build` 但无法 `switch`，缺失 `bwrap` 时拒绝静默降级。*（挂载布局与隔离行为仅在 NixOS 环境下验证，其他 Linux 发行版未测试且不适用于 macOS/Windows。）*
 3. **单会话一键全放行**：在交互式 TUI 空闲状态下输入 `/full`（或 `/full on`）可仅在本次会话内同时打开 `auto-approve` 并关闭 `bwrap`；输入 `/full off` 立即恢复保护，无头/RPC 模式下自动拒绝关闭沙箱。
 
 ### 快速上手与适配
