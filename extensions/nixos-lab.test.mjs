@@ -10,6 +10,7 @@ const core = await import(pathToFileURL(path.join(EXT, 'nixos-lab', 'core.ts')).
 
 test('parseLabArgs defaults empty input to status and accepts valid subcommands', () => {
   assert.deepEqual(core.parseLabArgs(''), { action: 'status', rest: [] });
+  assert.deepEqual(core.parseLabArgs('  UP  '), { action: 'up', rest: [] });
   assert.deepEqual(core.parseLabArgs('  ON  '), { action: 'on', rest: [] });
   assert.deepEqual(core.parseLabArgs('worktree create'), { action: 'worktree', rest: ['create'] });
   const bad = core.parseLabArgs('unknown');
@@ -55,13 +56,14 @@ test('formatLabStatus renders lightweight and container active summaries accurat
   const active = core.formatLabStatus(true, {
     container: 'pi-lab',
     state: 'running',
-    sshReady: true,
-    ip: '10.233.1.2',
+    ctlReady: true,
+    transport: 'nixos-container',
     flakeDir: '/home/xy/tmp/nixos-lab-wt',
     memoryBytes: 64 * 1024 * 1024,
     failedUnits: 0,
   });
   assert.match(active, /full \(pi-lab container\)/);
+  assert.match(active, /nixos-container/);
   assert.match(active, /64 MiB/);
   assert.match(active, /失败单元: 0/);
 });

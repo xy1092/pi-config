@@ -1,4 +1,4 @@
-// nixos-lab 扩展纯逻辑：命令解析、状态格式、受控脚本调用与互斥标识。
+// nixos-lab 扩展纯逻辑：命令解析、状态格式、受控脚本调用与互斥标识（无 SSH 直连版）。
 // 放在 extensions/nixos-lab/core.ts（无 index.ts 的子目录），避免被 Pi 当作顶层扩展加载。
 
 import { execFile } from "node:child_process";
@@ -11,8 +11,10 @@ export const LAB_SCRIPT_PATH = "/etc/nixos/scripts/nixos-lab.sh";
 export const LAB_ACTIVE_ENV = "PI_NIXOS_LAB_ACTIVE";
 
 export const LAB_SUBCOMMANDS = [
+  "up",
   "on",
   "off",
+  "down",
   "status",
   "switch",
   "worktree",
@@ -24,8 +26,8 @@ export type LabSubcommand = (typeof LAB_SUBCOMMANDS)[number];
 export interface LabStatus {
   container: string;
   state: string;
-  sshReady: boolean;
-  ip: string;
+  ctlReady: boolean;
+  transport: string;
   flakeDir: string;
   memoryBytes: number | null;
   failedUnits: number | null;
@@ -82,7 +84,7 @@ export function canEnableLabInContext(ctx: { hasUI?: boolean; mode?: string }): 
   if (!ctx.hasUI || ctx.mode !== "tui") {
     return {
       ok: false,
-      reason: "拒绝：/lab on 仅限交互式 TUI 会话（无头/RPC 模式禁止接入或拉起容器）。",
+      reason: "拒绝：/lab up|on|down 仅限交互式 TUI 会话（无头/RPC 模式禁止操作容器）。",
     };
   }
   return { ok: true };
@@ -100,7 +102,7 @@ export function formatLabStatus(sessionActive: boolean, status: LabStatus | null
   const memMb = status.memoryBytes !== null ? `${Math.round(status.memoryBytes / (1024 * 1024))} MiB` : "n/a";
   const lines = [
     `当前模式: ${modeLabel}`,
-    `容器状态: ${status.container} = ${status.state} (sshReady=${status.sshReady}, ip=${status.ip})`,
+    `容器状态: ${status.container} = ${status.state} (ctlReady=${status.ctlReady}, transport=${status.transport})`,
     `Flake 目录: ${status.flakeDir}`,
     `内存占用: ${memMb}`,
   ];
@@ -135,5 +137,5 @@ export async function queryLabStatus(
 
 export const LAB_SYSTEM_NOTICE =
   "\n\n[nixos-lab 容器模式已启用] 当前文件工具（read/edit/write）仍操作宿主机 worktree（如 ~/tmp/nixos-lab-wt），" +
-  "验证系统状态或运行容器内命令请调用 `lab_exec`（运行于隔离容器 pi-lab 内）；热切换配置可执行 " +
-  "`/lab switch` 或让用户跑 `just lab-switch`。切回轻量沙箱用 `/lab off`。";
+  "验证系统状态或运行容器内命令请调用 `lab_exec`（通过 nixos-container 原生直连 pi-lab，无 SSH）；热切换配置可执行 " +
+  "`/lab switch`。切回轻量沙箱用 `/lab off`，停止容器用 `/lab down`。";

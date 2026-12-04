@@ -14,10 +14,12 @@ import {
 } from "./nixos-lab/core.ts";
 
 const COMPLETIONS = [
-  { value: "on", label: "on", description: "接入已启动的 pi-lab 容器（需先在终端 just lab-up）" },
+  { value: "up", label: "up", description: "在 Pi 内一键启动 pi-lab 容器并接入" },
+  { value: "on", label: "on", description: "接入已启动的 pi-lab 容器" },
   { value: "off", label: "off", description: "切回默认轻量 bwrap 沙箱" },
+  { value: "down", label: "down", description: "切回轻量模式并停止 pi-lab 容器" },
   { value: "status", label: "status", description: "查看当前沙箱模式与 pi-lab 容器状态" },
-  { value: "switch", label: "switch", description: "宿主机 build 并热切换到容器（免宿主机 sudo）" },
+  { value: "switch", label: "switch", description: "宿主机 build 并热切换到容器" },
   { value: "worktree", label: "worktree", description: "管理隔离实验工作树 ~/tmp/nixos-lab-wt" },
   { value: "promote", label: "promote", description: "查看 worktree 相对 /etc/nixos 的 diff" },
 ] as const;
@@ -51,7 +53,7 @@ export default function nixosLabExtension(pi: ExtensionAPI) {
     name: "lab_exec",
     label: "Lab Exec",
     description:
-      "Execute a shell command inside the isolated nixos-lab container (pi-lab) via controlled SSH. Only available when /lab on is active.",
+      "Execute a shell command directly inside the isolated nixos-lab container (pi-lab) via nixos-container run (no SSH). Only available when /lab on is active.",
     parameters: Type.Object({
       cmd: Type.String({ description: "Shell command to execute inside the pi-lab container" }),
       workdir: Type.Optional(Type.String({ description: "Optional working directory inside the container" })),
@@ -62,7 +64,7 @@ export default function nixosLabExtension(pi: ExtensionAPI) {
           content: [
             {
               type: "text",
-              text: "拒绝：当前处于默认轻量沙箱（/lab off）。请先确认用户已在终端执行 `just lab-up`，并在交互式 TUI 中执行 `/lab on` 后再调用 lab_exec。",
+              text: "拒绝：当前处于默认轻量沙箱（/lab off）。请在交互式 TUI 中执行 `/lab up`（或 `/lab on`）后再调用 lab_exec。",
             },
           ],
           isError: true,
@@ -107,7 +109,43 @@ export default function nixosLabExtension(pi: ExtensionAPI) {
 
       if (parsed.action === "off") {
         setLabState(false, ctx);
-        ctx.ui.notify("已切回默认轻量 bwrap 沙箱（容器状态未变，如不再需要可在终端运行 just lab-down）", "info");
+        ctx.ui.notify("已切回默认轻量 bwrap 沙箱（容器状态未变，停止容器可执行 /lab down）", "info");
+        return;
+      }
+
+      if (parsed.action === "up") {
+        const guard = canEnableLabInContext(ctx);
+        if (!guard.ok) {
+          ctx.ui.notify(guard.reason!, "warning");
+          return;
+        }
+        if (!ctx.isIdle()) {
+          ctx.ui.notify("Agent 正在运行中，请等空闲后再执行 /lab up。", "warning");
+          return;
+        }
+        ctx.ui.notify("正在启动 pi-lab 容器并准备工作区…", "info");
+        const upArgs = parsed.rest.length > 0 ? ["up", ...parsed.rest] : ["up", "--worktree"];
+        const res = await defaultExecRunner(LAB_SCRIPT_PATH, upArgs, { timeoutMs: 300_000 });
+        if (res.exitCode !== 0) {
+          const msg = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n") || `(exit ${res.exitCode})`;
+          ctx.ui.notify(msg.slice(0, 2000), "error");
+          return;
+        }
+        setLabState(true, ctx);
+        ctx.ui.notify("pi-lab 已启动并接入；容器命令走 lab_exec，恢复轻量用 /lab off，停用用 /lab down。", "info");
+        return;
+      }
+
+      if (parsed.action === "down") {
+        const guard = canEnableLabInContext(ctx);
+        if (!guard.ok) {
+          ctx.ui.notify(guard.reason!, "warning");
+          return;
+        }
+        setLabState(false, ctx);
+        const res = await defaultExecRunner(LAB_SCRIPT_PATH, ["down"], { timeoutMs: 60_000 });
+        const msg = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n") || `(exit ${res.exitCode})`;
+        ctx.ui.notify(msg.slice(0, 2000), res.exitCode === 0 ? "info" : "error");
         return;
       }
 
@@ -118,16 +156,17 @@ export default function nixosLabExtension(pi: ExtensionAPI) {
           return;
         }
         const status = await queryLabStatus();
-        if (!status || status.state !== "running" || !status.sshReady) {
-          ctx.ui.notify(
-            "pi-lab 容器未就绪，未自动提权启动。请先在终端运行 `cd /etc/nixos && just lab-up`，然后再执行 `/lab on`。",
-            "warning",
-          );
+        if (!status || !status.ctlReady) {
+          ctx.ui.notify("宿主机尚未启用 pi-lab-ctl，请先在终端运行 `cd /etc/nixos && just switch`。", "warning");
+          return;
+        }
+        if (status.state !== "running") {
+          ctx.ui.notify("pi-lab 容器未运行，请直接执行 `/lab up` 启动并接入。", "warning");
           return;
         }
         setLabState(true, ctx);
         ctx.ui.notify(
-          `已接入隔离容器 pi-lab（${status.ip}，flake=${status.flakeDir}）；文件工具仍在宿主机 worktree，容器命令请用 lab_exec。恢复轻量模式执行 /lab off。`,
+          `已直连隔离容器 pi-lab（flake=${status.flakeDir}）；文件工具仍在宿主机 worktree，容器命令用 lab_exec。恢复轻量用 /lab off。`,
           "info",
         );
         return;
