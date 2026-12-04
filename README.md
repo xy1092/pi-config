@@ -19,10 +19,10 @@ Pi TUI (systemd agent-lab.slice: 4G/6G/256) ─▶ AGENTS.md + APPEND_SYSTEM.md 
 > **NixOS Only**: Core system features — the `bubblewrap` (`bwrap`) sandbox, `pi-codex-exec` NixOS patches (`/nix/store`, `/etc/nixos`, Nix daemon socket, default shell), `systemd` `agent-lab.slice` limits, and user timers — are implemented and tested **exclusively on NixOS**. Behavior and sandbox isolation on other Linux distributions, macOS, or Windows are untested and not guaranteed.
 
 - **Lean Tool Surface**: `codemode.mode = "only"` (`inlineBudget = 0`); low-frequency tools (`source_check`, `knowledge_*`) stay hidden until discovered via `searchTools()`.
-- **Two-Layer Shell Safety**: Single-track PTY (`pi-codex-exec`) → `rtk` compression → AST rules (`@gotgenes/pi-permission-system`) → `bwrap` OS sandbox (masks credentials, hides `/mnt`, mounts `~/.pi/agent` & `/etc/nixos` read-only). Use `/full [on|off|status]` in an idle TUI session when you intentionally want temporary full access.
+- **Two-Layer Shell Safety & Tiered Sandbox**: Single-track PTY (`pi-codex-exec`) → `rtk` compression → AST rules (`@gotgenes/pi-permission-system`) → `bwrap` OS sandbox by default (masks credentials, hides `/mnt`, mounts `~/.pi/agent` & `/etc/nixos` read-only). Use `/lab [up|on|off|down|switch]` to escalate into an isolated `nixos-container` (`pi-lab`) for system-level NixOS experiments, or `/full [on|off|status]` in an idle TUI session for temporary host full access.
 - **Three-Layer Prompts & Memory**: Shared baseline ([`AGENTS.md`](AGENTS.md)), main-session contract ([`APPEND_SYSTEM.md`](APPEND_SYSTEM.md)), per-turn preferences ([`memory/RESIDENT.md`](memory/RESIDENT.md)), plus vendored Magic Context (`0.49.87`) with local ONNX embeddings (`:19384`).
 - **5 General-Purpose Subagents**: `explore`, `analyze`, `implement`, `review`, `lead` with centralized models in [`settings.json`](settings.json), compact receipts, and `/sweep`.
-- **Verifiable & Private**: Read-only [`pi-doctor.mjs`](scripts/pi-doctor.mjs) + 9 test suites ([`run-tests.sh`](scripts/run-tests.sh)). No secrets, `auth.json`, sessions, or logs are committed.
+- **Verifiable & Private**: Read-only [`pi-doctor.mjs`](scripts/pi-doctor.mjs) + 10 test suites ([`run-tests.sh`](scripts/run-tests.sh)). No secrets, `auth.json`, sessions, or logs are committed.
 
 ```bash
 git clone git@github.com:xy1092/pi-config.git "$HOME/.pi/agent"
@@ -41,10 +41,10 @@ node "$HOME/.pi/agent/scripts/pi-doctor.mjs" && bash "$HOME/.pi/agent/scripts/ru
 > **仅在 NixOS 验证**：核心系统级能力——`bubblewrap`（`bwrap`）沙箱、`pi-codex-exec` 的 NixOS 补丁（`/nix/store`、`/etc/nixos`、Nix daemon socket 与默认 shell）、`systemd` `agent-lab.slice` 资源限额及用户定时器——均**基于 NixOS 实现且仅在 NixOS 实测**。换到其他 Linux 发行版、macOS 或 Windows 未经测试，可用性与沙箱隔离边界均无法保证，需自行适配验证。
 
 - **极简工具面**：`codemode.mode = "only"`（`inlineBudget = 0`），重型管理类工具（`source_check`、`knowledge_*`）按需通过 `searchTools()` 发现。
-- **双层命令安全**：单轨 PTY（`pi-codex-exec`）→ `rtk` 输出压缩 → AST 规则门禁（`@gotgenes/pi-permission-system`）→ `bwrap` 沙箱（遮蔽凭据、隐藏 `/mnt`、`~/.pi/agent` 与 `/etc/nixos` 只读）。需要单次会话临时全放行时，在交互式 TUI 内执行 `/full [on|off|status]`。
+- **双层命令安全与分层沙箱**：单轨 PTY（`pi-codex-exec`）→ `rtk` 输出压缩 → AST 规则门禁（`@gotgenes/pi-permission-system`）→ 默认轻量 `bwrap` 沙箱（遮蔽凭据、隐藏 `/mnt`、`~/.pi/agent` 与 `/etc/nixos` 只读）。需要验证 NixOS 系统级变更时，用 `/lab [up|on|off|down|switch]` 按需切入隔离 `nixos-container`（`pi-lab`）；单次交互会话临时全放行可用 `/full [on|off|status]`。
 - **三层提示词与记忆**：通用工程底线（[`AGENTS.md`](AGENTS.md)）、主会话契约（[`APPEND_SYSTEM.md`](APPEND_SYSTEM.md)）、每轮注入的个人偏好（[`memory/RESIDENT.md`](memory/RESIDENT.md)），搭配本地 Magic Context（`0.49.87`）与本机 ONNX 向量服务（`:19384`）。
 - **5 角色通用子代理**：`explore` / `analyze` / `implement` / `review` / `lead`，模型集中配置在 [`settings.json`](settings.json)，配合精简回执与 `/sweep` 并行调研。
-- **可验证且不含凭据**：内置只读体检 [`pi-doctor.mjs`](scripts/pi-doctor.mjs) 与 9 组单测（[`run-tests.sh`](scripts/run-tests.sh)）；仓库不含任何 API Key、`auth.json`、会话或日志（部分脚本含 `/home/xy` 与本机 Magpie 网关路径，复用前请自行替换）。
+- **可验证且不含凭据**：内置只读体检 [`pi-doctor.mjs`](scripts/pi-doctor.mjs) 与 10 组单测（[`run-tests.sh`](scripts/run-tests.sh)）；仓库不含任何 API Key、`auth.json`、会话或日志（部分脚本含 `/home/xy` 与本机 Magpie 网关路径，复用前请自行替换）。
 
 ```bash
 git clone git@github.com:xy1092/pi-config.git "$HOME/.pi/agent"
@@ -63,6 +63,7 @@ node "$HOME/.pi/agent/scripts/pi-doctor.mjs" && bash "$HOME/.pi/agent/scripts/ru
 | --- | --- |
 | `/use-fast` `/use-balanced` `/use-deep` `/use-gpt` | Switch model & thinking preset / 切换模型与思考强度 |
 | `/full [on\|off\|status]` | Toggle session-wide `auto-approve` + `sandbox off` / 单会话全放行开关 |
+| `/lab [up\|on\|off\|down\|switch\|status]` | Toggle isolated NixOS `pi-lab` container sandbox / 按需切换 NixOS 实验容器 |
 | `/sandbox [status\|on\|offline\|off]` | Control `bwrap` sandbox independently / 单独切换 `bwrap` 沙箱 |
 | `/undo [list\|<index>\|last]` | Restore pre-edit shadow snapshots / 回滚写前影子快照（`pi-safety`） |
 | `/resident-memory [--show]` | Inspect `RESIDENT.md` budget or content / 查看常驻记忆统计或全文 |
@@ -83,11 +84,12 @@ node "$HOME/.pi/agent/scripts/pi-doctor.mjs" && bash "$HOME/.pi/agent/scripts/ru
 </details>
 
 <details>
-<summary><strong>Custom Extensions / 自研扩展 (11)</strong></summary>
+<summary><strong>Custom Extensions / 自研扩展 (12)</strong></summary>
 
 - [`extensions/codemode-on-demand.ts`](extensions/codemode-on-demand.ts) — CodeMode wrapper (`models: false`) with on-demand hidden tools / 按需隐藏重型工具
 - [`extensions/rtk.ts`](extensions/rtk.ts) — `rtk rewrite` token saver for `exec_command` & `bash` / 命令输出压缩
 - [`extensions/full-mode.ts`](extensions/full-mode.ts) — Interactive `/full` toggle chaining `auto-approve` + `sandbox` / 会话全放行联动
+- [`extensions/nixos-lab.ts`](extensions/nixos-lab.ts) — Tiered `/lab` switcher & direct `lab_exec` into `pi-lab` container / 分层 NixOS 容器开关与直连工具
 - [`extensions/pi-safety/index.ts`](extensions/pi-safety/index.ts) — Pre-write shadow snapshots & `/undo` / 写前快照与撤销
 - [`extensions/resident-memory.ts`](extensions/resident-memory.ts) — Per-turn `RESIDENT.md` injector & `/resident-memory` / 常驻偏好注入
 - [`extensions/model-switch.ts`](extensions/model-switch.ts) — `/use-*` presets & `/agent-status` / 模型快切与状态
