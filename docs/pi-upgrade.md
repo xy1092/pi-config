@@ -57,6 +57,7 @@ bash scripts/run-tests.sh       # 判据：每个测试文件全绿、退出码 
 | `scripts/magic-context-home.test.mjs` | 4 | Magic Context 的 home 与配置副本解析 |
 | `scripts/magic-context-overflow.test.mjs` | 3 | Magic Context 溢出行为 |
 | `extensions/pi-safety/undo.test.mjs` | 3 | `/undo` 满额裁剪顺序：恢复最旧快照、恢复后再撤回、目标缺失不写保护快照 |
+| `extensions/nixos-lab.test.mjs` | 5 | `nixos-lab` 扩展参数解析、RPC 守卫、`/full` 互斥保护、状态展示与固定 exec 参数 |
 | `scripts/docs-commands.test.mjs` | 9 | 文档围栏可粘贴性、验收入口的过滤拒绝、测试清单对账 |
 | `scripts/pi-doc-numbers.test.mjs` | 17 | 数字脚本自身（TAP 汇总、Node 发现规则、配置解析） |
 | `vendor/pi-codex-exec/bwrap.test.mjs` | 28 | 本地 `pi-codex-exec` 的 `bwrap` 沙箱后端：参数拼装、只读挂载、网络与 offline 开关、凭据备份遮蔽、提权负例 |

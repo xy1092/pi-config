@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isFullModeBlockedByLab } from "./nixos-lab/core.ts";
 
 const AUTO_APPROVE_CMD = "permission-system:auto-approve";
 const SANDBOX_CMD = "sandbox";
@@ -28,6 +29,11 @@ export default function fullModeExtension(pi: ExtensionAPI) {
 
       if (action === "on" && (!ctx.hasUI || ctx.mode !== "tui")) {
         ctx.ui.notify("拒绝：/full on 仅限交互式 TUI 会话（无头/RPC 不可关闭沙箱）。", "warning");
+        return;
+      }
+
+      if (action === "on" && isFullModeBlockedByLab()) {
+        ctx.ui.notify("拒绝：当前已接入隔离容器（/lab on），无需关闭宿主机沙箱；如确需放行宿主机请先 /lab off。", "warning");
         return;
       }
 

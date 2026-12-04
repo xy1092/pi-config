@@ -13,6 +13,7 @@
 - `status: "running"` 是后台任务：用 `pty_session({session_id, yield_time_ms, kill})` 轮询或终止；只有确需交互输入才用 `write_stdin`。
 - `truncated: true` 时直接 `read(full_output_path)` 取全文，不要反复拉长 `max_output_tokens`。
 - `exec_command` 已接 `rtk`（输出压缩）+ `pi-permission-system`（AST 门禁）+ `bwrap` 沙箱。不要用 shell 套娃（`bash -c`、`pi -p`、`claude`、`codex`）绕过权限；`~/.pi/agent`、`/etc/nixos` 在沙箱内只读，`/mnt` 不可见。
+- **分层实验开关**：日常默认轻量 `bwrap`；仅当用户明确指定，或任务需验证 NixOS 系统态（`switch`/systemd 服务/防火墙/HM 实时激活）时，先用 `ask_user_question` 提议切到 `pi-lab` 容器（`just lab-up` + `/lab on` + `~/tmp/nixos-lab-wt`），绝不静默启容器或改宿主系统。
 - 改已有文件用 `tools.edit`，新建或整段写入用 `tools.write`；禁止在 `codemode` 反引号里三层嵌套拼 Python 补丁脚本；含引号、反斜杠、`${VAR}` 的多行内容用 `write` 并核对转义。
 - 图片必须 `image(await tools.read({path}))` 包一层；不要对 `searchTools()` 结果或图片块调用 `JSON.parse`。
 - QuickJS 无 `Buffer`/`require`/`fs`/`setTimeout`；跨脚本状态用 `store()`/`load()`；互不依赖的调用用 `Promise.allSettled` 并行；长脚本首行加 `// @options: {"timeout_ms": 60000}`；脚本内不能调 `subagent`；有副作用的调用重跑前先确认上次是否已生效。

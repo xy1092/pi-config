@@ -51,6 +51,8 @@ Magic Context 是日常 Pi 的主要记忆与压缩层，普通 Pi 复用 `agent
 
 `bwrap` 内 `/mnt` 不挂载，`~/.pi/agent` 与 `/etc/nixos` 只读，`nix build` / `nixos-rebuild build` 可用（挂载了 daemon socket），`switch` 不可用。手动进出沙箱用 `/sandbox status|on|offline|off`。单次交互会话需要完全放行（同时开启 `auto-approve` 并关闭 `bwrap` 沙箱）时，在 Pi 内直接执行 `/full`（或 `/full on`），恢复保护执行 `/full off`，查看状态执行 `/full status`（由 `extensions/full-mode.ts` 联动 `/permission-system:auto-approve` 与 `/sandbox`，仅影响当前会话，不写文件）。旧 `extensions/pi-approval` 已归档到 `archive/disabled-extensions/pi-approval`，不再加载。
 
+需要验证会改变 NixOS 系统态的新想法时，默认仍走轻量 `bwrap`，按需切入 `nixos-container` 实验容器 `pi-lab`：在终端执行 `cd /etc/nixos && just lab-up`（含隔离 worktree `~/tmp/nixos-lab-wt`），然后在交互式 Pi TUI 内执行 `/lab on` 接入容器（通过 `lab_exec` 执行容器内命令，用 `/lab switch` 免宿主机 `sudo` 热切换），用完执行 `/lab off` 切回轻量模式或 `just lab-down` / `just lab-reset` 关停销毁（由 `extensions/nixos-lab.ts` 实现）。
+
 ## 子代理角色与派发
 
 角色文件在 `agents/`，模型集中在 `settings.json` 的 `subagents.agentOverrides`，角色文件只留 `thinking:`。

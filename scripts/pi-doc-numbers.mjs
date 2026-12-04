@@ -50,6 +50,7 @@ const DEFAULT_TEST_FILES = [
   // Local pi-codex-exec: the bwrap sandbox backend that exec_command runs behind.
   'vendor/pi-codex-exec/bwrap.test.mjs',
   'extensions/pi-safety/undo.test.mjs',
+  'extensions/nixos-lab.test.mjs',
   // The docs' own bash fences and the rollback block: a documented command that cannot be
   // pasted is a bug in the docs, and three reviews in a row found one.
   'scripts/docs-commands.test.mjs',
